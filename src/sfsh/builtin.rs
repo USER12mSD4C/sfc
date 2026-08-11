@@ -88,6 +88,9 @@ pub fn run_builtin(
         "times" => Some(ExecResult::Value(builtin_times())),
         "getopts" => Some(ExecResult::Value(builtin_getopts(args, vars))),
         "lem" => Some(ExecResult::Value(builtin_lem(args))),
+        "pushd" => Some(ExecResult::Value(builtin_pushd(args, vars))),
+        "popd" => Some(ExecResult::Value(builtin_popd(args, vars))),
+        "dirs" => Some(ExecResult::Value(builtin_dirs(args, vars))),
         _ => None,
     }
 }
@@ -916,8 +919,7 @@ fn is_shell_builtin(name: &str) -> bool {
             | "command"
             | "readonly"
             | "times"
-            | "getopts"
-            | "lem"
+            | "getopts" | "lem" | "pushd" | "popd" | "dirs"
     )
 }
 
@@ -1671,4 +1673,188 @@ fn builtin_lem(args: &[String]) -> i32 {
             1
         }
     }
+}
+
+fn sync_dirstack(vars: &mut ShellVars) {
+    vars.set("DIRSTACK", &vars.dir_stack.join(" "), false);
+}
+
+fn builtin_pushd(args: &[String], vars: &mut ShellVars) -> i32 {
+    let mut no_cd = false;
+    let mut dest: Option<String> = None;
+    let mut i = 1;
+
+    while i < args.len() {
+        match args[i].as_str() {
+            "-n" => {
+                no_cd = true;
+            }
+            "--" => {
+                i += 1;
+
+                if i < args.len() {
+                    dest = Some(args[i].clone());
+                }
+
+                break;
+            }
+            _ => {
+                dest = Some(args[i].clone());
+                break;
+            }
+        }
+
+        i += 1;
+    }
+
+    if let Some(d) = dest {
+        let d = if d == "-" {
+            vars.get("OLDPWD").unwrap_or_default()
+        } else {
+            d
+        };
+
+        if d.is_empty() {
+            eprintln!("pushd: OLDPWD not set");
+            return 1;
+        }
+
+        if no_cd {
+            vars.dir_stack.insert(0, d);
+            sync_dirstack(vars);
+            return 0;
+        }
+
+        let old = match env::current_dir() {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("pushd: {}", e);
+                return 1;
+            }
+        };
+
+        if let Err(e) = env::set_current_dir(&d) {
+            eprintln!("pushd: {}: {}", d, e);
+            return 1;
+        }
+
+        vars.dir_stack.insert(0, old.to_string_lossy().to_string());
+        vars.set("OLDPWD", &old.to_string_lossy(), true);
+
+        if let Ok(new) = env::current_dir() {
+            vars.set("PWD", &new.to_string_lossy(), true);
+        }
+
+        sync_dirstack(vars);
+        return 0;
+    }
+
+    if vars.dir_stack.is_empty() {
+        eprintln!("pushd: directory stack empty");
+        return 1;
+    }
+
+    let next = vars.dir_stack.remove(0);
+
+    if no_cd {
+        vars.dir_stack.insert(0, next);
+        sync_dirstack(vars);
+        return 0;
+    }
+
+    let old = match env::current_dir() {
+        Ok(p) => p,
+        Err(e) => {
+            vars.dir_stack.insert(0, next);
+            eprintln!("pushd: {}", e);
+            return 1;
+        }
+    };
+
+    if let Err(e) = env::set_current_dir(&next) {
+        eprintln!("pushd: {}: {}", next, e);
+        vars.dir_stack.insert(0, next);
+        return 1;
+    }
+
+    vars.dir_stack.insert(0, old.to_string_lossy().to_string());
+    vars.set("OLDPWD", &old.to_string_lossy(), true);
+
+    if let Ok(new) = env::current_dir() {
+        vars.set("PWD", &new.to_string_lossy(), true);
+    }
+
+    sync_dirstack(vars);
+    0
+}
+
+fn builtin_popd(args: &[String], vars: &mut ShellVars) -> i32 {
+    let mut no_cd = false;
+    let mut i = 1;
+
+    while i < args.len() {
+        match args[i].as_str() {
+            "-n" => {
+                no_cd = true;
+            }
+            "--" => {
+                break;
+            }
+            _ => {
+                break;
+            }
+        }
+
+        i += 1;
+    }
+
+    if vars.dir_stack.is_empty() {
+        eprintln!("popd: directory stack empty");
+        return 1;
+    }
+
+    let dest = vars.dir_stack.remove(0);
+
+    if no_cd {
+        sync_dirstack(vars);
+        return 0;
+    }
+
+    let old = env::current_dir();
+
+    if let Err(e) = env::set_current_dir(&dest) {
+        eprintln!("popd: {}: {}", dest, e);
+        vars.dir_stack.insert(0, dest);
+        return 1;
+    }
+
+    if let Ok(old) = old {
+        vars.set("OLDPWD", &old.to_string_lossy(), true);
+    }
+
+    if let Ok(new) = env::current_dir() {
+        vars.set("PWD", &new.to_string_lossy(), true);
+    }
+
+    sync_dirstack(vars);
+    0
+}
+
+fn builtin_dirs(args: &[String], vars: &mut ShellVars) -> i32 {
+    if args.get(1).map(|s| s == "-c").unwrap_or(false) {
+        vars.dir_stack.clear();
+        sync_dirstack(vars);
+        return 0;
+    }
+
+    let mut items = Vec::new();
+
+    if let Ok(cur) = env::current_dir() {
+        items.push(cur.to_string_lossy().to_string());
+    }
+
+    items.extend(vars.dir_stack.iter().cloned());
+
+    println!("{}", items.join(" "));
+    0
 }

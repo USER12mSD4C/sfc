@@ -12,6 +12,7 @@ pub struct ShellVars {
     pub readonly: HashSet<String>,
     pub local_stack: Vec<HashMap<String, String>>,
     pub argv0: String,
+    pub dir_stack: Vec<String>,
 }
 
 impl ShellVars {
@@ -42,6 +43,7 @@ impl ShellVars {
             argv0: std::env::args()
                 .next()
                 .unwrap_or_else(|| "sfsh".to_string()),
+            dir_stack: Vec::new(),
         }
     }
 

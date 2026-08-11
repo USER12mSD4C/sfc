@@ -386,8 +386,7 @@ fn is_shell_builtin(name: &str) -> bool {
             | "command"
             | "readonly"
             | "times"
-            | "getopts"
-            | "lem"
+            | "getopts" | "lem" | "pushd" | "popd" | "dirs"
     )
 }
 
@@ -438,14 +437,28 @@ fn execute_simple(
         assignment_values.push((name.clone(), val));
     }
 
-    let mut first = expanded[0].clone();
     let mut args = expanded;
+
+    if !args.is_empty() && args[0] == "--" {
+        args.remove(0);
+
+        if args.is_empty() {
+            let saved = save_fds(redirs);
+            let ok = apply_redirects(redirs, vars, aliases, funcs);
+            restore_fds(&saved);
+
+            return ExecResult::Value(if ok { 0 } else { 1 });
+        }
+    }
+
+    let mut first = args[0].clone();
 
     if let Some(alias_val) = aliases.get(&first) {
         let mut alias_words: Vec<String> = alias_val
             .split_whitespace()
             .map(|s| s.to_string())
             .collect();
+
         if !alias_words.is_empty() {
             first = alias_words.remove(0);
             args = std::iter::once(first.clone())
@@ -453,6 +466,20 @@ fn execute_simple(
                 .chain(args.into_iter().skip(1))
                 .collect();
         }
+    }
+
+    if !args.is_empty() && args[0] == "--" {
+        args.remove(0);
+
+        if args.is_empty() {
+            let saved = save_fds(redirs);
+            let ok = apply_redirects(redirs, vars, aliases, funcs);
+            restore_fds(&saved);
+
+            return ExecResult::Value(if ok { 0 } else { 1 });
+        }
+
+        first = args[0].clone();
     }
 
     if vars.opts.get(&'x').copied().unwrap_or(false) {
@@ -697,6 +724,14 @@ fn execute_pipeline(
 
                     if expanded.is_empty() {
                         shell_exit(0);
+                    }
+
+                    if !expanded.is_empty() && expanded[0] == "--" {
+                        expanded.remove(0);
+
+                        if expanded.is_empty() {
+                            shell_exit(0);
+                        }
                     }
 
                     let first = expanded[0].clone();

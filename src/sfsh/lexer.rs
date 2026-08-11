@@ -18,6 +18,10 @@ pub fn lex(input: &str) -> Vec<Token> {
     let mut in_cond = false;
 
     while let Some(&c) = cs.peek() {
+        if c == '\r' {
+            cs.next();
+            continue;
+        }
         if c == '\n' {
             cs.next();
 
@@ -110,28 +114,40 @@ fn is_redir_op(s: &str) -> bool {
 
 fn read_op(cs: &mut std::iter::Peekable<std::str::Chars>) -> Option<String> {
     let ops = [
-        "&&", "||", ";;", "<<-", ">>", "<<", "<&", ">&", "<>", "&>", "|&", "&", "|", ";", "(", ")", "<", ">",
+        "&&", "||", ";;&", ";;", ";&", "<<-", ">>", "<<", "<&", ">&", "<>", "&>", "|&", "&",
+        "|", ";", "(", ")", "<", ">",
     ];
+
     let rest: String = cs.clone().take(4).collect();
+
     for op in ops {
         if rest.starts_with(op) {
             for _ in 0..op.len() {
                 cs.next();
             }
+
             return Some(op.to_string());
         }
     }
+
     None
 }
 
 fn read_word(cs: &mut std::iter::Peekable<std::str::Chars>) -> String {
     let mut s = String::new();
+
     while let Some(&c) = cs.peek() {
         if c.is_whitespace() || c == '\n' {
             break;
         }
-        if !s.is_empty() {
+
+        if s.is_empty() && c == '#' {
+            break;
+        }
+
+        {
             let mut clone = cs.clone();
+
             if read_op(&mut clone).is_some() {
                 break;
             }
@@ -139,7 +155,24 @@ fn read_word(cs: &mut std::iter::Peekable<std::str::Chars>) -> String {
 
         if c == '\\' {
             cs.next();
-            if let Some(x) = cs.next() {
+
+            if let Some(&x) = cs.peek() {
+                if x == '\n' {
+                    cs.next();
+                    continue;
+                }
+
+                if x == '\r' {
+                    cs.next();
+
+                    if let Some(&'\n') = cs.peek() {
+                        cs.next();
+                    }
+
+                    continue;
+                }
+
+                cs.next();
                 s.push('\\');
                 s.push(x);
             }
@@ -150,10 +183,28 @@ fn read_word(cs: &mut std::iter::Peekable<std::str::Chars>) -> String {
         } else if c == '`' {
             cs.next();
             s.push_str("$(");
+
             while let Some(&x) = cs.peek() {
                 if x == '\\' {
                     cs.next();
-                    if let Some(y) = cs.next() {
+
+                    if let Some(&y) = cs.peek() {
+                        if y == '\n' {
+                            cs.next();
+                            continue;
+                        }
+
+                        if y == '\r' {
+                            cs.next();
+
+                            if let Some(&'\n') = cs.peek() {
+                                cs.next();
+                            }
+
+                            continue;
+                        }
+
+                        cs.next();
                         s.push('\\');
                         s.push(y);
                     }
@@ -165,10 +216,12 @@ fn read_word(cs: &mut std::iter::Peekable<std::str::Chars>) -> String {
                     cs.next();
                 }
             }
+
             s.push(')');
         } else if c == '$' {
             cs.next();
             s.push('$');
+
             if let Some(&'(') = cs.peek() {
                 s.push_str(&read_dollar_paren(cs));
             } else if let Some(&'{') = cs.peek() {
@@ -179,6 +232,7 @@ fn read_word(cs: &mut std::iter::Peekable<std::str::Chars>) -> String {
             cs.next();
         }
     }
+
     s
 }
 
@@ -199,13 +253,31 @@ fn read_raw_squote(cs: &mut std::iter::Peekable<std::str::Chars>) -> String {
 
 fn read_raw_dquote(cs: &mut std::iter::Peekable<std::str::Chars>) -> String {
     cs.next();
+
     let mut s = String::from("\"");
+
     while let Some(&c) = cs.peek() {
         if c == '\\' {
             cs.next();
-            s.push('\\');
+
             if let Some(&x) = cs.peek() {
+                if x == '\n' {
+                    cs.next();
+                    continue;
+                }
+
+                if x == '\r' {
+                    cs.next();
+
+                    if let Some(&'\n') = cs.peek() {
+                        cs.next();
+                    }
+
+                    continue;
+                }
+
                 cs.next();
+                s.push('\\');
                 s.push(x);
             }
         } else if c == '"' {
@@ -217,6 +289,7 @@ fn read_raw_dquote(cs: &mut std::iter::Peekable<std::str::Chars>) -> String {
             cs.next();
         }
     }
+
     s
 }
 
@@ -391,6 +464,47 @@ pub fn parse_word_cond(s: &str) -> Word {
     Word(parts)
 }
 
+fn read_lit(cs: &mut std::iter::Peekable<std::str::Chars>) -> WordPart {
+    let mut s = String::new();
+
+    while let Some(&c) = cs.peek() {
+        if c == '\'' || c == '"' || c == '$' || c == '`' {
+            break;
+        }
+
+        if c == '\\' {
+            cs.next();
+
+            if let Some(&x) = cs.peek() {
+                if x == '\n' {
+                    cs.next();
+                    continue;
+                }
+
+                if x == '\r' {
+                    cs.next();
+
+                    if let Some(&'\n') = cs.peek() {
+                        cs.next();
+                    }
+
+                    continue;
+                }
+
+                cs.next();
+                s.push(x);
+            }
+
+            continue;
+        }
+
+        s.push(c);
+        cs.next();
+    }
+
+    WordPart::Lit(s)
+}
+
 fn read_lit_cond(cs: &mut std::iter::Peekable<std::str::Chars>) -> WordPart {
     let mut s = String::new();
 
@@ -400,11 +514,29 @@ fn read_lit_cond(cs: &mut std::iter::Peekable<std::str::Chars>) -> WordPart {
         }
 
         if c == '\\' {
-            s.push(c);
             cs.next();
-            if let Some(x) = cs.next() {
+
+            if let Some(&x) = cs.peek() {
+                if x == '\n' {
+                    cs.next();
+                    continue;
+                }
+
+                if x == '\r' {
+                    cs.next();
+
+                    if let Some(&'\n') = cs.peek() {
+                        cs.next();
+                    }
+
+                    continue;
+                }
+
+                cs.next();
+                s.push('\\');
                 s.push(x);
             }
+
             continue;
         }
 
@@ -585,29 +717,6 @@ fn read_dollar(cs: &mut std::iter::Peekable<std::str::Chars>) -> WordPart {
     WordPart::Param(name, None)
 }
 
-fn read_lit(cs: &mut std::iter::Peekable<std::str::Chars>) -> WordPart {
-    let mut s = String::new();
-
-    while let Some(&c) = cs.peek() {
-        if c == '\'' || c == '"' || c == '$' || c == '`' {
-            break;
-        }
-
-        if c == '\\' {
-            cs.next();
-            if let Some(x) = cs.next() {
-                s.push(x);
-            }
-            continue;
-        }
-
-        s.push(c);
-        cs.next();
-    }
-
-    WordPart::Lit(s)
-}
-
 fn parse_param_expansion(inner: &str) -> (String, Option<ParamOp>) {
     if let Some(name) = inner.strip_prefix('#') {
         return (name.to_string(), Some(ParamOp::Len));
@@ -693,16 +802,24 @@ fn read_heredoc_body(
     strip: bool,
 ) -> String {
     let mut body = String::new();
+
     loop {
         let mut line = String::new();
         let mut ended = false;
+
         while let Some(&c) = cs.peek() {
             cs.next();
+
             if c == '\n' {
                 ended = true;
                 break;
             }
+
             line.push(c);
+        }
+
+        if line.ends_with('\r') {
+            line.pop();
         }
 
         let effective = if strip {
@@ -722,5 +839,6 @@ fn read_heredoc_body(
             break;
         }
     }
+
     body
 }

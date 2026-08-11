@@ -254,6 +254,7 @@ fn is_valid_cmd(cmd: &str, aliases: &HashMap<String, String>, commands: &[String
             | "{"
             | "}"
             | "!"
+            | "pushd" | "popd" | "dirs"
     ) {
         return true;
     }
@@ -289,7 +290,7 @@ fn get_all_commands(aliases: &HashMap<String, String>) -> Vec<String> {
         "trap", "wait", "fg", "bg", "return", "break", "continue", "true", "false", "printf",
         "echo", ":", ".", "pwd", "command", "readonly", "times", "getopts", "lem", "if", "then",
         "else", "elif", "fi", "for", "while", "until", "do", "done", "case", "esac", "function",
-        "in", "select", "time",
+        "in", "select", "time", "pushd", "popd", "dirs",
     ];
     let mut res: Vec<String> = cmds.into_iter().map(|s| s.to_string()).collect();
     for a in aliases.keys() {
@@ -569,6 +570,158 @@ fn handle_heredocs(
     result
 }
 
+struct ShellCli {
+    command: Option<String>,
+    script: Option<String>,
+    use_stdin: bool,
+    argv0: String,
+    positional: Vec<String>,
+    opts: Vec<(char, bool)>,
+}
+
+fn parse_shell_cli(args: &[String]) -> ShellCli {
+    let mut cli = ShellCli {
+        command: None,
+        script: None,
+        use_stdin: false,
+        argv0: args.first().cloned().unwrap_or_else(|| "sfsh".to_string()),
+        positional: Vec::new(),
+        opts: Vec::new(),
+    };
+
+    let mut i = 1usize;
+    let mut opts_end = false;
+
+    while i < args.len() {
+        let arg = args[i].clone();
+
+        if opts_end {
+            if cli.script.is_none() && !cli.use_stdin && cli.command.is_none() {
+                if arg == "-" {
+                    cli.use_stdin = true;
+                } else {
+                    cli.script = Some(arg);
+                }
+            } else {
+                cli.positional.push(arg);
+            }
+
+            i += 1;
+            continue;
+        }
+
+        if arg == "--" {
+            opts_end = true;
+            i += 1;
+            continue;
+        }
+
+        if arg == "-" {
+            cli.use_stdin = true;
+            i += 1;
+
+            while i < args.len() {
+                cli.positional.push(args[i].clone());
+                i += 1;
+            }
+
+            break;
+        }
+
+        if arg.starts_with('-') && arg.len() > 1 {
+            let chars: Vec<char> = arg.chars().collect();
+            let mut j = 1usize;
+
+            while j < chars.len() {
+                match chars[j] {
+                    'c' => {
+                        i += 1;
+
+                        if i < args.len() {
+                            cli.command = Some(args[i].clone());
+                        } else {
+                            cli.command = Some(String::new());
+                        }
+
+                        i += 1;
+
+                        if i < args.len() {
+                            cli.argv0 = args[i].clone();
+                            i += 1;
+                        }
+
+                        while i < args.len() {
+                            cli.positional.push(args[i].clone());
+                            i += 1;
+                        }
+
+                        return cli;
+                    }
+                    'o' => {
+                        let name: String = if j + 1 < chars.len() {
+                            chars[j + 1..].iter().collect()
+                        } else {
+                            i += 1;
+
+                            if i < args.len() {
+                                args[i].clone()
+                            } else {
+                                String::new()
+                            }
+                        };
+
+                        match name.as_str() {
+                            "errexit" | "e" => cli.opts.push(('e', true)),
+                            "nounset" | "u" => cli.opts.push(('u', true)),
+                            "xtrace" | "x" => cli.opts.push(('x', true)),
+                            "noglob" | "f" => cli.opts.push(('f', true)),
+                            "pipefail" | "p" => cli.opts.push(('p', true)),
+                            "errtrace" | "E" => cli.opts.push(('E', true)),
+                            _ => {}
+                        }
+
+                        break;
+                    }
+                    's' => {
+                        cli.use_stdin = true;
+                    }
+                    'e' | 'u' | 'x' | 'f' | 'p' | 'E' => {
+                        cli.opts.push((chars[j], true));
+                    }
+                    'i' | 'n' | 'v' | 'b' | 'm' | 'h' | '?' => {}
+                    _ => {}
+                }
+
+                j += 1;
+            }
+
+            i += 1;
+            continue;
+        }
+
+        if cli.use_stdin {
+            while i < args.len() {
+                cli.positional.push(args[i].clone());
+                i += 1;
+            }
+
+            break;
+        }
+
+        cli.script = Some(arg);
+        i += 1;
+
+        while i < args.len() {
+            cli.positional.push(args[i].clone());
+            i += 1;
+        }
+
+        break;
+    }
+
+    cli
+}
+
 pub fn sfsh_main() -> Result<(), ReadlineError> {
     let shell_pgid = unsafe { libc::getpgrp() };
 
@@ -586,61 +739,68 @@ pub fn sfsh_main() -> Result<(), ReadlineError> {
     let mut funcs: HashMap<String, AstCommand> = HashMap::new();
     let mut jobs = JobTable::new();
 
-    let args: Vec<String> = env::args().collect();
+    use std::io::Read;
 
-    if args.len() > 2 && args[1] == "-c" {
-        if let Some(name) = args.get(3) {
-            vars.argv0 = name.clone();
-            vars.set_positional(args[4..].to_vec());
-        } else {
-            vars.argv0 = args
-                .get(0)
-                .cloned()
-                .unwrap_or_else(|| "sfsh".to_string());
-            vars.set_positional(Vec::new());
-        }
+    let args: Vec<String> = env::args().collect();
+    let cli = parse_shell_cli(&args);
+
+    for (c, on) in cli.opts {
+        vars.set_opt(c, on);
+    }
+
+    if let Some(cmd) = cli.command {
+        vars.argv0 = cli.argv0;
+        vars.set_positional(cli.positional);
 
         let code = execute_script(
-            &args[2],
+            &cmd,
             &mut vars,
             &mut aliases,
             &mut funcs,
             &mut jobs,
             shell_pgid,
         );
+
         shell_exit(code);
     }
 
-    if args.len() >= 2 {
-        let file = &args[1];
+    if let Some(script) = cli.script {
+        vars.argv0 = script.clone();
+        vars.set_positional(cli.positional);
 
-        vars.argv0 = file.clone();
-        vars.set_positional(args[2..].to_vec());
-
-        if let Ok(content) = std::fs::read_to_string(file) {
-            let code = execute_script(
-                &content,
-                &mut vars,
-                &mut aliases,
-                &mut funcs,
-                &mut jobs,
-                shell_pgid,
-            );
-            shell_exit(code);
+        let content = if script == "-" {
+            let mut s = String::new();
+            let _ = std::io::stdin().read_to_string(&mut s);
+            s
         } else {
-            eprintln!("sfsh: {}: cannot open", file);
-            shell_exit(127);
-        }
+            match std::fs::read_to_string(&script) {
+                Ok(c) => c,
+                Err(_) => {
+                    eprintln!("sfsh: {}: cannot open", script);
+                    shell_exit(127);
+                }
+            }
+        };
+
+        let code = execute_script(
+            &content,
+            &mut vars,
+            &mut aliases,
+            &mut funcs,
+            &mut jobs,
+            shell_pgid,
+        );
+
+        shell_exit(code);
     }
 
-        let is_interactive = std::io::stdin().is_terminal();
+    if cli.use_stdin {
+        vars.argv0 = cli.argv0;
+        vars.set_positional(cli.positional);
 
-    if !is_interactive {
-        use std::io::Read;
         let mut input = String::new();
-        std::io::stdin()
-            .read_to_string(&mut input)
-            .unwrap_or_default();
+        let _ = std::io::stdin().read_to_string(&mut input);
+
         let code = execute_script(
             &input,
             &mut vars,
@@ -649,6 +809,25 @@ pub fn sfsh_main() -> Result<(), ReadlineError> {
             &mut jobs,
             shell_pgid,
         );
+
+        shell_exit(code);
+    }
+
+    let is_interactive = std::io::stdin().is_terminal();
+
+    if !is_interactive {
+        let mut input = String::new();
+        let _ = std::io::stdin().read_to_string(&mut input);
+
+        let code = execute_script(
+            &input,
+            &mut vars,
+            &mut aliases,
+            &mut funcs,
+            &mut jobs,
+            shell_pgid,
+        );
+
         shell_exit(code);
     }
 
