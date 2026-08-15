@@ -1,7 +1,22 @@
+// File: ../sfc/src/bin/dd.rs
 use std::env;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::Path;
+
+fn parse_size(s: &str) -> usize {
+    let s = s.trim();
+    let (num_str, multiplier) = if s.ends_with('K') || s.ends_with('k') {
+        (&s[..s.len()-1], 1024)
+    } else if s.ends_with('M') || s.ends_with('m') {
+        (&s[..s.len()-1], 1024 * 1024)
+    } else if s.ends_with('G') || s.ends_with('g') {
+        (&s[..s.len()-1], 1024 * 1024 * 1024)
+    } else {
+        (s, 1)
+    };
+    num_str.parse::<usize>().unwrap_or(0) * multiplier
+}
 
 fn main() -> io::Result<()> {
     let args: Vec<_> = env::args_os().collect();
@@ -17,9 +32,10 @@ fn main() -> io::Result<()> {
         } else if s.starts_with("of=") {
             output_path = Some(s["of=".len()..].to_string());
         } else if s.starts_with("bs=") {
-            block_size = s["bs=".len()..].parse::<usize>().unwrap_or(512);
+            block_size = parse_size(&s["bs=".len()..]);
+            if block_size == 0 { block_size = 512; }
         } else if s.starts_with("count=") {
-            count = Some(s["count=".len()..].parse::<usize>().unwrap_or(0));
+            count = Some(parse_size(&s["count=".len()..]));
         }
     }
 
