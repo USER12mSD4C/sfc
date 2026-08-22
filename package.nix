@@ -12,7 +12,6 @@ rustPlatform.buildRustPackage {
 
   doCheck = false;
 
-  # Создаем симлинки после установки бинарей
   postInstall = ''
     ln -sf ls $out/bin/dir
     ln -sf ls $out/bin/vdir
@@ -24,6 +23,6 @@ rustPlatform.buildRustPackage {
     description = "SFC - Simple & Fast Coreutils in Rust";
     homepage = "https://github.com/user12msd4c/sfc";
     license = lib.licenses.mit;
-    mainProgram = "sfsh"; # Исправлено с sfshell на sfsh
+    mainProgram = "sfsh";
   };
 }

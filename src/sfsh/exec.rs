@@ -5,6 +5,7 @@ use crate::sfsh::job::JobTable;
 use crate::sfsh::vars::ShellVars;
 use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
 use nix::unistd::{fork, getpgrp, ForkResult, Pid};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 use std::fs::{File, OpenOptions};
@@ -22,7 +23,100 @@ pub enum ExecResult {
 }
 
 fn is_interactive() -> bool {
-    unsafe { libc::isatty(libc::STDIN_FILENO) != 0 }
+unsafe { libc::isatty(libc::STDIN_FILENO) != 0 }
+}
+
+thread_local! {
+static PROCSUB_SCOPES: RefCell<Vec<Vec<(RawFd, Pid)>>> = RefCell::new(Vec::new());
+}
+
+fn procsub_scope_start() {
+PROCSUB_SCOPES.with(|s| s.borrow_mut().push(Vec::new()));
+}
+
+fn procsub_scope_end(blocking: bool) {
+let entries = PROCSUB_SCOPES.with(|s| s.borrow_mut().pop().unwrap_or_default());
+for (fd, pid) in entries {
+unsafe {
+libc::close(fd);
+}
+if blocking {
+let _ = waitpid(pid, None);
+} else {
+let _ = waitpid(pid, Some(WaitPidFlag::WNOHANG));
+}
+}
+}
+
+fn procsub_register(fd: RawFd, pid: Pid) {
+PROCSUB_SCOPES.with(|s| {
+let mut b = s.borrow_mut();
+if b.is_empty() {
+b.push(Vec::new());
+}
+if let Some(v) = b.last_mut() {
+v.push((fd, pid));
+}
+});
+}
+
+pub fn spawn_procsub(
+cmd: &str,
+is_in: bool,
+vars: &mut ShellVars,
+aliases: &HashMap<String, String>,
+funcs: &HashMap<String, AstCommand>,
+) -> String {
+let mut fds = [0i32; 2];
+unsafe {
+libc::pipe(fds.as_mut_ptr());
+}
+let shell_pgid = getpgrp().as_raw();
+match unsafe { fork() } {
+Ok(ForkResult::Child) => {
+unsafe {
+if is_in {
+libc::close(fds[0]);
+libc::dup2(fds[1], 1);
+libc::close(fds[1]);
+} else {
+libc::close(fds[1]);
+libc::dup2(fds[0], 0);
+libc::close(fds[0]);
+}
+libc::setpgid(0, 0);
+}
+let mut child_aliases = unsafe { std::ptr::read(aliases as *const _) };
+let mut child_funcs = unsafe { std::ptr::read(funcs as *const _) };
+let mut child_jobs = JobTable::new();
+let code = execute_script(
+cmd,
+vars,
+&mut child_aliases,
+&mut child_funcs,
+&mut child_jobs,
+shell_pgid,
+);
+let _ = std::io::Write::flush(&mut std::io::stdout());
+shell_exit(code);
+}
+Ok(ForkResult::Parent { child }) => {
+let fd = if is_in {
+unsafe {
+libc::close(fds[1]);
+}
+fds[0]
+} else {
+unsafe {
+libc::close(fds[0]);
+}
+fds[1]
+};
+procsub_register(fd, child);
+format!("/dev/fd/{}", fd)
+}
+Err(_) => "/dev/null".to_string(),
+}
 }
 
 pub fn shell_exit(code: i32) -> ! {
@@ -42,7 +136,8 @@ fn save_fds(redirs: &[Redirect]) -> Vec<SavedFd> {
     for redir in redirs {
         let mut to_save: Vec<RawFd> = Vec::new();
         match redir {
-            Redirect::OutErr(_) => {
+            Redirect::HereString(_) => to_save.push(0),
+                Redirect::OutErr(_) => {
                 to_save.push(1);
                 to_save.push(2);
             }
@@ -93,6 +188,11 @@ pub fn execute_script(
     let ast = parser.parse();
 
     if let Some(err) = parser.error() {
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("/tmp/sfsh-parse-error.log") {
+            use std::io::Write;
+            let _ = writeln!(f, "ERROR {}", err);
+            let _ = writeln!(f, "INPUT {}", input);
+        }
         eprintln!("sfsh: syntax error: {}", err);
         return 2;
     }
@@ -135,6 +235,18 @@ pub fn execute_script_capture(
             let mut child_funcs = unsafe { std::ptr::read(funcs as *const _) };
             let mut child_jobs = JobTable::new();
 
+            procsub_scope_start();
+            let special = crate::sfsh::expand::read_cmd_substitution(
+                input,
+                vars,
+                &child_aliases,
+                &child_funcs,
+            );
+            procsub_scope_end(true);
+            if let Some(contents) = special {
+                print!("{}", contents);
+                shell_exit(0);
+            }
             let code = execute_script(
                 input,
                 vars,
@@ -172,7 +284,7 @@ pub fn execute_command(
 ) -> ExecResult {
     match cmd {
         AstCommand::Empty => ExecResult::Value(0),
-        AstCommand::Simple(assignments, words, redirs) => execute_simple(
+        AstCommand::Simple(assignments, words, redirs) => execute_simple_scoped(
             assignments,
             words,
             redirs,
@@ -341,7 +453,9 @@ pub fn execute_command(
             }
         }
         AstCommand::Cond(expr) => {
+            procsub_scope_start();
             let ok = eval_cond(expr, vars, aliases, funcs);
+            procsub_scope_end(true);
             ExecResult::Value(if ok { 0 } else { 1 })
         }
     }
@@ -390,8 +504,37 @@ fn is_shell_builtin(name: &str) -> bool {
     )
 }
 
-fn execute_simple(
-    assignments: &[(String, Word)],
+fn execute_simple_scoped(
+assignments: &[(String, Word)],
+words: &[Word],
+redirs: &[Redirect],
+vars: &mut ShellVars,
+aliases: &mut HashMap<String, String>,
+funcs: &mut HashMap<String, AstCommand>,
+jobs: &mut JobTable,
+shell_pgid: i32,
+background: bool,
+pgid: Option<Pid>,
+) -> ExecResult {
+procsub_scope_start();
+let result = execute_simple_inner(
+assignments,
+words,
+redirs,
+vars,
+aliases,
+funcs,
+jobs,
+shell_pgid,
+background,
+pgid,
+);
+procsub_scope_end(!background);
+result
+}
+
+fn execute_simple_inner(
+assignments: &[(String, Word)],
     words: &[Word],
     redirs: &[Redirect],
     vars: &mut ShellVars,
@@ -438,6 +581,12 @@ fn execute_simple(
     }
 
     let mut args = expanded;
+    if args.len() == 1 && args[0].starts_with("((") && args[0].ends_with("))") {
+        let expr = &args[0][2..args[0].len() - 2];
+        let val = crate::sfsh::expand::eval_arith(expr, vars);
+        let n: i64 = val.parse().unwrap_or(0);
+        return ExecResult::Value(if n != 0 { 0 } else { 1 });
+    }
 
     if !args.is_empty() && args[0] == "--" {
         args.remove(0);
@@ -701,14 +850,17 @@ fn execute_pipeline(
 
                 if let AstCommand::Simple(assignments, words, redirs) = cmd {
                     if words.is_empty() {
-                        for (name, word) in assignments {
-                            let val = expand_assignment(word, vars, aliases, funcs);
-                            vars.set(name, &val, false);
-                        }
-                        if !apply_redirects(redirs, vars, aliases, funcs) {
-                            shell_exit(1);
-                        }
-                        shell_exit(0);
+                    procsub_scope_start();
+                    for (name, word) in assignments {
+                    let val = expand_assignment(word, vars, aliases, funcs);
+                    vars.set(name, &val, false);
+                    }
+                    if !apply_redirects(redirs, vars, aliases, funcs) {
+                    procsub_scope_end(true);
+                    shell_exit(1);
+                    }
+                    procsub_scope_end(true);
+                    shell_exit(0);
                     }
 
                     let mut assignment_values: Vec<(String, String)> = Vec::new();
@@ -757,9 +909,10 @@ fn execute_pipeline(
                                 .unwrap_or(ExecResult::Value(0))
                         };
                         let code = match result {
-                            ExecResult::Value(v) | ExecResult::Return(v) | ExecResult::Exit(v) => v,
-                            _ => 0,
+                        ExecResult::Value(v) | ExecResult::Return(v) | ExecResult::Exit(v) => v,
+                        _ => 0,
                         };
+                        procsub_scope_end(true);
                         let _ = std::io::Write::flush(&mut std::io::stdout());
                         shell_exit(code);
                     }
@@ -937,6 +1090,14 @@ fn dup_fd(raw: RawFd, target: RawFd) -> bool {
     true
 }
 
+fn open_out_path(path: &str) -> std::io::Result<File> {
+if path.starts_with("/dev/fd/") {
+OpenOptions::new().write(true).open(path)
+} else {
+File::create(path)
+}
+}
+
 fn apply_redirects(
     redirs: &[Redirect],
     vars: &mut ShellVars,
@@ -965,7 +1126,7 @@ fn apply_redirects(
             }
             Redirect::Out(fd, word) => {
                 let path = expand_word(word, vars, aliases, funcs).join(" ");
-                match File::create(&path) {
+                match open_out_path(&path) {
                     Ok(f) => {
                         let raw = f.into_raw_fd();
                         let target = fd.unwrap_or(1) as RawFd;
@@ -1099,9 +1260,44 @@ fn apply_redirects(
                     }
                 }
             }
-            Redirect::OutErr(word) => {
+            Redirect::HereString(word) => {
+    let mut content = expand_word(word, vars, aliases, funcs).join(" ");
+    content.push('\n');
+    let name = CString::new("sfsh_herestring").unwrap();
+    let raw = unsafe { libc::memfd_create(name.as_ptr(), 0) };
+    if raw < 0 {
+        eprintln!("sfsh: memfd_create: {}", std::io::Error::last_os_error());
+        return false;
+    }
+    let bytes = content.as_bytes();
+    let mut written = 0;
+    while written < bytes.len() {
+        let n = unsafe {
+            libc::write(
+                raw,
+                bytes[written..].as_ptr() as *const libc::c_void,
+                bytes.len() - written,
+            )
+        };
+        if n < 0 {
+            unsafe {
+                libc::close(raw);
+            }
+            eprintln!("sfsh: herestring write: {}", std::io::Error::last_os_error());
+            return false;
+        }
+        written += n as usize;
+    }
+    unsafe {
+        libc::lseek(raw, 0, libc::SEEK_SET);
+    }
+    if !dup_fd(raw, 0) {
+        return false;
+    }
+}
+Redirect::OutErr(word) => {
                 let path = expand_word(word, vars, aliases, funcs).join(" ");
-                match File::create(&path) {
+                match open_out_path(&path) {
                     Ok(f) => {
                         let raw = f.into_raw_fd();
                         let r1 = unsafe { libc::dup2(raw, 1) };

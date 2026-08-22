@@ -22,6 +22,8 @@ pub enum WordPart {
     Param(String, Option<ParamOp>),
     Cmd(String),
     Arith(String),
+    ProcSubIn(String),
+    ProcSubOut(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,6 +39,7 @@ pub enum Redirect {
     DupIn(Option<u32>, Word),
     ReadWrite(Option<u32>, Word),
     OutErr(Word),
+    HereString(Word),
 }
 
 #[derive(Debug, Clone)]

@@ -36,7 +36,7 @@ pub fn expand_word(
                     }
                 }
             }
-            WordPart::Lit(_) | WordPart::Tilde(_) | WordPart::Arith(_) => {
+            WordPart::Lit(_) | WordPart::Tilde(_) | WordPart::Arith(_) | WordPart::ProcSubIn(_) | WordPart::ProcSubOut(_) => {
                 let mut s = String::new();
                 expand_part(p, vars, &mut s, aliases, funcs);
                 fields.last_mut().unwrap().0.push_str(&s);
@@ -453,6 +453,12 @@ fn expand_part(
             }
             out.push_str(&val);
         }
+        WordPart::ProcSubIn(cmd) => {
+        out.push_str(&crate::sfsh::exec::spawn_procsub(cmd, true, vars, aliases, funcs));
+        }
+        WordPart::ProcSubOut(cmd) => {
+        out.push_str(&crate::sfsh::exec::spawn_procsub(cmd, false, vars, aliases, funcs));
+        }
         WordPart::Cmd(cmd) => match execute_script_capture(cmd, vars, aliases, funcs) {
             Ok(mut buf) => {
                 while buf.ends_with('\n') {
@@ -526,10 +532,14 @@ fn lookup_user_home(user: &str) -> Option<String> {
     None
 }
 
-fn eval_arith(expr: &str, vars: &ShellVars) -> String {
+pub fn eval_arith(expr: &str, vars: &ShellVars) -> String {
     let mut expanded = String::new();
     let mut chars = expr.chars().peekable();
     while let Some(&c) = chars.peek() {
+        if c == '$' {
+            chars.next();
+            continue;
+        }
         if c.is_alphabetic() || c == '_' {
             let mut name = String::new();
             while let Some(&c2) = chars.peek() {
@@ -557,6 +567,9 @@ fn eval_arith(expr: &str, vars: &ShellVars) -> String {
 enum ArithToken {
     Num(i64),
     Op(char),
+    Cmp(&'static str),
+    And,
+    Or,
     LParen,
     RParen,
 }
@@ -580,18 +593,81 @@ fn tokenize_arith(s: &str) -> Result<Vec<ArithToken>, ()> {
                 }
             }
             tokens.push(ArithToken::Num(num));
-        } else if c == '+' || c == '-' || c == '*' || c == '/' || c == '%' || c == '(' || c == ')' {
-            tokens.push(if c == '(' {
-                ArithToken::LParen
-            } else if c == ')' {
-                ArithToken::RParen
-            } else {
-                ArithToken::Op(c)
-            });
+            continue;
+        }
+        if c == '&' {
             chars.next();
-        } else {
+            if chars.peek() == Some(&'&') {
+                chars.next();
+                tokens.push(ArithToken::And);
+                continue;
+            }
             return Err(());
         }
+        if c == '|' {
+            chars.next();
+            if chars.peek() == Some(&'|') {
+                chars.next();
+                tokens.push(ArithToken::Or);
+                continue;
+            }
+            return Err(());
+        }
+        if c == '=' {
+            chars.next();
+            if chars.peek() == Some(&'=') {
+                chars.next();
+                tokens.push(ArithToken::Cmp("=="));
+                continue;
+            }
+            return Err(());
+        }
+        if c == '!' {
+            chars.next();
+            if chars.peek() == Some(&'=') {
+                chars.next();
+                tokens.push(ArithToken::Cmp("!="));
+                continue;
+            }
+            tokens.push(ArithToken::Op('!'));
+            continue;
+        }
+        if c == '<' {
+            chars.next();
+            if chars.peek() == Some(&'=') {
+                chars.next();
+                tokens.push(ArithToken::Cmp("<="));
+            } else {
+                tokens.push(ArithToken::Cmp("<"));
+            }
+            continue;
+        }
+        if c == '>' {
+            chars.next();
+            if chars.peek() == Some(&'=') {
+                chars.next();
+                tokens.push(ArithToken::Cmp(">="));
+            } else {
+                tokens.push(ArithToken::Cmp(">"));
+            }
+            continue;
+        }
+        if c == '+' || c == '-' || c == '*' || c == '/' || c == '%' {
+            tokens.push(ArithToken::Op(c));
+            chars.next();
+            continue;
+        }
+        if c == '(' {
+            tokens.push(ArithToken::LParen);
+            chars.next();
+            continue;
+        }
+        if c == ')' {
+            tokens.push(ArithToken::RParen);
+            chars.next();
+            continue;
+        }
+        return Err(());
     }
     Ok(tokens)
 }
@@ -599,10 +675,80 @@ fn tokenize_arith(s: &str) -> Result<Vec<ArithToken>, ()> {
 fn eval_expr(s: &str) -> Result<i64, ()> {
     let tokens = tokenize_arith(s)?;
     let mut pos = 0;
-    parse_expr(&tokens, &mut pos)
+    parse_or(&tokens, &mut pos)
 }
 
-fn parse_expr(tokens: &[ArithToken], pos: &mut usize) -> Result<i64, ()> {
+fn parse_or(tokens: &[ArithToken], pos: &mut usize) -> Result<i64, ()> {
+    let mut left = parse_and(tokens, pos)?;
+    while *pos < tokens.len() {
+        if matches!(tokens[*pos], ArithToken::Or) {
+            *pos += 1;
+            let right = parse_and(tokens, pos)?;
+            left = if left != 0 || right != 0 { 1 } else { 0 };
+        } else {
+            break;
+        }
+    }
+    Ok(left)
+}
+
+fn parse_and(tokens: &[ArithToken], pos: &mut usize) -> Result<i64, ()> {
+    let mut left = parse_equality(tokens, pos)?;
+    while *pos < tokens.len() {
+        if matches!(tokens[*pos], ArithToken::And) {
+            *pos += 1;
+            let right = parse_equality(tokens, pos)?;
+            left = if left != 0 && right != 0 { 1 } else { 0 };
+        } else {
+            break;
+        }
+    }
+    Ok(left)
+}
+
+fn parse_equality(tokens: &[ArithToken], pos: &mut usize) -> Result<i64, ()> {
+    let mut left = parse_relational(tokens, pos)?;
+    while *pos < tokens.len() {
+        if let ArithToken::Cmp(op) = tokens[*pos] {
+            if op == "==" || op == "!=" {
+                *pos += 1;
+                let right = parse_relational(tokens, pos)?;
+                left = match op {
+                    "==" => if left == right { 1 } else { 0 },
+                    "!=" => if left != right { 1 } else { 0 },
+                    _ => unreachable!(),
+                };
+                continue;
+            }
+        }
+        break;
+    }
+    Ok(left)
+}
+
+fn parse_relational(tokens: &[ArithToken], pos: &mut usize) -> Result<i64, ()> {
+    let mut left = parse_additive(tokens, pos)?;
+    while *pos < tokens.len() {
+        if let ArithToken::Cmp(op) = tokens[*pos] {
+            if op == "<" || op == ">" || op == "<=" || op == ">=" {
+                *pos += 1;
+                let right = parse_additive(tokens, pos)?;
+                left = match op {
+                    "<" => if left < right { 1 } else { 0 },
+                    ">" => if left > right { 1 } else { 0 },
+                    "<=" => if left <= right { 1 } else { 0 },
+                    ">=" => if left >= right { 1 } else { 0 },
+                    _ => unreachable!(),
+                };
+                continue;
+            }
+        }
+        break;
+    }
+    Ok(left)
+}
+
+fn parse_additive(tokens: &[ArithToken], pos: &mut usize) -> Result<i64, ()> {
     let mut left = parse_term(tokens, pos)?;
     while *pos < tokens.len() {
         match tokens[*pos] {
@@ -667,9 +813,14 @@ fn parse_factor(tokens: &[ArithToken], pos: &mut usize) -> Result<i64, ()> {
             *pos += 1;
             Ok(-parse_factor(tokens, pos)?)
         }
+        ArithToken::Op('!') => {
+            *pos += 1;
+            let v = parse_factor(tokens, pos)?;
+            Ok(if v == 0 { 1 } else { 0 })
+        }
         ArithToken::LParen => {
             *pos += 1;
-            let val = parse_expr(tokens, pos)?;
+            let val = parse_or(tokens, pos)?;
             if *pos >= tokens.len() || !matches!(tokens[*pos], ArithToken::RParen) {
                 return Err(());
             }
@@ -678,4 +829,32 @@ fn parse_factor(tokens: &[ArithToken], pos: &mut usize) -> Result<i64, ()> {
         }
         _ => Err(()),
     }
+}
+
+pub fn read_cmd_substitution(
+    cmd: &str,
+    vars: &mut ShellVars,
+    aliases: &HashMap<String, String>,
+    funcs: &HashMap<String, Command>,
+) -> Option<String> {
+    let trimmed = cmd.trim_start();
+    if !trimmed.starts_with('<') {
+        return None;
+    }
+    let mut chars = trimmed.chars();
+    chars.next();
+    match chars.next() {
+        Some(c) if c.is_whitespace() => {}
+        Some('(') => return None,
+        Some(_) => {}
+        None => return None,
+    }
+    let rest = trimmed[1..].trim();
+    if rest.is_empty() {
+        return None;
+    }
+    let word = crate::sfsh::lexer::parse_word(rest);
+    let path = expand_assignment(&word, vars, aliases, funcs);
+    let path = path.trim().to_string();
+    std::fs::read_to_string(&path).ok()
 }

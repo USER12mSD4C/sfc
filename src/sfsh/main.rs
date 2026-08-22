@@ -147,12 +147,12 @@ impl Highlighter for SFHelper {
         if let Some(first) = parts.next() {
             let valid = is_valid_cmd(first, &self.aliases, &self.commands);
             let color = if valid {
-                "\x1b[38;2;166;227;161m\x1b[1m"
+            green_bold()
             } else {
-                "\x1b[38;2;243;139;168m\x1b[1m"
+            red_bold()
             };
             let rest = &trimmed[first.len()..];
-            Cow::Owned(format!("{}{}{}\x1b[0m{}", leading, color, first, rest))
+            Cow::Owned(format!("{}{}{}{}{}", leading, color, first, reset_code(), rest))
         } else {
             self.highlighter.highlight(line, _pos)
         }
@@ -181,6 +181,117 @@ impl rustyline::hint::Hint for CommandHint {
 }
 
 use std::sync::OnceLock;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ColorLevel {
+None,
+Basic,
+Ansi256,
+True,
+}
+
+static COLOR_LEVEL: OnceLock<ColorLevel> = OnceLock::new();
+
+fn detect_color_level() -> ColorLevel {
+if !std::io::stdout().is_terminal() {
+return ColorLevel::None;
+}
+if env::var_os("NO_COLOR").is_some() {
+return ColorLevel::None;
+}
+let term = env::var("TERM").unwrap_or_default();
+if term == "dumb" {
+return ColorLevel::None;
+}
+let colorterm = env::var("COLORTERM").unwrap_or_default();
+if colorterm == "truecolor"
+|| colorterm == "24bit"
+|| term.contains("kitty")
+|| term.contains("truecolor")
+|| term.contains("direct")
+|| term.contains("24bit")
+{
+return ColorLevel::True;
+}
+if term.contains("256color") {
+return ColorLevel::Ansi256;
+}
+ColorLevel::Basic
+}
+
+fn color_level() -> ColorLevel {
+*COLOR_LEVEL.get_or_init(detect_color_level)
+}
+
+fn reset_code() -> &'static str {
+match color_level() {
+ColorLevel::None => "",
+_ => "\x1b[0m",
+}
+}
+
+fn green_fg() -> String {
+match color_level() {
+ColorLevel::None => String::new(),
+ColorLevel::Basic => "\x1b[32m".to_string(),
+ColorLevel::Ansi256 => "\x1b[38;5;114m".to_string(),
+ColorLevel::True => "\x1b[38;2;166;227;161m".to_string(),
+}
+}
+
+fn green_bold() -> String {
+match color_level() {
+ColorLevel::None => String::new(),
+ColorLevel::Basic => "\x1b[1;32m".to_string(),
+ColorLevel::Ansi256 => "\x1b[1;38;5;114m".to_string(),
+ColorLevel::True => "\x1b[1;38;2;166;227;161m".to_string(),
+}
+}
+
+fn red_fg() -> String {
+match color_level() {
+ColorLevel::None => String::new(),
+ColorLevel::Basic => "\x1b[31m".to_string(),
+ColorLevel::Ansi256 => "\x1b[38;5;167m".to_string(),
+ColorLevel::True => "\x1b[38;2;243;139;168m".to_string(),
+}
+}
+
+fn red_bold() -> String {
+match color_level() {
+ColorLevel::None => String::new(),
+ColorLevel::Basic => "\x1b[1;31m".to_string(),
+ColorLevel::Ansi256 => "\x1b[1;38;5;167m".to_string(),
+ColorLevel::True => "\x1b[1;38;2;243;139;168m".to_string(),
+}
+}
+
+fn purple_fg() -> String {
+match color_level() {
+ColorLevel::None => String::new(),
+ColorLevel::Basic => "\x1b[35m".to_string(),
+ColorLevel::Ansi256 => "\x1b[38;5;183m".to_string(),
+ColorLevel::True => "\x1b[38;2;203;166;247m".to_string(),
+}
+}
+
+fn blue_fg() -> String {
+match color_level() {
+ColorLevel::None => String::new(),
+ColorLevel::Basic => "\x1b[34m".to_string(),
+ColorLevel::Ansi256 => "\x1b[38;5;117m".to_string(),
+ColorLevel::True => "\x1b[38;2;137;180;250m".to_string(),
+}
+}
+
+fn gray_fg() -> String {
+match color_level() {
+ColorLevel::None => String::new(),
+ColorLevel::Basic => "\x1b[90m".to_string(),
+ColorLevel::Ansi256 => "\x1b[38;5;245m".to_string(),
+ColorLevel::True => "\x1b[38;2;90;90;90m".to_string(),
+}
+}
 
 fn get_hostname() -> &'static str {
     static HOSTNAME: OnceLock<String> = OnceLock::new();
@@ -399,9 +510,9 @@ fn get_prompt(vars: &ShellVars, ps2: bool) -> String {
         .unwrap_or_else(|| "~".to_string());
 
     let col = if vars.last_status == 0 {
-        "\x1b[38;2;166;227;161m"
+    green_fg()
     } else {
-        "\x1b[38;2;243;139;168m"
+    red_fg()
     };
 
     let lem_env = std::env::var("LEM_ENV").unwrap_or_default();
@@ -411,9 +522,11 @@ fn get_prompt(vars: &ShellVars, ps2: bool) -> String {
         lem_env
     };
 
+    let brace = purple_fg();
+    let reset = reset_code();
     format!(
-        "\x1b[38;2;203;166;247m{{\x1b[0m{}@{}; {}\x1b[38;2;203;166;247m}}\x1b[0m{}$\x1b[0m ",
-        user, host, dir, col
+    "{}{{{}{}@{}; {}{}}}{}{}${} ",
+    brace, reset, user, host, dir, brace, reset, col, reset
     )
 }
 
@@ -610,6 +723,14 @@ fn parse_shell_cli(args: &[String]) -> ShellCli {
             continue;
         }
 
+        if arg == "--version" {
+        cli.command = Some("echo GNU bash, version 5.2.37(1)-release (sfsh compatible)".to_string());
+        return cli;
+        }
+        if arg == "--help" {
+        cli.command = Some("echo sfsh".to_string());
+        return cli;
+        }
         if arg == "--" {
             opts_end = true;
             i += 1;
@@ -743,6 +864,18 @@ pub fn sfsh_main() -> Result<(), ReadlineError> {
 
     let args: Vec<String> = env::args().collect();
     let cli = parse_shell_cli(&args);
+    if !std::io::stdin().is_terminal() || cli.command.is_some() || cli.script.is_some() || cli.use_stdin {
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("/tmp/sfsh-debug.log") {
+            use std::io::Write;
+            let _ = writeln!(f, "ARGV {:?}", args);
+            if let Some(ref c) = cli.command {
+                let _ = writeln!(f, "COMMAND {}", c);
+            }
+            if let Some(ref s) = cli.script {
+                let _ = writeln!(f, "SCRIPT {}", s);
+            }
+        }
+    }
 
     for (c, on) in cli.opts {
         vars.set_opt(c, on);
@@ -865,9 +998,9 @@ pub fn sfsh_main() -> Result<(), ReadlineError> {
         }
 
         let prompt = if is_continuation {
-            "\x1b[38;2;137;180;250m>>\x1b[0m ".to_string()
+        format!("{}>>{} ", blue_fg(), reset_code())
         } else {
-            get_prompt(&vars, false)
+        get_prompt(&vars, false)
         };
 
         match rl.readline(&prompt) {
@@ -990,7 +1123,7 @@ fn get_file_hint(current_word: &str) -> Option<CommandHint> {
                     hint_str.push('/');
                 }
                 return Some(CommandHint {
-                    display: format!("\x1b[38;2;90;90;90m{}\x1b[0m", hint_str),
+                    display: format!("{}{}{}", gray_fg(), hint_str, reset_code()),
                     completion: hint_str,
                 });
             }

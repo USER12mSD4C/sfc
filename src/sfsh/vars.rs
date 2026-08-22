@@ -91,6 +91,14 @@ impl ShellVars {
                     _ => None,
                 }
             }
+            "BASH_VERSION" => Some("5.2.37(1)-release".to_string()),
+            "BASH" => Some("/bin/bash".to_string()),
+            "BASH_SUBSHELL" => Some("0".to_string()),
+            "BASH_VERSINFO" => Some("5".to_string()),
+            "BASH_COMPAT" => Some("5.2".to_string()),
+            "OSTYPE" => Some("linux-gnu".to_string()),
+            "MACHTYPE" => Some("x86_64-pc-linux-gnu".to_string()),
+            "HOSTTYPE" => Some("x86_64".to_string()),
             "EUID" => Some(unsafe { libc::geteuid() }.to_string()),
             "UID" => Some(unsafe { libc::getuid() }.to_string()),
             _ => {

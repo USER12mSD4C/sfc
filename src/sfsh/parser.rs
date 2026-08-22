@@ -436,7 +436,11 @@ impl Parser {
                 let quoted = word_is_quoted(&w);
                 Some(Redirect::Here(fd, w, true, quoted, None))
             }
-            Token::Op(ref s) if s == "<&" => {
+            Token::Op(ref s) if s == "<<<" => {
+    self.next();
+    Some(Redirect::HereString(self.expect_word_obj()))
+}
+Token::Op(ref s) if s == "<&" => {
                 self.next();
                 Some(Redirect::DupIn(fd, self.expect_word_obj()))
             }
@@ -628,7 +632,7 @@ impl Parser {
 }
 
 fn is_redir_op(s: &str) -> bool {
-    matches!(s, "<" | ">" | ">>" | "<<" | "<<-" | "<&" | ">&" | "<>" | "&>")
+    matches!(s, "<<<" | "<" | ">" | ">>" | "<<" | "<<-" | "<&" | ">&" | "<>" | "&>")
 }
 
 fn word_str(w: &Word) -> String {
@@ -650,9 +654,19 @@ fn word_str(w: &Word) -> String {
                 s.push(')');
             }
             WordPart::Arith(c) => {
-                s.push_str("$((");
-                s.push_str(c);
-                s.push_str("))");
+            s.push_str("$((");
+            s.push_str(c);
+            s.push_str("))");
+            }
+            WordPart::ProcSubIn(c) => {
+            s.push_str("<(");
+            s.push_str(c);
+            s.push(')');
+            }
+            WordPart::ProcSubOut(c) => {
+            s.push_str(">(");
+            s.push_str(c);
+            s.push(')');
             }
             WordPart::DQuote(parts) => {
                 s.push('"');
@@ -669,9 +683,19 @@ fn word_str(w: &Word) -> String {
                             s.push(')');
                         }
                         WordPart::Arith(c) => {
-                            s.push_str("$((");
-                            s.push_str(c);
-                            s.push_str("))");
+                        s.push_str("$((");
+                        s.push_str(c);
+                        s.push_str("))");
+                        }
+                        WordPart::ProcSubIn(c) => {
+                        s.push_str("<(");
+                        s.push_str(c);
+                        s.push(')');
+                        }
+                        WordPart::ProcSubOut(c) => {
+                        s.push_str(">(");
+                        s.push_str(c);
+                        s.push(')');
                         }
                         WordPart::DQuote(inner) => {
                             let inner_word = Word(inner.clone());
