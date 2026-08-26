@@ -548,39 +548,37 @@ Token::Op(ref s) if s == "<&" => {
             return CondExpr::Not(Box::new(expr));
         }
 
+        while self.consume_newline() {}
         if self.consume("(") {
             while self.consume_newline() {}
-
             let expr = self.parse_cond_or();
-
             while self.consume_newline() {}
-
             if !self.consume(")") {
                 self.syntax_error("expected ')' inside [[ condition".to_string());
             }
-
             return CondExpr::Paren(Box::new(expr));
         }
-
         self.parse_cond_test()
     }
 
     fn parse_cond_test(&mut self) -> CondExpr {
-        let lhs = self.expect_word_obj();
-
         while self.consume_newline() {}
-
-        if self.at_word_str("]]") || self.at("&&") || self.at("||") || self.at(")") {
-            return CondExpr::Unary("-n".to_string(), lhs);
+        let lhs = self.expect_word_obj();
+        loop {
+            if self.at_word_str("]]") || self.at("&&") || self.at("||") || self.at(")") {
+                return CondExpr::Unary("-n".to_string(), lhs);
+            }
+            if self.consume_newline() {
+                continue;
+            }
+            break;
         }
-
         let lhs_str = word_str(&lhs);
-
         if self.is_cond_unary_op(&lhs_str) {
+            while self.consume_newline() {}
             let rhs = self.expect_word_obj();
             return CondExpr::Unary(lhs_str, rhs);
         }
-
         let op = if self.consume("<") {
             "<".to_string()
         } else if self.consume(">") {
@@ -593,13 +591,31 @@ Token::Op(ref s) if s == "<&" => {
             "!=".to_string()
         } else if self.consume_word_str("=~") {
             "=~".to_string()
+        } else if self.consume_word_str("-eq") {
+            "-eq".to_string()
+        } else if self.consume_word_str("-ne") {
+            "-ne".to_string()
+        } else if self.consume_word_str("-lt") {
+            "-lt".to_string()
+        } else if self.consume_word_str("-le") {
+            "-le".to_string()
+        } else if self.consume_word_str("-gt") {
+            "-gt".to_string()
+        } else if self.consume_word_str("-ge") {
+            "-ge".to_string()
+        } else if self.consume_word_str("-nt") {
+            "-nt".to_string()
+        } else if self.consume_word_str("-ot") {
+            "-ot".to_string()
+        } else if self.consume_word_str("-ef") {
+            "-ef".to_string()
         } else {
             self.syntax_error("expected operator inside [[ condition".to_string());
             return CondExpr::Unary("-n".to_string(), lhs);
         };
-
+        while self.consume_newline() {}
         let rhs = self.expect_word_obj();
-
+        while self.consume_newline() {}
         CondExpr::Binary(op, lhs, rhs)
     }
 
@@ -607,26 +623,9 @@ Token::Op(ref s) if s == "<&" => {
         matches!(
             s,
             "-z" | "-n"
-                | "-e"
-                | "-f"
-                | "-d"
-                | "-h"
-                | "-L"
-                | "-s"
-                | "-r"
-                | "-w"
-                | "-x"
-                | "-b"
-                | "-c"
-                | "-p"
-                | "-S"
-                | "-t"
-                | "-u"
-                | "-g"
-                | "-k"
-                | "-G"
-                | "-N"
-                | "-O"
+            | "-e" | "-f" | "-d" | "-h" | "-L" | "-s" | "-r" | "-w" | "-x"
+            | "-b" | "-c" | "-p" | "-S" | "-t" | "-u" | "-g" | "-k"
+            | "-G" | "-N" | "-O" | "-v" | "-R"
         )
     }
 }
@@ -635,7 +634,7 @@ fn is_redir_op(s: &str) -> bool {
     matches!(s, "<<<" | "<" | ">" | ">>" | "<<" | "<<-" | "<&" | ">&" | "<>" | "&>")
 }
 
-fn word_str(w: &Word) -> String {
+pub fn word_str(w: &Word) -> String {
     let mut s = String::new();
     for p in &w.0 {
         match p {

@@ -1,77 +1,91 @@
-#!/bin/bash
+#!/bin/sh
 set -Eeuo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-OVERLAY_DIR="/var/db/repos/sfc-overlay"
-SFC_BIN="$PROJECT_ROOT/target/release"
+case "$0" in
+*/*) SCRIPT_DIR=$(cd "${0%/*}" && pwd) ;;
+*) SCRIPT_DIR=$(pwd) ;;
+esac
 
-echo "=== SFC Gentoo Installer ==="
-echo "Project root: $PROJECT_ROOT"
+PROJECT_ROOT=$(cd "$SCRIPT_DIR/.." && pwd)
+OVERLAY=/var/db/repos/sfc-overlay
+RELEASE_DIR=/var/tmp/sfc-release
 
-if [[ ! -f "$PROJECT_ROOT/Cargo.toml" ]]; then
-    echo "Error: Cargo.toml not found in $PROJECT_ROOT"
-    exit 1
-fi
-
-echo "=== Step 1: Building project ==="
-if [ "$EUID" -eq 0 ]; then
-    if [ -n "$SUDO_USER" ]; then
-        echo "Running as root, building as user: $SUDO_USER"
-        su - "$SUDO_USER" -c "cd '$PROJECT_ROOT' && ./scripts/build.sh"
-    else
-        echo "Error: Please run with sudo (not as root directly)"
-        exit 1
-    fi
-else
-    ./scripts/build.sh
-fi
-
-echo "=== Step 2: Switching to root for installation ==="
-echo "Warning: This will replace coreutils and bash with SFC."
-echo "Make sure you have a recovery method (live USB)."
-read -p "Continue? (y/N): " -n 1 -r
-echo
-if [[ ! $REPLY =~ ^[Yy]$ ]]; then
-    exit 1
-fi
-
-if [ "$EUID" -ne 0 ]; then
+if [ "$(id -u)" != "0" ]; then
+    "$PROJECT_ROOT/scripts/build.sh"
     exec sudo "$0" "$@"
 fi
 
-echo "=== Step 3: Creating overlay (using system utils) ==="
-mkdir -p "$OVERLAY_DIR"/{sys-apps/sfc,sys-apps/coreutils,app-shells/bash,metadata,profiles,sys-process/procps}
-chown -R portage:portage "$OVERLAY_DIR"
-chmod -R 755 "$OVERLAY_DIR"
+if [ -n "${SUDO_USER:-}" ]; then
+    su - "$SUDO_USER" -c "cd '$PROJECT_ROOT' && ./scripts/build.sh"
+fi
 
-echo "=== Step 4: Creating repo_name ==="
-echo "sfc-overlay" > "$OVERLAY_DIR/profiles/repo_name"
+if [ ! -x "$PROJECT_ROOT/target/release/sfsh" ]; then
+    echo "sfsh build failed"
+    exit 1
+fi
 
-echo "=== Step 5: Creating layout.conf ==="
-cat > "$OVERLAY_DIR/metadata/layout.conf" <<'EOF'
-masters = gentoo
-thin-manifests = true
-EOF
+echo "This will replace ALL binaries from sfc, including clear, killall, pgrep, pkill, uptime."
+printf "Continue? (y/N) "
+read -r REPLY
+case "$REPLY" in
+y|Y) ;;
+*) exit 0 ;;
+esac
 
-echo "=== Step 6: Creating sfc ebuild ==="
-cat > "$OVERLAY_DIR/sys-apps/sfc/sfc-0.1.0.ebuild" <<EOF
-EAPI=8
+rm -rf "$RELEASE_DIR"
+mkdir -p "$RELEASE_DIR"
+cp -r "$PROJECT_ROOT/target/release/." "$RELEASE_DIR/"
 
-DESCRIPTION="SFC - Simple & Fast Coreutils in Rust"
+rm -rf "$OVERLAY"
+mkdir -p "$OVERLAY"/sys-apps/sfc
+mkdir -p "$OVERLAY"/sys-apps/coreutils
+mkdir -p "$OVERLAY"/app-shells/bash
+mkdir -p "$OVERLAY"/metadata
+mkdir -p "$OVERLAY"/profiles
+
+python3 - <<'PY'
+import os
+
+overlay = "/var/db/repos/sfc-overlay"
+
+def write(path, content):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        f.write(content)
+
+def write_portage(base, name, content):
+    if os.path.exists(base) and not os.path.isdir(base):
+        with open(base, "a") as f:
+            f.write(content)
+    else:
+        os.makedirs(base, exist_ok=True)
+        with open(os.path.join(base, name), "w") as f:
+            f.write(content)
+
+write(
+    os.path.join(overlay, "profiles", "repo_name"),
+    "sfc-overlay\n"
+)
+
+write(
+    os.path.join(overlay, "metadata", "layout.conf"),
+    "masters = gentoo\nthin-manifests = true\n"
+)
+
+write(
+    os.path.join(overlay, "sys-apps", "sfc", "sfc-0.1.0.ebuild"),
+    '''EAPI=8
+DESCRIPTION="SFC coreutils and sfsh"
 HOMEPAGE="https://github.com/user12msd4c/sfc"
 SRC_URI=""
-
 LICENSE="MIT"
 SLOT="0"
 KEYWORDS="~amd64"
-
-RDEPEND="!!sys-apps/coreutils !!app-shells/bash !!sys-process/procps"
-
-S="\${WORKDIR}"
+QA_FLAGS_IGNORED=".*"
+S="${WORKDIR}"
 
 src_unpack() {
-    cp -r "$PROJECT_ROOT" "\${WORKDIR}/sfc" || die "Failed to copy source"
+    cp -r /var/tmp/sfc-release "${WORKDIR}/release" || die
 }
 
 src_compile() {
@@ -79,140 +93,98 @@ src_compile() {
 }
 
 src_install() {
-    cd "\${WORKDIR}/sfc/target/release" || die "target/release not found"
+    cd "${WORKDIR}/release" || die
     for bin in *; do
-        if [[ -f "\$bin" && -x "\$bin" && ! "\$bin" =~ \.[a-z]+\$ ]]; then
-            dobin "\$bin"
+        if [ -f "$bin" ] && [ -x "$bin" ] && [ ! -L "$bin" ]; then
+            case "$bin" in
+                *.d) continue ;;
+            esac
+            dobin "$bin"
         fi
     done
-
     dosym ls /usr/bin/dir
     dosym ls /usr/bin/vdir
     dosym touch /usr/bin/mk
     dosym id /usr/bin/whoami
     dosym sfsh /usr/bin/sh
     dosym sfsh /usr/bin/bash
+    dosym sfsh /usr/bin/true
+    dosym sfsh /usr/bin/false
+    dosym sfsh /usr/bin/echo
+    dosym sfsh /usr/bin/printf
+    dosym sfsh /usr/bin/pwd
+    dosym sfsh /usr/bin/test
+    dosym sfsh "/usr/bin/["
 }
-EOF
+'''
+)
 
-echo "=== Step 7: Creating coreutils stub ==="
-cat > "$OVERLAY_DIR/sys-apps/coreutils/coreutils-9999.ebuild" <<'EOF'
-EAPI=8
-
+write(
+    os.path.join(overlay, "sys-apps", "coreutils", "coreutils-9999.ebuild"),
+    '''EAPI=8
 DESCRIPTION="Stub for sys-apps/coreutils provided by sfc"
-HOMEPAGE=""
 SRC_URI=""
-
 LICENSE="MIT"
 SLOT="0"
 KEYWORDS="~amd64"
-
-RDEPEND="sys-apps/sfc"
-
+IUSE="+acl +caps +gmp +hostname +kill +nls +openssl +selinux +split-usr +static +test +verify-sig +xattr"
+RDEPEND=">=sys-apps/sfc-0.1.0"
 S="${WORKDIR}"
 
 src_install() {
-    :
+    true
 }
-EOF
+'''
+)
 
-echo "=== Step 8: Creating bash stub ==="
-cat > "$OVERLAY_DIR/app-shells/bash/bash-9999.ebuild" <<'EOF'
-EAPI=8
-
+write(
+    os.path.join(overlay, "app-shells", "bash", "bash-9999.ebuild"),
+    '''EAPI=8
 DESCRIPTION="Stub for app-shells/bash provided by sfc"
-HOMEPAGE=""
 SRC_URI=""
-
 LICENSE="MIT"
 SLOT="0"
 KEYWORDS="~amd64"
-
-RDEPEND="sys-apps/sfc"
-
+IUSE="+net +nls +readline +plugins +pgo +mem-scramble +verify-sig"
+RDEPEND=">=sys-apps/sfc-0.1.0"
 S="${WORKDIR}"
 
 src_install() {
-    :
+    true
 }
-EOF
+'''
+)
 
-echo "=== Step 9: Creating procps stub ==="
-cat > "$OVERLAY_DIR/sys-process/procps/procps-9999.ebuild" <<'EOF'
-EAPI=8
+write_portage(
+    "/etc/portage/repos.conf",
+    "sfc-overlay.conf",
+    "[sfc-overlay]\nlocation = /var/db/repos/sfc-overlay\nauto-sync = no\n"
+)
 
-DESCRIPTION="Stub for sys-process/procps provided by sfc"
-HOMEPAGE=""
-SRC_URI=""
+write_portage(
+    "/etc/portage/package.mask",
+    "sfc-blocks",
+    "sys-apps/coreutils::gentoo\napp-shells/bash::gentoo\nsys-process/procps::gentoo\nsys-process/psmisc::gentoo\n"
+)
 
-LICENSE="MIT"
-SLOT="0"
-KEYWORDS="~amd64"
+write_portage(
+    "/etc/portage/package.accept_keywords",
+    "sfc",
+    "sys-apps/sfc::sfc-overlay ~amd64\nsys-apps/coreutils::sfc-overlay ~amd64\napp-shells/bash::sfc-overlay ~amd64\n"
+)
+PY
 
-RDEPEND="sys-apps/sfc"
-
-S="${WORKDIR}"
-
-src_install() {
-    :
-}
-EOF
-
-echo "=== Step 10: Creating manifests ==="
-cd "$OVERLAY_DIR"
+cd "$OVERLAY"
 ebuild sys-apps/sfc/sfc-0.1.0.ebuild manifest
 ebuild sys-apps/coreutils/coreutils-9999.ebuild manifest
 ebuild app-shells/bash/bash-9999.ebuild manifest
-ebuild sys-process/procps/procps-9999.ebuild manifest
 
-echo "=== Step 11: Configuring overlay ==="
-mkdir -p /etc/portage/repos.conf
-cat > /etc/portage/repos.conf/sfc-overlay.conf <<'EOF'
-[sfc-overlay]
-location = /var/db/repos/sfc-overlay
-auto-sync = no
-EOF
+COLLISION_IGNORE="/bin/* /usr/bin/*" emerge -av sys-apps/sfc sys-apps/coreutils app-shells/bash
 
-echo "=== Step 12: Masking real packages ==="
-mkdir -p /etc/portage/package.mask
-cat > /etc/portage/package.mask/sfc-blocks <<'EOF'
->=sys-apps/coreutils-0
->=app-shells/bash-0
->=sys-process/procps-0
-EOF
+rm -rf "$RELEASE_DIR"
 
-echo "=== Step 13: Accepting keywords ==="
-mkdir -p /etc/portage/package.accept_keywords
-cat > /etc/portage/package.accept_keywords/sfc <<'EOF'
-sys-apps/sfc ~amd64
-sys-apps/coreutils ~amd64
-app-shells/bash ~amd64
-sys-process/procps ~amd64
-EOF
-
-echo "=== Step 14: Removing stale symlinks ==="
-rm -f /bin/sh /usr/bin/sh /bin/bash /usr/bin/bash
-rm -f /usr/bin/dir /usr/bin/vdir /usr/bin/mk /usr/bin/whoami
-
-echo "=== Step 15: Installing sfc ==="
-FEATURES="collision-protect protect-owned" emerge -av sys-apps/sfc || \
-COLLISION_IGNORE="*" emerge -av sys-apps/sfc
-
-echo "=== Step 16: Copying .sfshrc to root ==="
-if [[ -f "$HOME/.sfshrc" ]]; then
-    "$SFC_BIN/cp" "$HOME/.sfshrc" /root/.sfshrc 2>/dev/null || cp "$HOME/.sfshrc" /root/.sfshrc
-fi
-
-echo "=== Step 17: Verification (using sfc binaries) ==="
-echo "Checking /bin/sh:"
-"$SFC_BIN/ls" -l /bin/sh 2>/dev/null || ls -l /bin/sh
-echo "Checking /usr/bin/bash:"
-"$SFC_BIN/ls" -l /usr/bin/bash 2>/dev/null || ls -l /usr/bin/bash
-echo "Checking which ls:"
-"$SFC_BIN/which" ls 2>/dev/null || which ls
-echo "Checking symlinks:"
-"$SFC_BIN/ls" -l /usr/bin/dir /usr/bin/vdir /usr/bin/mk /usr/bin/whoami 2>/dev/null || \
-ls -l /usr/bin/dir /usr/bin/vdir /usr/bin/mk /usr/bin/whoami
-
-echo "=== Installation complete ==="
-echo "To uninstall: emerge -C sys-apps/sfc && rm /etc/portage/package.mask/sfc-blocks && emerge -av sys-apps/coreutils app-shells/bash sys-process/procps"
+echo "Installed. Checking:"
+ls -l /usr/bin/sh /usr/bin/bash /usr/bin/clear /usr/bin/killall /usr/bin/pgrep /usr/bin/pkill /usr/bin/uptime
+/usr/bin/sh -c 'echo sfsh sh ok'
+/usr/bin/bash -c 'echo sfsh bash ok'
+echo "To revert: remove /etc/portage/package.mask/sfc-blocks and emerge real packages again."

@@ -343,6 +343,46 @@ fn expand_part(
         WordPart::Param(name, op) => {
             if name == "@" || name == "*" {
                 let vals: Vec<String> = vars.positional.clone();
+                if let Some(ref o) = op {
+                    match o {
+                        ParamOp::Off(off) => {
+                            let start: usize = off.parse().unwrap_or(0);
+                            let sliced = if start > 0 && start <= vals.len() {
+                                vals[start - 1..].to_vec()
+                            } else if start == 0 {
+                                vals.clone()
+                            } else {
+                                Vec::new()
+                            };
+                            let sep = if name == "*" {
+                                vars.get("IFS").unwrap_or_else(|| " \t\n".to_string()).chars().next().unwrap_or(' ').to_string()
+                            } else {
+                                " ".to_string()
+                            };
+                            out.push_str(&sliced.join(&sep));
+                            return;
+                        }
+                        ParamOp::OffLen(off, len) => {
+                            let start: usize = off.parse().unwrap_or(0);
+                            let length: usize = len.parse().unwrap_or(0);
+                            let sliced = if start > 0 && start <= vals.len() {
+                                vals[start - 1..].iter().take(length).cloned().collect::<Vec<_>>()
+                            } else if start == 0 {
+                                vals.iter().take(length).cloned().collect::<Vec<_>>()
+                            } else {
+                                Vec::new()
+                            };
+                            let sep = if name == "*" {
+                                vars.get("IFS").unwrap_or_else(|| " \t\n".to_string()).chars().next().unwrap_or(' ').to_string()
+                            } else {
+                                " ".to_string()
+                            };
+                            out.push_str(&sliced.join(&sep));
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
                 let sep = if name == "*" {
                     vars.get("IFS")
                         .unwrap_or_else(|| " \t\n".to_string())
@@ -538,6 +578,32 @@ pub fn eval_arith(expr: &str, vars: &ShellVars) -> String {
     while let Some(&c) = chars.peek() {
         if c == '$' {
             chars.next();
+            if let Some(&'{') = chars.peek() {
+                chars.next();
+                let mut name = String::new();
+                while let Some(&c2) = chars.peek() {
+                    if c2 == '}' {
+                        chars.next();
+                        break;
+                    }
+                    name.push(c2);
+                    chars.next();
+                }
+                let val = vars.get(&name).unwrap_or_default();
+                expanded.push_str(&val);
+            } else {
+                let mut name = String::new();
+                while let Some(&c2) = chars.peek() {
+                    if c2.is_alphanumeric() || c2 == '_' {
+                        name.push(c2);
+                        chars.next();
+                    } else {
+                        break;
+                    }
+                }
+                let val = vars.get(&name).unwrap_or_default();
+                expanded.push_str(&val);
+            }
             continue;
         }
         if c.is_alphabetic() || c == '_' {
@@ -570,6 +636,7 @@ enum ArithToken {
     Cmp(&'static str),
     And,
     Or,
+    Not,
     LParen,
     RParen,
 }
@@ -613,6 +680,16 @@ fn tokenize_arith(s: &str) -> Result<Vec<ArithToken>, ()> {
             }
             return Err(());
         }
+        if c == '!' {
+            chars.next();
+            if chars.peek() == Some(&'=') {
+                chars.next();
+                tokens.push(ArithToken::Cmp("!="));
+                continue;
+            }
+            tokens.push(ArithToken::Not);
+            continue;
+        }
         if c == '=' {
             chars.next();
             if chars.peek() == Some(&'=') {
@@ -621,16 +698,6 @@ fn tokenize_arith(s: &str) -> Result<Vec<ArithToken>, ()> {
                 continue;
             }
             return Err(());
-        }
-        if c == '!' {
-            chars.next();
-            if chars.peek() == Some(&'=') {
-                chars.next();
-                tokens.push(ArithToken::Cmp("!="));
-                continue;
-            }
-            tokens.push(ArithToken::Op('!'));
-            continue;
         }
         if c == '<' {
             chars.next();
@@ -813,7 +880,7 @@ fn parse_factor(tokens: &[ArithToken], pos: &mut usize) -> Result<i64, ()> {
             *pos += 1;
             Ok(-parse_factor(tokens, pos)?)
         }
-        ArithToken::Op('!') => {
+        ArithToken::Not => {
             *pos += 1;
             let v = parse_factor(tokens, pos)?;
             Ok(if v == 0 { 1 } else { 0 })

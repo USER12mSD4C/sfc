@@ -1,5 +1,6 @@
 use crate::sfsh::ast::Command as AstCommand;
-use crate::sfsh::exec::{execute_script, shell_exit};
+use crate::sfsh::builtin::run_builtin;
+use crate::sfsh::exec::{execute_script, shell_exit, ExecResult};
 use crate::sfsh::job::JobTable;
 use crate::sfsh::signal::setup_signals;
 use crate::sfsh::vars::ShellVars;
@@ -146,13 +147,16 @@ impl Highlighter for SFHelper {
         let mut parts = trimmed.split_whitespace();
         if let Some(first) = parts.next() {
             let valid = is_valid_cmd(first, &self.aliases, &self.commands);
-            let color = if valid {
-            green_bold()
-            } else {
-            red_bold()
-            };
+            let color = if valid { green_bold() } else { red_bold() };
             let rest = &trimmed[first.len()..];
-            Cow::Owned(format!("{}{}{}{}{}", leading, color, first, reset_code(), rest))
+            Cow::Owned(format!(
+                "{}{}{}{}{}",
+                leading,
+                color,
+                first,
+                reset_code(),
+                rest
+            ))
         } else {
             self.highlighter.highlight(line, _pos)
         }
@@ -184,113 +188,113 @@ use std::sync::OnceLock;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ColorLevel {
-None,
-Basic,
-Ansi256,
-True,
+    None,
+    Basic,
+    Ansi256,
+    True,
 }
 
 static COLOR_LEVEL: OnceLock<ColorLevel> = OnceLock::new();
 
 fn detect_color_level() -> ColorLevel {
-if !std::io::stdout().is_terminal() {
-return ColorLevel::None;
-}
-if env::var_os("NO_COLOR").is_some() {
-return ColorLevel::None;
-}
-let term = env::var("TERM").unwrap_or_default();
-if term == "dumb" {
-return ColorLevel::None;
-}
-let colorterm = env::var("COLORTERM").unwrap_or_default();
-if colorterm == "truecolor"
-|| colorterm == "24bit"
-|| term.contains("kitty")
-|| term.contains("truecolor")
-|| term.contains("direct")
-|| term.contains("24bit")
-{
-return ColorLevel::True;
-}
-if term.contains("256color") {
-return ColorLevel::Ansi256;
-}
-ColorLevel::Basic
+    if !std::io::stdout().is_terminal() {
+        return ColorLevel::None;
+    }
+    if env::var_os("NO_COLOR").is_some() {
+        return ColorLevel::None;
+    }
+    let term = env::var("TERM").unwrap_or_default();
+    if term == "dumb" {
+        return ColorLevel::None;
+    }
+    let colorterm = env::var("COLORTERM").unwrap_or_default();
+    if colorterm == "truecolor"
+        || colorterm == "24bit"
+        || term.contains("kitty")
+        || term.contains("truecolor")
+        || term.contains("direct")
+        || term.contains("24bit")
+    {
+        return ColorLevel::True;
+    }
+    if term.contains("256color") {
+        return ColorLevel::Ansi256;
+    }
+    ColorLevel::Basic
 }
 
 fn color_level() -> ColorLevel {
-*COLOR_LEVEL.get_or_init(detect_color_level)
+    *COLOR_LEVEL.get_or_init(detect_color_level)
 }
 
 fn reset_code() -> &'static str {
-match color_level() {
-ColorLevel::None => "",
-_ => "\x1b[0m",
-}
+    match color_level() {
+        ColorLevel::None => "",
+        _ => "\x1b[0m",
+    }
 }
 
 fn green_fg() -> String {
-match color_level() {
-ColorLevel::None => String::new(),
-ColorLevel::Basic => "\x1b[32m".to_string(),
-ColorLevel::Ansi256 => "\x1b[38;5;114m".to_string(),
-ColorLevel::True => "\x1b[38;2;166;227;161m".to_string(),
-}
+    match color_level() {
+        ColorLevel::None => String::new(),
+        ColorLevel::Basic => "\x1b[32m".to_string(),
+        ColorLevel::Ansi256 => "\x1b[38;5;114m".to_string(),
+        ColorLevel::True => "\x1b[38;2;166;227;161m".to_string(),
+    }
 }
 
 fn green_bold() -> String {
-match color_level() {
-ColorLevel::None => String::new(),
-ColorLevel::Basic => "\x1b[1;32m".to_string(),
-ColorLevel::Ansi256 => "\x1b[1;38;5;114m".to_string(),
-ColorLevel::True => "\x1b[1;38;2;166;227;161m".to_string(),
-}
+    match color_level() {
+        ColorLevel::None => String::new(),
+        ColorLevel::Basic => "\x1b[1;32m".to_string(),
+        ColorLevel::Ansi256 => "\x1b[1;38;5;114m".to_string(),
+        ColorLevel::True => "\x1b[1;38;2;166;227;161m".to_string(),
+    }
 }
 
 fn red_fg() -> String {
-match color_level() {
-ColorLevel::None => String::new(),
-ColorLevel::Basic => "\x1b[31m".to_string(),
-ColorLevel::Ansi256 => "\x1b[38;5;167m".to_string(),
-ColorLevel::True => "\x1b[38;2;243;139;168m".to_string(),
-}
+    match color_level() {
+        ColorLevel::None => String::new(),
+        ColorLevel::Basic => "\x1b[31m".to_string(),
+        ColorLevel::Ansi256 => "\x1b[38;5;167m".to_string(),
+        ColorLevel::True => "\x1b[38;2;243;139;168m".to_string(),
+    }
 }
 
 fn red_bold() -> String {
-match color_level() {
-ColorLevel::None => String::new(),
-ColorLevel::Basic => "\x1b[1;31m".to_string(),
-ColorLevel::Ansi256 => "\x1b[1;38;5;167m".to_string(),
-ColorLevel::True => "\x1b[1;38;2;243;139;168m".to_string(),
-}
+    match color_level() {
+        ColorLevel::None => String::new(),
+        ColorLevel::Basic => "\x1b[1;31m".to_string(),
+        ColorLevel::Ansi256 => "\x1b[1;38;5;167m".to_string(),
+        ColorLevel::True => "\x1b[1;38;2;243;139;168m".to_string(),
+    }
 }
 
 fn purple_fg() -> String {
-match color_level() {
-ColorLevel::None => String::new(),
-ColorLevel::Basic => "\x1b[35m".to_string(),
-ColorLevel::Ansi256 => "\x1b[38;5;183m".to_string(),
-ColorLevel::True => "\x1b[38;2;203;166;247m".to_string(),
-}
+    match color_level() {
+        ColorLevel::None => String::new(),
+        ColorLevel::Basic => "\x1b[35m".to_string(),
+        ColorLevel::Ansi256 => "\x1b[38;5;183m".to_string(),
+        ColorLevel::True => "\x1b[38;2;203;166;247m".to_string(),
+    }
 }
 
 fn blue_fg() -> String {
-match color_level() {
-ColorLevel::None => String::new(),
-ColorLevel::Basic => "\x1b[34m".to_string(),
-ColorLevel::Ansi256 => "\x1b[38;5;117m".to_string(),
-ColorLevel::True => "\x1b[38;2;137;180;250m".to_string(),
-}
+    match color_level() {
+        ColorLevel::None => String::new(),
+        ColorLevel::Basic => "\x1b[34m".to_string(),
+        ColorLevel::Ansi256 => "\x1b[38;5;117m".to_string(),
+        ColorLevel::True => "\x1b[38;2;137;180;250m".to_string(),
+    }
 }
 
 fn gray_fg() -> String {
-match color_level() {
-ColorLevel::None => String::new(),
-ColorLevel::Basic => "\x1b[90m".to_string(),
-ColorLevel::Ansi256 => "\x1b[38;5;245m".to_string(),
-ColorLevel::True => "\x1b[38;2;90;90;90m".to_string(),
-}
+    match color_level() {
+        ColorLevel::None => String::new(),
+        ColorLevel::Basic => "\x1b[90m".to_string(),
+        ColorLevel::Ansi256 => "\x1b[38;5;245m".to_string(),
+        ColorLevel::True => "\x1b[38;2;90;90;90m".to_string(),
+    }
 }
 
 fn get_hostname() -> &'static str {
@@ -365,7 +369,9 @@ fn is_valid_cmd(cmd: &str, aliases: &HashMap<String, String>, commands: &[String
             | "{"
             | "}"
             | "!"
-            | "pushd" | "popd" | "dirs"
+            | "pushd"
+            | "popd"
+            | "dirs"
     ) {
         return true;
     }
@@ -493,7 +499,13 @@ fn get_prompt(vars: &ShellVars, ps2: bool) -> String {
         }
     }
 
-    let user = env::var("USER").unwrap_or_else(|_| "user".to_string());
+    let uid = unsafe { libc::getuid() };
+    let user = if uid == 0 {
+        "root".to_string()
+    } else {
+        env::var("USER").unwrap_or_else(|_| "user".to_string())
+    };
+
     let dir = env::current_dir()
         .ok()
         .and_then(|p| {
@@ -510,9 +522,9 @@ fn get_prompt(vars: &ShellVars, ps2: bool) -> String {
         .unwrap_or_else(|| "~".to_string());
 
     let col = if vars.last_status == 0 {
-    green_fg()
+        green_fg()
     } else {
-    red_fg()
+        red_fg()
     };
 
     let lem_env = std::env::var("LEM_ENV").unwrap_or_default();
@@ -524,9 +536,11 @@ fn get_prompt(vars: &ShellVars, ps2: bool) -> String {
 
     let brace = purple_fg();
     let reset = reset_code();
+    let prompt_char = if uid == 0 { "#" } else { "$" };
+
     format!(
-    "{}{{{}{}@{}; {}{}}}{}{}${} ",
-    brace, reset, user, host, dir, brace, reset, col, reset
+        "{}{{{}{}@{}; {}{}}}{}{}{}{} ",
+        brace, reset, user, host, dir, brace, reset, col, prompt_char, reset
     )
 }
 
@@ -690,6 +704,8 @@ struct ShellCli {
     argv0: String,
     positional: Vec<String>,
     opts: Vec<(char, bool)>,
+    rcfile: Option<String>,
+    norc: bool,
 }
 
 fn parse_shell_cli(args: &[String]) -> ShellCli {
@@ -700,6 +716,8 @@ fn parse_shell_cli(args: &[String]) -> ShellCli {
         argv0: args.first().cloned().unwrap_or_else(|| "sfsh".to_string()),
         positional: Vec::new(),
         opts: Vec::new(),
+        rcfile: None,
+        norc: false,
     };
 
     let mut i = 1usize;
@@ -724,12 +742,13 @@ fn parse_shell_cli(args: &[String]) -> ShellCli {
         }
 
         if arg == "--version" {
-        cli.command = Some("echo GNU bash, version 5.2.37(1)-release (sfsh compatible)".to_string());
-        return cli;
+            cli.command =
+                Some("echo GNU bash, version 5.2.37(1)-release (sfsh compatible)".to_string());
+            return cli;
         }
         if arg == "--help" {
-        cli.command = Some("echo sfsh".to_string());
-        return cli;
+            cli.command = Some("echo sfsh".to_string());
+            return cli;
         }
         if arg == "--" {
             opts_end = true;
@@ -740,15 +759,48 @@ fn parse_shell_cli(args: &[String]) -> ShellCli {
         if arg == "-" {
             cli.use_stdin = true;
             i += 1;
-
             while i < args.len() {
                 cli.positional.push(args[i].clone());
                 i += 1;
             }
-
             break;
         }
-
+        if arg.starts_with("--") {
+            if arg == "--version" {
+                cli.command =
+                    Some("echo GNU bash, version 5.2.37(1)-release (sfsh compatible)".to_string());
+                return cli;
+            }
+            if arg == "--help" {
+                cli.command = Some("echo sfsh".to_string());
+                return cli;
+            }
+            if arg == "--rcfile" || arg == "--init-file" {
+                i += 1;
+                if i < args.len() {
+                    cli.rcfile = Some(args[i].clone());
+                }
+                i += 1;
+                continue;
+            }
+            if arg.starts_with("--rcfile=") {
+                cli.rcfile = Some(arg[9..].to_string());
+                i += 1;
+                continue;
+            }
+            if arg.starts_with("--init-file=") {
+                cli.rcfile = Some(arg[12..].to_string());
+                i += 1;
+                continue;
+            }
+            if arg == "--norc" {
+                cli.norc = true;
+                i += 1;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
         if arg.starts_with('-') && arg.len() > 1 {
             let chars: Vec<char> = arg.chars().collect();
             let mut j = 1usize;
@@ -863,9 +915,49 @@ pub fn sfsh_main() -> Result<(), ReadlineError> {
     use std::io::Read;
 
     let args: Vec<String> = env::args().collect();
+    let tool_name = Path::new(&args[0])
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    match tool_name {
+        "true" | "false" | "echo" | "printf" | "pwd" | "test" | "[" | "whoami" => {
+            let mut tool_vars = ShellVars::new();
+            let mut tool_aliases: HashMap<String, String> = HashMap::new();
+            let mut tool_funcs: HashMap<String, AstCommand> = HashMap::new();
+            let mut tool_jobs = JobTable::new();
+            let mut tool_args = args.clone();
+            if !tool_args.is_empty() {
+                tool_args[0] = tool_name.to_string();
+            }
+            let result = run_builtin(
+                tool_name,
+                &tool_args,
+                &mut tool_vars,
+                &mut tool_aliases,
+                &mut tool_funcs,
+                &mut tool_jobs,
+                shell_pgid,
+            )
+            .unwrap_or(ExecResult::Value(0));
+            let code = match result {
+                ExecResult::Value(v) | ExecResult::Return(v) | ExecResult::Exit(v) => v,
+                _ => 0,
+            };
+            shell_exit(code);
+        }
+        _ => {}
+    }
     let cli = parse_shell_cli(&args);
-    if !std::io::stdin().is_terminal() || cli.command.is_some() || cli.script.is_some() || cli.use_stdin {
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("/tmp/sfsh-debug.log") {
+    if !std::io::stdin().is_terminal()
+        || cli.command.is_some()
+        || cli.script.is_some()
+        || cli.use_stdin
+    {
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open("/tmp/sfsh-debug.log")
+        {
             use std::io::Write;
             let _ = writeln!(f, "ARGV {:?}", args);
             if let Some(ref c) = cli.command {
@@ -880,7 +972,26 @@ pub fn sfsh_main() -> Result<(), ReadlineError> {
     for (c, on) in cli.opts {
         vars.set_opt(c, on);
     }
-
+    if cli.command.is_some()
+        || cli.script.is_some()
+        || cli.use_stdin
+        || !std::io::stdin().is_terminal()
+    {
+        if let Ok(bash_env) = env::var("BASH_ENV") {
+            if !bash_env.is_empty() {
+                if let Ok(content) = fs::read_to_string(&bash_env) {
+                    execute_script(
+                        &content,
+                        &mut vars,
+                        &mut aliases,
+                        &mut funcs,
+                        &mut jobs,
+                        shell_pgid,
+                    );
+                }
+            }
+        }
+    }
     if let Some(cmd) = cli.command {
         vars.argv0 = cli.argv0;
         vars.set_positional(cli.positional);
@@ -908,9 +1019,9 @@ pub fn sfsh_main() -> Result<(), ReadlineError> {
         } else {
             match std::fs::read_to_string(&script) {
                 Ok(c) => c,
-                Err(_) => {
-                    eprintln!("sfsh: {}: cannot open", script);
-                    shell_exit(127);
+                Err(e) => {
+                    eprintln!("sfsh: {}: {}", script, e);
+                    shell_exit(126);
                 }
             }
         };
@@ -964,6 +1075,18 @@ pub fn sfsh_main() -> Result<(), ReadlineError> {
         shell_exit(code);
     }
 
+    if let Some(ref rcfile) = cli.rcfile {
+        if let Ok(content) = fs::read_to_string(rcfile) {
+            execute_script(
+                &content,
+                &mut vars,
+                &mut aliases,
+                &mut funcs,
+                &mut jobs,
+                shell_pgid,
+            );
+        }
+    }
     load_sfsrc(&mut vars, &mut aliases, &mut funcs, &mut jobs, shell_pgid);
 
     let config = Config::builder()
@@ -998,9 +1121,9 @@ pub fn sfsh_main() -> Result<(), ReadlineError> {
         }
 
         let prompt = if is_continuation {
-        format!("{}>>{} ", blue_fg(), reset_code())
+            format!("{}>>{} ", blue_fg(), reset_code())
         } else {
-        get_prompt(&vars, false)
+            get_prompt(&vars, false)
         };
 
         match rl.readline(&prompt) {

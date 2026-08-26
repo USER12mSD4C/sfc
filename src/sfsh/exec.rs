@@ -500,7 +500,7 @@ fn is_shell_builtin(name: &str) -> bool {
             | "command"
             | "readonly"
             | "times"
-            | "getopts" | "lem" | "pushd" | "popd" | "dirs"
+            | "getopts" | "getopt" | "lem" | "pushd" | "popd" | "dirs" | "declare" | "typeset" | "shopt" | "caller" | "let"
     )
 }
 
@@ -722,7 +722,7 @@ assignments: &[(String, Word)],
             };
 
             if let Some(errno) = err.raw_os_error() {
-                if errno == libc::ENOEXEC {
+                if errno == libc::ENOEXEC || errno == libc::EACCES {
                     if let Ok(content) = std::fs::read_to_string(&first) {
                         for (name, val) in &assignment_values {
                             vars.set(name, val, true);
@@ -931,7 +931,7 @@ fn execute_pipeline(
                     };
 
                     if let Some(errno) = err.raw_os_error() {
-                        if errno == libc::ENOEXEC {
+                        if errno == libc::ENOEXEC || errno == libc::EACCES {
                             if let Ok(content) = std::fs::read_to_string(&first) {
                                 for (name, val) in &assignment_values {
                                     vars.set(name, val, true);
@@ -1347,6 +1347,10 @@ fn eval_cond(
         CondExpr::Not(inner) => !eval_cond(inner, vars, aliases, funcs),
         CondExpr::Paren(inner) => eval_cond(inner, vars, aliases, funcs),
         CondExpr::Unary(op, word) => {
+            if op == "-v" || op == "-R" {
+                let name = crate::sfsh::parser::word_str(word);
+                return vars.get(&name).is_some();
+            }
             let val = expand_assignment(word, vars, aliases, funcs);
             eval_cond_unary(op, &val)
         }
@@ -1372,6 +1376,41 @@ fn eval_cond(
                     }
                 }
                 "=~" => regex_match(&rhs, &lhs),
+                "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge" => {
+                    let l: i64 = lhs.parse().unwrap_or(0);
+                    let r: i64 = rhs.parse().unwrap_or(0);
+                    match op.as_str() {
+                        "-eq" => l == r,
+                        "-ne" => l != r,
+                        "-lt" => l < r,
+                        "-le" => l <= r,
+                        "-gt" => l > r,
+                        "-ge" => l >= r,
+                        _ => false,
+                    }
+                }
+                "-nt" | "-ot" | "-ef" => {
+                    use std::os::unix::fs::MetadataExt;
+                    let ma = std::fs::metadata(&lhs).ok();
+                    let mb = std::fs::metadata(&rhs).ok();
+                    match op.as_str() {
+                        "-nt" => match (ma.as_ref().and_then(|m| m.modified().ok()), mb.as_ref().and_then(|m| m.modified().ok())) {
+                            (Some(ta), Some(tb)) => ta > tb,
+                            (Some(_), None) => true,
+                            _ => false,
+                        },
+                        "-ot" => match (ma.as_ref().and_then(|m| m.modified().ok()), mb.as_ref().and_then(|m| m.modified().ok())) {
+                            (Some(ta), Some(tb)) => ta < tb,
+                            (None, Some(_)) => true,
+                            _ => false,
+                        },
+                        "-ef" => match (ma, mb) {
+                            (Some(a), Some(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+                            _ => false,
+                        },
+                        _ => false,
+                    }
+                }
                 _ => false,
             }
         }
@@ -1391,9 +1430,9 @@ fn eval_cond_unary(op: &str, val: &str) -> bool {
             .map(|m| m.file_type().is_symlink())
             .unwrap_or(false),
         "-s" => std::fs::metadata(val).map(|m| m.len() > 0).unwrap_or(false),
-        "-r" => cond_access(val, libc::R_OK),
-        "-w" => cond_access(val, libc::W_OK),
-        "-x" => cond_access(val, libc::X_OK),
+        "-r" => std::fs::metadata(val).map(|m| (m.permissions().mode() & 0o444) != 0).unwrap_or(false),
+        "-w" => std::fs::metadata(val).map(|m| (m.permissions().mode() & 0o222) != 0).unwrap_or(false),
+        "-x" => std::fs::metadata(val).map(|m| (m.permissions().mode() & 0o111) != 0).unwrap_or(false),
         "-b" | "-c" | "-p" | "-S" => {
             let mode = std::fs::metadata(val)
                 .map(|m| m.permissions().mode())
@@ -1436,12 +1475,7 @@ fn eval_cond_unary(op: &str, val: &str) -> bool {
     }
 }
 
-fn cond_access(path: &str, mode: libc::c_int) -> bool {
-    match std::ffi::CString::new(path) {
-        Ok(c) => unsafe { libc::access(c.as_ptr(), mode) == 0 },
-        Err(_) => false,
-    }
-}
+
 
 fn cond_word_is_quoted(w: &Word) -> bool {
     w.0.iter().any(|p| {

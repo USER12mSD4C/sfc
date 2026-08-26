@@ -81,12 +81,18 @@ pub fn run_builtin(
         "false" => Some(ExecResult::Value(1)),
         "printf" => Some(ExecResult::Value(builtin_printf(args))),
         "pwd" => Some(ExecResult::Value(builtin_pwd())),
+        "whoami" => Some(ExecResult::Value(builtin_whoami())),
         "command" => Some(ExecResult::Value(builtin_command(
             args, vars, aliases, funcs, jobs, shell_pgid,
         ))),
         "readonly" => Some(ExecResult::Value(builtin_readonly(args, vars))),
         "times" => Some(ExecResult::Value(builtin_times())),
         "getopts" => Some(ExecResult::Value(builtin_getopts(args, vars))),
+        "getopt" => Some(ExecResult::Value(builtin_getopt(args))),
+        "declare" | "typeset" => Some(ExecResult::Value(builtin_declare(args, vars))),
+        "shopt" => Some(ExecResult::Value(0)),
+        "caller" => Some(ExecResult::Value(0)),
+        "let" => Some(ExecResult::Value(builtin_let(args, vars))),
         "lem" => Some(ExecResult::Value(builtin_lem(args))),
         "pushd" => Some(ExecResult::Value(builtin_pushd(args, vars))),
         "popd" => Some(ExecResult::Value(builtin_popd(args, vars))),
@@ -271,7 +277,7 @@ fn builtin_source(
     let content = match std::fs::read_to_string(file) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("source: {}", e);
+            eprintln!("source: {}: {}", file, e);
             return 1;
         }
     };
@@ -591,13 +597,6 @@ fn test_expr(args: &[String]) -> i32 {
 
         let a = &args[1];
 
-        let access_ok = |path: &str, mode: libc::c_int| -> bool {
-            match std::ffi::CString::new(path) {
-                Ok(c) => unsafe { libc::access(c.as_ptr(), mode) == 0 },
-                Err(_) => false,
-            }
-        };
-
         let mode_of = |path: &str| -> Option<u32> {
             std::fs::metadata(path)
                 .ok()
@@ -627,9 +626,9 @@ fn test_expr(args: &[String]) -> i32 {
                     1
                 }
             }
-            "-r" => return if access_ok(a, libc::R_OK) { 0 } else { 1 },
-            "-w" => return if access_ok(a, libc::W_OK) { 0 } else { 1 },
-            "-x" => return if access_ok(a, libc::X_OK) { 0 } else { 1 },
+            "-r" => return if mode_of(a).map(|m| (m & 0o444) != 0).unwrap_or(false) { 0 } else { 1 },
+            "-w" => return if mode_of(a).map(|m| (m & 0o222) != 0).unwrap_or(false) { 0 } else { 1 },
+            "-x" => return if mode_of(a).map(|m| (m & 0o111) != 0).unwrap_or(false) { 0 } else { 1 },
             "-b" => {
                 return if mode_of(a)
                     .map(|mode| (mode & libc::S_IFMT) == libc::S_IFBLK)
@@ -919,7 +918,7 @@ fn is_shell_builtin(name: &str) -> bool {
             | "command"
             | "readonly"
             | "times"
-            | "getopts" | "lem" | "pushd" | "popd" | "dirs"
+            | "getopts" | "getopt" | "lem" | "pushd" | "popd" | "dirs" | "declare" | "typeset" | "shopt" | "caller" | "let"
     )
 }
 
@@ -1343,6 +1342,26 @@ fn builtin_printf(args: &[String]) -> i32 {
     0
 }
 
+fn builtin_whoami() -> i32 {
+    unsafe {
+        let uid = libc::geteuid();
+        let pw = libc::getpwuid(uid);
+        if !pw.is_null() {
+            let name = std::ffi::CStr::from_ptr((*pw).pw_name);
+            if let Ok(s) = name.to_str() {
+                println!("{}", s);
+                return 0;
+            }
+        }
+    }
+    if let Ok(user) = std::env::var("USER") {
+        println!("{}", user);
+        return 0;
+    }
+    eprintln!("whoami: cannot find name for user ID");
+    1
+}
+
 fn builtin_pwd() -> i32 {
     match std::env::current_dir() {
         Ok(p) => {
@@ -1507,6 +1526,170 @@ fn builtin_times() -> i32 {
         );
     }
 
+    0
+}
+
+fn builtin_declare(args: &[String], vars: &mut ShellVars) -> i32 {
+    let mut i = 1;
+    let mut export = false;
+    let mut readonly = false;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--" {
+            i += 1;
+            break;
+        }
+        if arg.starts_with('-') && arg.len() > 1 {
+            for c in arg[1..].chars() {
+                match c {
+                    'x' => export = true,
+                    'r' => readonly = true,
+                    'A' | 'a' | 'i' | 'l' | 'u' | 'p' | 'g' | 'n' => {}
+                    _ => {}
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if arg.starts_with('+') && arg.len() > 1 {
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    for arg in &args[i..] {
+        if let Some((k, v)) = arg.split_once('=') {
+            vars.set(k, v, export);
+            if readonly {
+                vars.mark_readonly(k);
+            }
+        } else {
+            if !arg.is_empty() {
+                if vars.get(arg).is_none() {
+                    vars.set(arg, "", export);
+                }
+                if readonly {
+                    vars.mark_readonly(arg);
+                }
+            }
+        }
+    }
+    0
+}
+
+fn builtin_let(args: &[String], vars: &mut ShellVars) -> i32 {
+    if args.len() < 2 {
+        return 1;
+    }
+    let expr = args[1..].join(" ");
+    let val = crate::sfsh::expand::eval_arith(&expr, vars);
+    let n: i64 = val.parse().unwrap_or(0);
+    if n != 0 { 0 } else { 1 }
+}
+
+
+fn builtin_getopt(args: &[String]) -> i32 {
+    let mut optstring = String::new();
+    let mut longopts = String::new();
+    let mut i = 1;
+    while i < args.len() {
+        if args[i] == "-o" {
+            i += 1;
+            if i < args.len() { optstring = args[i].clone(); }
+        } else if args[i] == "--long" {
+            i += 1;
+            if i < args.len() { longopts = args[i].clone(); }
+        } else if args[i] == "--" {
+            i += 1;
+            break;
+        } else if args[i].starts_with("-o") && args[i].len() > 2 {
+            optstring = args[i][2..].to_string();
+        } else if args[i].starts_with("--long=") {
+            longopts = args[i][7..].to_string();
+        }
+        i += 1;
+    }
+
+    let mut result = Vec::new();
+    let mut params = Vec::new();
+
+    let short_opts: Vec<(char, bool)> = {
+        let mut v = Vec::new();
+        let mut chars = optstring.chars().peekable();
+        while let Some(c) = chars.next() {
+            let has_arg = chars.peek() == Some(&':');
+            if has_arg { chars.next(); }
+            v.push((c, has_arg));
+        }
+        v
+    };
+
+    let long_opts: Vec<(String, bool)> = longopts.split(',')
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            if let Some(name) = s.strip_suffix(':') {
+                (name.to_string(), true)
+            } else {
+                (s.to_string(), false)
+            }
+        })
+        .collect();
+
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--" {
+            result.push("--".to_string());
+            i += 1;
+            while i < args.len() {
+                params.push(args[i].clone());
+                i += 1;
+            }
+            break;
+        }
+        if arg.starts_with("--") {
+            let name = &arg[2..];
+            if let Some((_, has_arg)) = long_opts.iter().find(|(n, _)| n == name) {
+                result.push(format!("--{}", name));
+                if *has_arg {
+                    i += 1;
+                    if i < args.len() {
+                        result.push(format!("'{}'", args[i].replace('\'', "'\\''")));
+                    }
+                }
+            } else {
+                eprintln!("getopt: unrecognized option '{}'", arg);
+                return 1;
+            }
+        } else if arg.starts_with('-') && arg.len() > 1 {
+            let mut chars = arg[1..].chars().peekable();
+            while let Some(c) = chars.next() {
+                if let Some((_, has_arg)) = short_opts.iter().find(|(o, _)| *o == c) {
+                    result.push(format!("-{}", c));
+                    if *has_arg {
+                        let rest: String = chars.collect();
+                        if !rest.is_empty() {
+                            result.push(format!("'{}'", rest.replace('\'', "'\\''")));
+                        } else {
+                            i += 1;
+                            if i < args.len() {
+                                result.push(format!("'{}'", args[i].replace('\'', "'\\''")));
+                            }
+                        }
+                        break;
+                    }
+                } else {
+                    eprintln!("getopt: invalid option -- '{}'", c);
+                    return 1;
+                }
+            }
+        } else {
+            params.push(arg.clone());
+        }
+        i += 1;
+    }
+
+    result.extend(params.iter().map(|s| format!("'{}'", s.replace('\'', "'\\''"))));
+    println!("{}", result.join(" "));
     0
 }
 
