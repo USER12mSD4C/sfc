@@ -204,10 +204,6 @@ fn passwd_main() -> i32 {
             eprintln!("passwd: empty password rejected");
             continue;
         }
-        if candidate.len() < 6 {
-            eprintln!("Bad password: too short");
-            continue;
-        }
         break candidate;
     };
 
