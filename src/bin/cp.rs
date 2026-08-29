@@ -2,11 +2,11 @@
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::os::unix::ffi::OsStrExt;
 
 const VERSION: &str = "cp (sfc coreutils) 0.1.0";
 const HELP: &str = "Usage: cp [OPTION]... [-T] SOURCE DEST\n\
@@ -354,13 +354,15 @@ fn copy_file(src: &Path, dest: &Path, meta: &fs::Metadata, opts: &Options) -> io
     let mut dest_file = OpenOptions::new()
         .write(true)
         .create(true)
-        .truncate(true)
         .mode(meta.mode())
         .open(dest)?;
 
     let src_fd = src_file.as_raw_fd();
     let dest_fd = dest_file.as_raw_fd();
 
+    unsafe {
+        libc::ftruncate(dest_fd, 0);
+    }
     let mut copied = false;
 
     if opts.reflink != When::Never {
@@ -457,6 +459,10 @@ fn copy_file(src: &Path, dest: &Path, meta: &fs::Metadata, opts: &Options) -> io
         }
     }
 
+    unsafe {
+        libc::ftruncate(dest_fd, meta.len() as i64);
+    }
+
     if opts.verbose {
         println!("'{}' -> '{}'", src.display(), dest.display());
     }
@@ -521,12 +527,7 @@ fn copy_dir(src: &Path, dest: &Path, opts: &Options) -> io::Result<()> {
             },
         ];
         unsafe {
-            libc::utimensat(
-                libc::AT_FDCWD,
-                dest_c.as_ptr(),
-                times.as_ptr(),
-                0,
-            );
+            libc::utimensat(libc::AT_FDCWD, dest_c.as_ptr(), times.as_ptr(), 0);
         }
     }
 

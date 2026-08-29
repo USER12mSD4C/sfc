@@ -57,31 +57,31 @@ pub fn lex(input: &str) -> Vec<Token> {
         }
 
         if starts_with_arith_command(&mut cs) {
-    let raw = read_raw_arith_command(&mut cs);
-    t.push(Token::Word(Word(vec![WordPart::SQuote(raw)])));
-    continue;
-}
-if starts_with_procsub(&mut cs) {
-        let w = read_word(&mut cs);
-        if !w.is_empty() {
-        if let Some(strip) = expect_heredoc.take() {
-        let (delim, _quoted) = parse_heredoc_delim(&w);
-        pending_heredocs.push((strip, delim));
+            let raw = read_raw_arith_command(&mut cs);
+            t.push(Token::Word(Word(vec![WordPart::SQuote(raw)])));
+            continue;
         }
-        let parsed = if in_cond {
-        parse_word_cond(&w)
-        } else {
-        parse_word(&w)
-        };
-        if w == "[[" {
-        in_cond = true;
-        }
-        if w == "]]" {
-        in_cond = false;
-        }
-        t.push(Token::Word(parsed));
-        }
-        continue;
+        if starts_with_procsub(&mut cs) {
+            let w = read_word(&mut cs);
+            if !w.is_empty() {
+                if let Some(strip) = expect_heredoc.take() {
+                    let (delim, _quoted) = parse_heredoc_delim(&w);
+                    pending_heredocs.push((strip, delim));
+                }
+                let parsed = if in_cond {
+                    parse_word_cond(&w)
+                } else {
+                    parse_word(&w)
+                };
+                if w == "[[" {
+                    in_cond = true;
+                }
+                if w == "]]" {
+                    in_cond = false;
+                }
+                t.push(Token::Word(parsed));
+            }
+            continue;
         }
         if let Some(op) = read_op(&mut cs) {
             if op == "<<" {
@@ -103,19 +103,19 @@ if starts_with_procsub(&mut cs) {
             }
 
             if let Ok(n) = w.parse::<u32>() {
-            if starts_with_procsub(&mut cs) {
-            let op_char = cs.clone().next().unwrap();
-            t.push(Token::IoNumber(n));
-            t.push(Token::Op(op_char.to_string()));
-            continue;
-            }
-            let mut clone = cs.clone();
-            if let Some(op) = read_op(&mut clone) {
-            if is_redir_op(&op) {
-            t.push(Token::IoNumber(n));
-            continue;
-            }
-            }
+                if starts_with_procsub(&mut cs) {
+                    let op_char = cs.clone().next().unwrap();
+                    t.push(Token::IoNumber(n));
+                    t.push(Token::Op(op_char.to_string()));
+                    continue;
+                }
+                let mut clone = cs.clone();
+                if let Some(op) = read_op(&mut clone) {
+                    if is_redir_op(&op) {
+                        t.push(Token::IoNumber(n));
+                        continue;
+                    }
+                }
             }
 
             let parsed = if in_cond {
@@ -141,7 +141,10 @@ if starts_with_procsub(&mut cs) {
 }
 
 fn is_redir_op(s: &str) -> bool {
-    matches!(s, "<<<" | "<" | ">" | ">>" | "<<-" | "<<" | "<&" | ">&" | "<>" | "&>")
+    matches!(
+        s,
+        "<<<" | "<" | ">" | ">>" | "<<-" | "<<" | "<&" | ">&" | "<>" | "&>"
+    )
 }
 
 fn read_op(cs: &mut std::iter::Peekable<std::str::Chars>) -> Option<String> {
@@ -178,21 +181,21 @@ fn read_word(cs: &mut std::iter::Peekable<std::str::Chars>) -> String {
         }
 
         if c == '<' || c == '>' {
-        let mut clone = cs.clone();
-        clone.next();
-        if let Some(&'(') = clone.peek() {
-        if !s.is_empty() && s.chars().all(|x| x.is_ascii_digit()) {
-        break;
-        }
-        s.push_str(&read_raw_procsub(cs));
-        continue;
-        }
+            let mut clone = cs.clone();
+            clone.next();
+            if let Some(&'(') = clone.peek() {
+                if !s.is_empty() && s.chars().all(|x| x.is_ascii_digit()) {
+                    break;
+                }
+                s.push_str(&read_raw_procsub(cs));
+                continue;
+            }
         }
         {
-        let mut clone = cs.clone();
-        if read_op(&mut clone).is_some() {
-        break;
-        }
+            let mut clone = cs.clone();
+            if read_op(&mut clone).is_some() {
+                break;
+            }
         }
 
         if c == '\\' {
@@ -499,11 +502,11 @@ pub fn parse_word(s: &str) -> Word {
         } else if c == '~' && parts.is_empty() {
             parts.push(read_tilde(&mut cs));
         } else if c == '$' {
-        parts.push(read_dollar(&mut cs));
+            parts.push(read_dollar(&mut cs));
         } else if is_procsub_at(&mut cs) {
-        parts.push(read_procsub_part(&mut cs));
+            parts.push(read_procsub_part(&mut cs));
         } else {
-        let part = read_lit(&mut cs);
+            let part = read_lit(&mut cs);
 
             if let WordPart::Lit(ref text) = part {
                 if text.is_empty() {
@@ -530,11 +533,11 @@ pub fn parse_word_cond(s: &str) -> Word {
         } else if c == '"' {
             parts.push(read_dquote(&mut cs));
         } else if c == '$' {
-        parts.push(read_dollar(&mut cs));
+            parts.push(read_dollar(&mut cs));
         } else if is_procsub_at(&mut cs) {
-        parts.push(read_procsub_part(&mut cs));
+            parts.push(read_procsub_part(&mut cs));
         } else {
-        parts.push(read_lit_cond(&mut cs));
+            parts.push(read_lit_cond(&mut cs));
         }
     }
 
@@ -866,6 +869,50 @@ fn read_dollar(cs: &mut std::iter::Peekable<std::str::Chars>) -> WordPart {
     WordPart::Param(name, None)
 }
 
+fn split_replace_parts(s: &str) -> (String, String) {
+    let mut pat = String::new();
+    let mut rep = String::new();
+    let mut in_rep = false;
+    let mut chars = s.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            if let Some(&x) = chars.peek() {
+                chars.next();
+
+                if x == '/' {
+                    if in_rep {
+                        rep.push('/');
+                    } else {
+                        pat.push('/');
+                    }
+                } else {
+                    if in_rep {
+                        rep.push(x);
+                    } else {
+                        pat.push(x);
+                    }
+                }
+
+                continue;
+            }
+        }
+
+        if c == '/' && !in_rep {
+            in_rep = true;
+            continue;
+        }
+
+        if in_rep {
+            rep.push(c);
+        } else {
+            pat.push(c);
+        }
+    }
+
+    (pat, rep)
+}
+
 fn parse_param_expansion(inner: &str) -> (String, Option<ParamOp>) {
     if let Some(name) = inner.strip_prefix('#') {
         return (name.to_string(), Some(ParamOp::Len));
@@ -873,15 +920,35 @@ fn parse_param_expansion(inner: &str) -> (String, Option<ParamOp>) {
 
     let chars: Vec<char> = inner.chars().collect();
     let mut idx = 0;
+    let mut bracket = false;
+
     while idx < chars.len() {
         let c = chars[idx];
-        if idx > 0 && matches!(c, ':' | '-' | '=' | '?' | '+' | '#' | '%') {
+
+        if c == '[' && idx > 0 {
+            bracket = true;
+            idx += 1;
+            continue;
+        }
+
+        if bracket {
+            if c == ']' {
+                bracket = false;
+            }
+
+            idx += 1;
+            continue;
+        }
+
+        if idx > 0 && matches!(c, ':' | '-' | '=' | '?' | '+' | '#' | '%' | '/' | '^' | ',') {
             break;
         }
+
         idx += 1;
     }
 
     let name: String = chars[..idx].iter().collect();
+
     if idx == chars.len() {
         return (name, None);
     }
@@ -893,6 +960,7 @@ fn parse_param_expansion(inner: &str) -> (String, Option<ParamOp>) {
         ':' => {
             if let Some(op2) = rest.chars().next() {
                 let tail: String = rest.chars().skip(1).collect();
+
                 match op2 {
                     '-' => Some(ParamOp::Def(tail, true)),
                     '=' => Some(ParamOp::Assign(tail, true)),
@@ -930,8 +998,43 @@ fn parse_param_expansion(inner: &str) -> (String, Option<ParamOp>) {
                 Some(ParamOp::RemSB(rest))
             }
         }
+        '/' => {
+            let mut all = false;
+            let mut tail = rest.as_str();
+
+            if let Some(t) = tail.strip_prefix('/') {
+                all = true;
+                tail = t;
+            }
+
+            if let Some(t) = tail.strip_prefix('#') {
+                let (pat, rep) = split_replace_parts(t);
+                Some(ParamOp::ReplacePrefix(pat, rep))
+            } else if let Some(t) = tail.strip_prefix('%') {
+                let (pat, rep) = split_replace_parts(t);
+                Some(ParamOp::ReplaceSuffix(pat, rep))
+            } else {
+                let (pat, rep) = split_replace_parts(tail);
+                Some(ParamOp::Replace(pat, rep, all))
+            }
+        }
+        '^' => {
+            if rest.starts_with('^') {
+                Some(ParamOp::UpperAll)
+            } else {
+                Some(ParamOp::UpperFirst)
+            }
+        }
+        ',' => {
+            if rest.starts_with(',') {
+                Some(ParamOp::LowerAll)
+            } else {
+                Some(ParamOp::LowerFirst)
+            }
+        }
         _ => None,
     };
+
     (name, op)
 }
 
@@ -993,130 +1096,130 @@ fn read_heredoc_body(
 }
 
 fn starts_with_procsub(cs: &mut std::iter::Peekable<std::str::Chars>) -> bool {
-let mut clone = cs.clone();
-if let Some(c1) = clone.next() {
-if c1 == '<' || c1 == '>' {
-if let Some(c2) = clone.next() {
-return c2 == '(';
-}
-}
-}
-false
+    let mut clone = cs.clone();
+    if let Some(c1) = clone.next() {
+        if c1 == '<' || c1 == '>' {
+            if let Some(c2) = clone.next() {
+                return c2 == '(';
+            }
+        }
+    }
+    false
 }
 
 fn is_procsub_at(cs: &mut std::iter::Peekable<std::str::Chars>) -> bool {
-starts_with_procsub(cs)
+    starts_with_procsub(cs)
 }
 
 fn read_raw_procsub(cs: &mut std::iter::Peekable<std::str::Chars>) -> String {
-let mut out = String::new();
-let first = cs.next().unwrap();
-out.push(first);
-if let Some(second) = cs.next() {
-out.push(second);
-}
-let mut depth = 1;
-let mut in_s = false;
-let mut in_d = false;
-while let Some(&c) = cs.peek() {
-cs.next();
-out.push(c);
-if in_s {
-if c == '\'' {
-in_s = false;
-}
-continue;
-}
-if in_d {
-if c == '"' {
-in_d = false;
-}
-continue;
-}
-match c {
-'\'' => in_s = true,
-'"' => in_d = true,
-'(' => depth += 1,
-')' => {
-depth -= 1;
-if depth == 0 {
-break;
-}
-}
-_ => {}
-}
-}
-out
+    let mut out = String::new();
+    let first = cs.next().unwrap();
+    out.push(first);
+    if let Some(second) = cs.next() {
+        out.push(second);
+    }
+    let mut depth = 1;
+    let mut in_s = false;
+    let mut in_d = false;
+    while let Some(&c) = cs.peek() {
+        cs.next();
+        out.push(c);
+        if in_s {
+            if c == '\'' {
+                in_s = false;
+            }
+            continue;
+        }
+        if in_d {
+            if c == '"' {
+                in_d = false;
+            }
+            continue;
+        }
+        match c {
+            '\'' => in_s = true,
+            '"' => in_d = true,
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 fn read_procsub_part(cs: &mut std::iter::Peekable<std::str::Chars>) -> WordPart {
-let kind = cs.next().unwrap();
-let _ = cs.next();
-let mut inner = String::new();
-let mut depth = 1;
-let mut in_s = false;
-let mut in_d = false;
-while let Some(&c) = cs.peek() {
-if in_s {
-cs.next();
-inner.push(c);
-if c == '\'' {
-in_s = false;
-}
-continue;
-}
-if in_d {
-if c == '\\' {
-cs.next();
-inner.push('\\');
-if let Some(&x) = cs.peek() {
-cs.next();
-inner.push(x);
-}
-continue;
-}
-cs.next();
-inner.push(c);
-if c == '"' {
-in_d = false;
-}
-continue;
-}
-match c {
-'\'' => {
-cs.next();
-inner.push(c);
-in_s = true;
-}
-'"' => {
-cs.next();
-inner.push(c);
-in_d = true;
-}
-'(' => {
-cs.next();
-inner.push(c);
-depth += 1;
-}
-')' => {
-cs.next();
-depth -= 1;
-if depth == 0 {
-break;
-}
-inner.push(c);
-}
-_ => {
-cs.next();
-inner.push(c);
-}
-}
-}
-if kind == '<' {
-WordPart::ProcSubIn(inner)
-} else {
-WordPart::ProcSubOut(inner)
-}
+    let kind = cs.next().unwrap();
+    let _ = cs.next();
+    let mut inner = String::new();
+    let mut depth = 1;
+    let mut in_s = false;
+    let mut in_d = false;
+    while let Some(&c) = cs.peek() {
+        if in_s {
+            cs.next();
+            inner.push(c);
+            if c == '\'' {
+                in_s = false;
+            }
+            continue;
+        }
+        if in_d {
+            if c == '\\' {
+                cs.next();
+                inner.push('\\');
+                if let Some(&x) = cs.peek() {
+                    cs.next();
+                    inner.push(x);
+                }
+                continue;
+            }
+            cs.next();
+            inner.push(c);
+            if c == '"' {
+                in_d = false;
+            }
+            continue;
+        }
+        match c {
+            '\'' => {
+                cs.next();
+                inner.push(c);
+                in_s = true;
+            }
+            '"' => {
+                cs.next();
+                inner.push(c);
+                in_d = true;
+            }
+            '(' => {
+                cs.next();
+                inner.push(c);
+                depth += 1;
+            }
+            ')' => {
+                cs.next();
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+                inner.push(c);
+            }
+            _ => {
+                cs.next();
+                inner.push(c);
+            }
+        }
+    }
+    if kind == '<' {
+        WordPart::ProcSubIn(inner)
+    } else {
+        WordPart::ProcSubOut(inner)
+    }
 }
 
 fn starts_with_arith_command(cs: &mut std::iter::Peekable<std::str::Chars>) -> bool {

@@ -68,6 +68,7 @@ pub fn run_builtin(
         "bg" => Some(ExecResult::Value(builtin_bg(args, jobs))),
         "jobs" => Some(ExecResult::Value(builtin_jobs(jobs))),
         "disown" => Some(ExecResult::Value(builtin_disown(args, jobs))),
+        "kill" => Some(ExecResult::Value(builtin_kill(args, jobs))),
         "return" => Some(ExecResult::Return(
             args.get(1)
                 .and_then(|s| s.parse().ok())
@@ -598,17 +599,33 @@ fn test_expr(args: &[String]) -> i32 {
         let a = &args[1];
 
         let mode_of = |path: &str| -> Option<u32> {
-            std::fs::metadata(path)
-                .ok()
-                .map(|m| m.permissions().mode())
+            std::fs::metadata(path).ok().map(|m| m.permissions().mode())
         };
 
         match args[0].as_str() {
             "-z" => return if a.is_empty() { 0 } else { 1 },
             "-n" => return if a.is_empty() { 1 } else { 0 },
-            "-e" => return if std::path::Path::new(a).exists() { 0 } else { 1 },
-            "-f" => return if std::path::Path::new(a).is_file() { 0 } else { 1 },
-            "-d" => return if std::path::Path::new(a).is_dir() { 0 } else { 1 },
+            "-e" => {
+                return if std::path::Path::new(a).exists() {
+                    0
+                } else {
+                    1
+                }
+            }
+            "-f" => {
+                return if std::path::Path::new(a).is_file() {
+                    0
+                } else {
+                    1
+                }
+            }
+            "-d" => {
+                return if std::path::Path::new(a).is_dir() {
+                    0
+                } else {
+                    1
+                }
+            }
             "-h" | "-L" => {
                 return if std::fs::symlink_metadata(a)
                     .map(|m| m.file_type().is_symlink())
@@ -626,9 +643,27 @@ fn test_expr(args: &[String]) -> i32 {
                     1
                 }
             }
-            "-r" => return if mode_of(a).map(|m| (m & 0o444) != 0).unwrap_or(false) { 0 } else { 1 },
-            "-w" => return if mode_of(a).map(|m| (m & 0o222) != 0).unwrap_or(false) { 0 } else { 1 },
-            "-x" => return if mode_of(a).map(|m| (m & 0o111) != 0).unwrap_or(false) { 0 } else { 1 },
+            "-r" => {
+                return if mode_of(a).map(|m| (m & 0o444) != 0).unwrap_or(false) {
+                    0
+                } else {
+                    1
+                }
+            }
+            "-w" => {
+                return if mode_of(a).map(|m| (m & 0o222) != 0).unwrap_or(false) {
+                    0
+                } else {
+                    1
+                }
+            }
+            "-x" => {
+                return if mode_of(a).map(|m| (m & 0o111) != 0).unwrap_or(false) {
+                    0
+                } else {
+                    1
+                }
+            }
             "-b" => {
                 return if mode_of(a)
                     .map(|mode| (mode & libc::S_IFMT) == libc::S_IFBLK)
@@ -754,9 +789,7 @@ fn test_expr(args: &[String]) -> i32 {
         use std::os::unix::fs::MetadataExt;
 
         let mtime_of = |path: &str| -> Option<std::time::SystemTime> {
-            std::fs::metadata(path)
-                .ok()
-                .and_then(|m| m.modified().ok())
+            std::fs::metadata(path).ok().and_then(|m| m.modified().ok())
         };
 
         let file_newer = |a: &str, b: &str| -> bool {
@@ -918,7 +951,18 @@ fn is_shell_builtin(name: &str) -> bool {
             | "command"
             | "readonly"
             | "times"
-            | "getopts" | "getopt" | "lem" | "pushd" | "popd" | "dirs" | "declare" | "typeset" | "shopt" | "caller" | "let"
+            | "getopts"
+            | "getopt"
+            | "lem"
+            | "pushd"
+            | "popd"
+            | "dirs"
+            | "declare"
+            | "typeset"
+            | "shopt"
+            | "caller"
+            | "let"
+            | "kill"
     )
 }
 
@@ -1025,6 +1069,18 @@ fn builtin_wait(args: &[String], jobs: &mut JobTable) -> i32 {
         let spec = &args[1];
         if spec.starts_with('%') {
             let id: usize = spec[1..].parse().unwrap_or(0);
+
+            let done_status = jobs
+                .jobs
+                .get(&id)
+                .filter(|job| job.done)
+                .map(|job| job.status);
+
+            if let Some(status) = done_status {
+                jobs.jobs.remove(&id);
+                return status;
+            }
+
             if let Some(job) = jobs.jobs.get(&id) {
                 let pgid = job.pgid;
                 loop {
@@ -1056,6 +1112,17 @@ fn builtin_fg(args: &[String], jobs: &mut JobTable) -> i32 {
             spec.parse().unwrap_or(0)
         }
     };
+    let done_status = jobs
+        .jobs
+        .get(&id)
+        .filter(|job| job.done)
+        .map(|job| job.status);
+
+    if let Some(status) = done_status {
+        jobs.jobs.remove(&id);
+        return status;
+    }
+
     if let Some(job) = jobs.jobs.get(&id) {
         let pgid = job.pgid;
         jobs.current_pgid = Some(pgid);
@@ -1127,8 +1194,12 @@ fn builtin_bg(args: &[String], jobs: &mut JobTable) -> i32 {
 }
 
 fn builtin_jobs(jobs: &mut JobTable) -> i32 {
+    jobs.poll();
+    jobs.reap();
+
     let mut ids: Vec<usize> = jobs.jobs.keys().copied().collect();
     ids.sort();
+
     for id in ids {
         if let Some(job) = jobs.jobs.get(&id) {
             let status = if job.stopped {
@@ -1141,6 +1212,7 @@ fn builtin_jobs(jobs: &mut JobTable) -> i32 {
             println!("[{}] {} {}", id, status, job.cmd);
         }
     }
+
     0
 }
 
@@ -1584,9 +1656,12 @@ fn builtin_let(args: &[String], vars: &mut ShellVars) -> i32 {
     let expr = args[1..].join(" ");
     let val = crate::sfsh::expand::eval_arith(&expr, vars);
     let n: i64 = val.parse().unwrap_or(0);
-    if n != 0 { 0 } else { 1 }
+    if n != 0 {
+        0
+    } else {
+        1
+    }
 }
-
 
 fn builtin_getopt(args: &[String]) -> i32 {
     let mut optstring = String::new();
@@ -1595,10 +1670,14 @@ fn builtin_getopt(args: &[String]) -> i32 {
     while i < args.len() {
         if args[i] == "-o" {
             i += 1;
-            if i < args.len() { optstring = args[i].clone(); }
+            if i < args.len() {
+                optstring = args[i].clone();
+            }
         } else if args[i] == "--long" {
             i += 1;
-            if i < args.len() { longopts = args[i].clone(); }
+            if i < args.len() {
+                longopts = args[i].clone();
+            }
         } else if args[i] == "--" {
             i += 1;
             break;
@@ -1618,13 +1697,16 @@ fn builtin_getopt(args: &[String]) -> i32 {
         let mut chars = optstring.chars().peekable();
         while let Some(c) = chars.next() {
             let has_arg = chars.peek() == Some(&':');
-            if has_arg { chars.next(); }
+            if has_arg {
+                chars.next();
+            }
             v.push((c, has_arg));
         }
         v
     };
 
-    let long_opts: Vec<(String, bool)> = longopts.split(',')
+    let long_opts: Vec<(String, bool)> = longopts
+        .split(',')
         .filter(|s| !s.is_empty())
         .map(|s| {
             if let Some(name) = s.strip_suffix(':') {
@@ -1688,7 +1770,11 @@ fn builtin_getopt(args: &[String]) -> i32 {
         i += 1;
     }
 
-    result.extend(params.iter().map(|s| format!("'{}'", s.replace('\'', "'\\''"))));
+    result.extend(
+        params
+            .iter()
+            .map(|s| format!("'{}'", s.replace('\'', "'\\''"))),
+    );
     println!("{}", result.join(" "));
     0
 }
@@ -2021,6 +2107,370 @@ fn builtin_popd(args: &[String], vars: &mut ShellVars) -> i32 {
 
     sync_dirstack(vars);
     0
+}
+
+fn builtin_kill(args: &[String], jobs: &mut JobTable) -> i32 {
+    let mut signum: i32 = 15;
+    let mut signal_specified = false;
+    let mut list_mode = false;
+    let mut i = 1;
+
+    while i < args.len() {
+        let arg = &args[i];
+
+        if arg == "--" {
+            i += 1;
+            break;
+        }
+
+        if arg == "-l" || arg == "--list" {
+            list_mode = true;
+            i += 1;
+            continue;
+        }
+
+        if arg == "-L" || arg == "--table" {
+            for n in 1..=31 {
+                if let Some(name) = signal_name(n) {
+                    println!("{:2}) SIG{}", n, name);
+                }
+            }
+            return 0;
+        }
+
+        if arg == "-n" {
+            i += 1;
+
+            if i >= args.len() {
+                eprintln!("kill: -n: option requires an argument");
+                return 2;
+            }
+
+            match args[i].parse::<i32>() {
+                Ok(n) => {
+                    signum = n;
+                    signal_specified = true;
+                }
+                Err(_) => {
+                    eprintln!("kill: invalid signal number: {}", args[i]);
+                    return 2;
+                }
+            }
+
+            i += 1;
+            continue;
+        }
+
+        if arg == "-s" || arg == "--signal" {
+            i += 1;
+
+            if i >= args.len() {
+                eprintln!("kill: {}: option requires an argument", arg);
+                return 2;
+            }
+
+            match parse_signal_spec(&args[i]) {
+                Some(n) => {
+                    signum = n;
+                    signal_specified = true;
+                }
+                None => {
+                    eprintln!("kill: invalid signal specification: {}", args[i]);
+                    return 2;
+                }
+            }
+
+            i += 1;
+            continue;
+        }
+
+        if let Some(spec) = arg.strip_prefix("--signal=") {
+            match parse_signal_spec(spec) {
+                Some(n) => {
+                    signum = n;
+                    signal_specified = true;
+                }
+                None => {
+                    eprintln!("kill: invalid signal specification: {}", spec);
+                    return 2;
+                }
+            }
+
+            i += 1;
+            continue;
+        }
+
+        if arg.starts_with("--") {
+            eprintln!("kill: invalid option: {}", arg);
+            return 2;
+        }
+
+        if arg.starts_with('-') && arg.len() > 1 {
+            let spec = &arg[1..];
+
+            if spec.chars().all(|c| c.is_ascii_digit()) {
+                if signal_specified {
+                    break;
+                }
+
+                signum = spec.parse().unwrap_or(15);
+                signal_specified = true;
+                i += 1;
+                continue;
+            }
+
+            if let Some(n) = parse_signal_spec(spec) {
+                signum = n;
+                signal_specified = true;
+                i += 1;
+                continue;
+            }
+
+            eprintln!("kill: invalid option: {}", arg);
+            return 2;
+        }
+
+        break;
+    }
+
+    if list_mode {
+        let targets = &args[i..];
+
+        if targets.is_empty() {
+            let mut line = String::new();
+
+            for n in 1..=31 {
+                if let Some(name) = signal_name(n) {
+                    if !line.is_empty() {
+                        line.push(' ');
+                    }
+
+                    line.push_str(name);
+                }
+            }
+
+            println!("{}", line);
+            return 0;
+        }
+
+        let mut rc = 0;
+
+        for t in targets {
+            match parse_signal_spec(t) {
+                Some(n) => {
+                    if let Some(name) = signal_name(n) {
+                        println!("{}", name);
+                    } else {
+                        println!("{}", n);
+                    }
+                }
+                None => {
+                    eprintln!("kill: invalid signal specification: {}", t);
+                    rc = 1;
+                }
+            }
+        }
+
+        return rc;
+    }
+
+    let targets = &args[i..];
+
+    if targets.is_empty() {
+        eprintln!("kill: usage: kill [-s sigspec | -n signum | -sigspec] pid | jobspec ...");
+        return 2;
+    }
+
+    let mut rc = 0;
+
+    for target in targets {
+        if target.starts_with('%') {
+            let id = if target == "%" || target == "%%" || target == "%+" {
+                jobs.jobs.keys().copied().max().unwrap_or(0)
+            } else if target == "%-" {
+                jobs.jobs.keys().copied().min().unwrap_or(0)
+            } else {
+                let spec = &target[1..];
+
+                if let Ok(n) = spec.parse::<usize>() {
+                    n
+                } else {
+                    jobs.jobs
+                        .iter()
+                        .find(|(_, job)| job.cmd.starts_with(spec))
+                        .map(|(id, _)| *id)
+                        .unwrap_or(0)
+                }
+            };
+
+            match jobs.jobs.get(&id) {
+                Some(job) => {
+                    let pgid = Pid::from_raw(-job.pgid.as_raw());
+
+                    if let Err(e) = send_signal(pgid, signum) {
+                        eprintln!("kill: ({}) - {}", target, e);
+                        rc = 1;
+                    }
+                }
+                None => {
+                    eprintln!("kill: {}: no such job", target);
+                    rc = 1;
+                }
+            }
+
+            continue;
+        }
+
+        let pid: i32 = match target.parse() {
+            Ok(p) => p,
+            Err(_) => {
+                eprintln!("kill: {}: invalid pid", target);
+                rc = 1;
+                continue;
+            }
+        };
+
+        if let Err(e) = send_signal(Pid::from_raw(pid), signum) {
+            eprintln!("kill: ({}) - {}", target, e);
+            rc = 1;
+        }
+    }
+
+    rc
+}
+
+fn parse_signal_spec(s: &str) -> Option<i32> {
+    if let Ok(n) = s.parse::<i32>() {
+        return Some(n);
+    }
+
+    let upper = s.to_ascii_uppercase();
+    let name = upper.strip_prefix("SIG").unwrap_or(&upper);
+
+    signal_number(name)
+}
+
+fn signal_name(n: i32) -> Option<&'static str> {
+    match n {
+        1 => Some("HUP"),
+        2 => Some("INT"),
+        3 => Some("QUIT"),
+        4 => Some("ILL"),
+        5 => Some("TRAP"),
+        6 => Some("ABRT"),
+        7 => Some("BUS"),
+        8 => Some("FPE"),
+        9 => Some("KILL"),
+        10 => Some("USR1"),
+        11 => Some("SEGV"),
+        12 => Some("USR2"),
+        13 => Some("PIPE"),
+        14 => Some("ALRM"),
+        15 => Some("TERM"),
+        16 => Some("STKFLT"),
+        17 => Some("CHLD"),
+        18 => Some("CONT"),
+        19 => Some("STOP"),
+        20 => Some("TSTP"),
+        21 => Some("TTIN"),
+        22 => Some("TTOU"),
+        23 => Some("URG"),
+        24 => Some("XCPU"),
+        25 => Some("XFSZ"),
+        26 => Some("VTALRM"),
+        27 => Some("PROF"),
+        28 => Some("WINCH"),
+        29 => Some("IO"),
+        30 => Some("PWR"),
+        31 => Some("SYS"),
+        _ => None,
+    }
+}
+
+fn signal_number(name: &str) -> Option<i32> {
+    match name {
+        "HUP" => Some(1),
+        "INT" => Some(2),
+        "QUIT" => Some(3),
+        "ILL" => Some(4),
+        "TRAP" => Some(5),
+        "ABRT" | "IOT" => Some(6),
+        "BUS" => Some(7),
+        "FPE" => Some(8),
+        "KILL" => Some(9),
+        "USR1" => Some(10),
+        "SEGV" => Some(11),
+        "USR2" => Some(12),
+        "PIPE" => Some(13),
+        "ALRM" => Some(14),
+        "TERM" => Some(15),
+        "STKFLT" => Some(16),
+        "CHLD" | "CLD" => Some(17),
+        "CONT" => Some(18),
+        "STOP" => Some(19),
+        "TSTP" => Some(20),
+        "TTIN" => Some(21),
+        "TTOU" => Some(22),
+        "URG" => Some(23),
+        "XCPU" => Some(24),
+        "XFSZ" => Some(25),
+        "VTALRM" => Some(26),
+        "PROF" => Some(27),
+        "WINCH" => Some(28),
+        "IO" | "POLL" => Some(29),
+        "PWR" => Some(30),
+        "SYS" => Some(31),
+        _ => None,
+    }
+}
+
+fn signal_from_number(n: i32) -> Option<nix::sys::signal::Signal> {
+    use nix::sys::signal::Signal;
+
+    match n {
+        1 => Some(Signal::SIGHUP),
+        2 => Some(Signal::SIGINT),
+        3 => Some(Signal::SIGQUIT),
+        4 => Some(Signal::SIGILL),
+        5 => Some(Signal::SIGTRAP),
+        6 => Some(Signal::SIGABRT),
+        7 => Some(Signal::SIGBUS),
+        8 => Some(Signal::SIGFPE),
+        9 => Some(Signal::SIGKILL),
+        10 => Some(Signal::SIGUSR1),
+        11 => Some(Signal::SIGSEGV),
+        12 => Some(Signal::SIGUSR2),
+        13 => Some(Signal::SIGPIPE),
+        14 => Some(Signal::SIGALRM),
+        15 => Some(Signal::SIGTERM),
+        16 => Some(Signal::SIGSTKFLT),
+        17 => Some(Signal::SIGCHLD),
+        18 => Some(Signal::SIGCONT),
+        19 => Some(Signal::SIGSTOP),
+        20 => Some(Signal::SIGTSTP),
+        21 => Some(Signal::SIGTTIN),
+        22 => Some(Signal::SIGTTOU),
+        23 => Some(Signal::SIGURG),
+        24 => Some(Signal::SIGXCPU),
+        25 => Some(Signal::SIGXFSZ),
+        26 => Some(Signal::SIGVTALRM),
+        27 => Some(Signal::SIGPROF),
+        28 => Some(Signal::SIGWINCH),
+        29 => Some(Signal::SIGIO),
+        30 => Some(Signal::SIGPWR),
+        31 => Some(Signal::SIGSYS),
+        _ => None,
+    }
+}
+
+fn send_signal(pid: Pid, signum: i32) -> Result<(), String> {
+    if signum == 0 {
+        return nix::sys::signal::kill(pid, None).map_err(|e| e.to_string());
+    }
+
+    let sig = signal_from_number(signum).ok_or_else(|| "invalid signal".to_string())?;
+
+    nix::sys::signal::kill(pid, Some(sig)).map_err(|e| e.to_string())
 }
 
 fn builtin_dirs(args: &[String], vars: &mut ShellVars) -> i32 {

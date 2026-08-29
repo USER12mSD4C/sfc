@@ -40,9 +40,7 @@ impl Parser {
     fn at(&self, s: &str) -> bool {
         match self.peek() {
             Token::Op(ref x) => x == s,
-            Token::Word(ref w) => {
-                w.0.len() == 1 && matches!(&w.0[0], WordPart::Lit(x) if x == s)
-            }
+            Token::Word(ref w) => w.0.len() == 1 && matches!(&w.0[0], WordPart::Lit(x) if x == s),
             _ => false,
         }
     }
@@ -298,27 +296,47 @@ impl Parser {
     fn parse_case(&mut self) -> Command {
         self.next();
         let word = self.expect_word_obj();
+
         while self.consume_newline() {}
+
         self.expect("in");
+
         while self.consume_newline() {}
+
         let mut arms = Vec::new();
+
         while !self.at("esac") && !matches!(self.peek(), Token::Eof) {
             self.consume("(");
+
             let mut pats = Vec::new();
             pats.push(self.expect_word_obj());
+
             while self.consume("|") {
                 pats.push(self.expect_word_obj());
             }
+
             self.expect(")");
+
             while self.consume_newline() {}
+
             let cmd = self.parse_list();
-            self.consume(";;");
-            self.consume(";&");
-            self.consume(";;&");
+
+            let sep = if self.consume(";;&") {
+                CaseSep::TestNext
+            } else if self.consume(";&") {
+                CaseSep::Fallthrough
+            } else {
+                self.consume(";;");
+                CaseSep::Break
+            };
+
             while self.consume_newline() {}
-            arms.push((pats, cmd));
+
+            arms.push((pats, cmd, sep));
         }
+
         self.next();
+
         Command::Case(word, arms)
     }
 
@@ -366,12 +384,38 @@ impl Parser {
                 Token::Word(w) => {
                     let w = w.clone();
                     self.next();
+
                     if words.is_empty() {
                         if let Some(assign) = assignment_word(&w) {
-                            assignments.push(assign);
-                            continue;
+                            match assign {
+                                Assignment::Scalar(name, value)
+                                    if value.0.is_empty() && self.at("(") =>
+                                {
+                                    self.next();
+
+                                    while self.consume_newline() {}
+
+                                    let mut elems = Vec::new();
+
+                                    while !self.at(")") && !matches!(self.peek(), Token::Eof) {
+                                        elems.push(self.expect_word_obj());
+
+                                        while self.consume_newline() {}
+                                    }
+
+                                    self.expect(")");
+
+                                    assignments.push(Assignment::Array(name, elems));
+                                    continue;
+                                }
+                                other => {
+                                    assignments.push(other);
+                                    continue;
+                                }
+                            }
                         }
                     }
+
                     words.push(w);
                 }
                 Token::IoNumber(n) => {
@@ -437,10 +481,10 @@ impl Parser {
                 Some(Redirect::Here(fd, w, true, quoted, None))
             }
             Token::Op(ref s) if s == "<<<" => {
-    self.next();
-    Some(Redirect::HereString(self.expect_word_obj()))
-}
-Token::Op(ref s) if s == "<&" => {
+                self.next();
+                Some(Redirect::HereString(self.expect_word_obj()))
+            }
+            Token::Op(ref s) if s == "<&" => {
                 self.next();
                 Some(Redirect::DupIn(fd, self.expect_word_obj()))
             }
@@ -623,15 +667,37 @@ Token::Op(ref s) if s == "<&" => {
         matches!(
             s,
             "-z" | "-n"
-            | "-e" | "-f" | "-d" | "-h" | "-L" | "-s" | "-r" | "-w" | "-x"
-            | "-b" | "-c" | "-p" | "-S" | "-t" | "-u" | "-g" | "-k"
-            | "-G" | "-N" | "-O" | "-v" | "-R"
+                | "-e"
+                | "-f"
+                | "-d"
+                | "-h"
+                | "-L"
+                | "-s"
+                | "-r"
+                | "-w"
+                | "-x"
+                | "-b"
+                | "-c"
+                | "-p"
+                | "-S"
+                | "-t"
+                | "-u"
+                | "-g"
+                | "-k"
+                | "-G"
+                | "-N"
+                | "-O"
+                | "-v"
+                | "-R"
         )
     }
 }
 
 fn is_redir_op(s: &str) -> bool {
-    matches!(s, "<<<" | "<" | ">" | ">>" | "<<" | "<<-" | "<&" | ">&" | "<>" | "&>")
+    matches!(
+        s,
+        "<<<" | "<" | ">" | ">>" | "<<" | "<<-" | "<&" | ">&" | "<>" | "&>"
+    )
 }
 
 pub fn word_str(w: &Word) -> String {
@@ -653,19 +719,19 @@ pub fn word_str(w: &Word) -> String {
                 s.push(')');
             }
             WordPart::Arith(c) => {
-            s.push_str("$((");
-            s.push_str(c);
-            s.push_str("))");
+                s.push_str("$((");
+                s.push_str(c);
+                s.push_str("))");
             }
             WordPart::ProcSubIn(c) => {
-            s.push_str("<(");
-            s.push_str(c);
-            s.push(')');
+                s.push_str("<(");
+                s.push_str(c);
+                s.push(')');
             }
             WordPart::ProcSubOut(c) => {
-            s.push_str(">(");
-            s.push_str(c);
-            s.push(')');
+                s.push_str(">(");
+                s.push_str(c);
+                s.push(')');
             }
             WordPart::DQuote(parts) => {
                 s.push('"');
@@ -682,19 +748,19 @@ pub fn word_str(w: &Word) -> String {
                             s.push(')');
                         }
                         WordPart::Arith(c) => {
-                        s.push_str("$((");
-                        s.push_str(c);
-                        s.push_str("))");
+                            s.push_str("$((");
+                            s.push_str(c);
+                            s.push_str("))");
                         }
                         WordPart::ProcSubIn(c) => {
-                        s.push_str("<(");
-                        s.push_str(c);
-                        s.push(')');
+                            s.push_str("<(");
+                            s.push_str(c);
+                            s.push(')');
                         }
                         WordPart::ProcSubOut(c) => {
-                        s.push_str(">(");
-                        s.push_str(c);
-                        s.push(')');
+                            s.push_str(">(");
+                            s.push_str(c);
+                            s.push(')');
                         }
                         WordPart::DQuote(inner) => {
                             let inner_word = Word(inner.clone());
@@ -713,14 +779,14 @@ pub fn word_str(w: &Word) -> String {
     s
 }
 
-fn assignment_word(w: &Word) -> Option<(String, Word)> {
+fn assignment_word(w: &Word) -> Option<Assignment> {
     let first = match w.0.first() {
         Some(WordPart::Lit(s)) => s,
         _ => return None,
     };
     let eq = first.find('=')?;
     let name = &first[..eq];
-    if !is_valid_var_name(name) {
+    if !is_valid_assign_name(name) {
         return None;
     }
     let rest = &first[eq + 1..];
@@ -729,7 +795,22 @@ fn assignment_word(w: &Word) -> Option<(String, Word)> {
         parts.push(WordPart::Lit(rest.to_string()));
     }
     parts.extend(w.0.iter().skip(1).cloned());
-    Some((name.to_string(), Word(parts)))
+    Some(Assignment::Scalar(name.to_string(), Word(parts)))
+}
+
+fn is_valid_assign_name(s: &str) -> bool {
+    if let Some(start) = s.find('[') {
+        if !s.ends_with(']') {
+            return false;
+        }
+
+        let base = &s[..start];
+        let idx = &s[start + 1..s.len() - 1];
+
+        return is_valid_var_name(base) && !idx.is_empty();
+    }
+
+    is_valid_var_name(s)
 }
 
 fn is_valid_var_name(s: &str) -> bool {

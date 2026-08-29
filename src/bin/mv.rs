@@ -318,14 +318,60 @@ fn copy_file_cross(src: &Path, dest: &Path, meta: &fs::Metadata) -> io::Result<(
     }
 
     if !copied {
-        let mut buf = [0u8; 128 * 1024];
-        let mut src_file = src_file;
+        let mut offset: i64 = 0;
+        let len = meta.len() as usize;
+        let mut copied_bytes = 0;
+        let mut fallback = false;
+
         loop {
-            let n = src_file.read(&mut buf)?;
-            if n == 0 {
+            let res = unsafe {
+                libc::copy_file_range(
+                    src_fd,
+                    &mut offset,
+                    dest_fd,
+                    std::ptr::null_mut(),
+                    len - copied_bytes,
+                    0,
+                )
+            };
+
+            if res < 0 {
+                let err = io::Error::last_os_error();
+                let errno = err.raw_os_error().unwrap_or(0);
+
+                if copied_bytes == 0
+                    && (errno == libc::ENOSYS || errno == libc::EXDEV || errno == libc::EINVAL)
+                {
+                    fallback = true;
+                    break;
+                }
+
+                return Err(err);
+            }
+
+            if res == 0 {
                 break;
             }
-            dest_file.write_all(&buf[..n])?;
+
+            copied_bytes += res as usize;
+            if copied_bytes >= len {
+                break;
+            }
+        }
+
+        if fallback {
+            let mut buf = [0u8; 256 * 1024];
+            let mut src_file = src_file;
+
+            loop {
+                let n = src_file.read(&mut buf)?;
+
+                if n == 0 {
+                    break;
+                }
+
+                dest_file.write_all(&buf[..n])?;
+            }
         }
     }
 

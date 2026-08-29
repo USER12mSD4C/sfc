@@ -2,7 +2,7 @@ use crate::sfsh::ast::Command as AstCommand;
 use crate::sfsh::builtin::run_builtin;
 use crate::sfsh::exec::{execute_script, shell_exit, ExecResult};
 use crate::sfsh::job::JobTable;
-use crate::sfsh::signal::setup_signals;
+use crate::sfsh::signal::{drain_signal_pipe, setup_signals};
 use crate::sfsh::vars::ShellVars;
 use rustyline::completion::FilenameCompleter;
 use rustyline::error::ReadlineError;
@@ -143,6 +143,11 @@ impl Highlighter for SFHelper {
 
         let trimmed = line.trim_start();
         let leading = &line[..line.len() - trimmed.len()];
+
+        if trimmed.starts_with('#') {
+            let color = gray_fg();
+            return Cow::Owned(format!("{}{}{}{}", leading, color, trimmed, reset_code()));
+        }
 
         let mut parts = trimmed.split_whitespace();
         if let Some(first) = parts.next() {
@@ -898,7 +903,7 @@ fn parse_shell_cli(args: &[String]) -> ShellCli {
 pub fn sfsh_main() -> Result<(), ReadlineError> {
     let shell_pgid = unsafe { libc::getpgrp() };
 
-    let _sig_r = setup_signals();
+    let sigchld_fd = setup_signals();
 
     unsafe {
         libc::signal(
@@ -1119,6 +1124,9 @@ pub fn sfsh_main() -> Result<(), ReadlineError> {
             cleanup_jobs_on_sighup(&mut jobs);
             break;
         }
+
+        drain_signal_pipe(sigchld_fd);
+        jobs.poll();
 
         let prompt = if is_continuation {
             format!("{}>>{} ", blue_fg(), reset_code())

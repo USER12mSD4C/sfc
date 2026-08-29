@@ -164,9 +164,13 @@ impl Cache {
     fn get_user(&mut self, uid: u32) -> &str {
         if !self.users.contains_key(&uid) {
             let name = unsafe {
-                let pwd = libc::getpwuid(uid);
-                if !pwd.is_null() {
-                    CStr::from_ptr((*pwd).pw_name)
+                let mut pwd: libc::passwd = std::mem::zeroed();
+                let mut buf = [0i8; 2048];
+                let mut result: *mut libc::passwd = std::ptr::null_mut();
+                let ret = libc::getpwuid_r(uid, &mut pwd, buf.as_mut_ptr(), buf.len(), &mut result);
+
+                if ret == 0 && !result.is_null() {
+                    CStr::from_ptr((*result).pw_name)
                         .to_string_lossy()
                         .into_owned()
                 } else {
@@ -181,9 +185,13 @@ impl Cache {
     fn get_group(&mut self, gid: u32) -> &str {
         if !self.groups.contains_key(&gid) {
             let name = unsafe {
-                let grp = libc::getgrgid(gid);
-                if !grp.is_null() {
-                    CStr::from_ptr((*grp).gr_name)
+                let mut grp: libc::group = std::mem::zeroed();
+                let mut buf = [0i8; 2048];
+                let mut result: *mut libc::group = std::ptr::null_mut();
+                let ret = libc::getgrgid_r(gid, &mut grp, buf.as_mut_ptr(), buf.len(), &mut result);
+
+                if ret == 0 && !result.is_null() {
+                    CStr::from_ptr((*result).gr_name)
                         .to_string_lossy()
                         .into_owned()
                 } else {

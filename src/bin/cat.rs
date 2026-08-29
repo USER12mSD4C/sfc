@@ -185,7 +185,11 @@ fn main() -> ExitCode {
             match File::open(file) {
                 Ok(mut f) => {
                     if !needs_processing {
-                        copy_fast(&mut f, &mut out)
+                        if out.flush().is_err() {
+                            return ExitCode::from(1);
+                        }
+                        let mut stdout_raw = stdout().lock();
+                        copy_fast(&mut f, &mut stdout_raw)
                     } else {
                         let mut inp = BufReader::with_capacity(128 * 1024, f);
                         process(
@@ -219,14 +223,18 @@ fn main() -> ExitCode {
 }
 
 fn copy_fast<R: Read, W: Write>(reader: &mut R, writer: &mut W) -> io::Result<()> {
-    let mut buf = [0u8; 128 * 1024];
+    let mut buf = [0u8; 256 * 1024];
+
     loop {
         let n = reader.read(&mut buf)?;
+
         if n == 0 {
             break;
         }
+
         writer.write_all(&buf[..n])?;
     }
+
     Ok(())
 }
 

@@ -4,6 +4,7 @@ use std::env;
 pub struct ShellVars {
     pub vars: HashMap<String, String>,
     pub exported: HashMap<String, String>,
+    pub arrays: HashMap<String, Vec<String>>,
     pub positional: Vec<String>,
     pub last_status: i32,
     pub last_bg_pid: u32,
@@ -33,6 +34,7 @@ impl ShellVars {
         Self {
             vars: HashMap::new(),
             exported,
+            arrays: HashMap::new(),
             positional: Vec::new(),
             last_status: 0,
             last_bg_pid: 0,
@@ -82,10 +84,7 @@ impl ShellVars {
                 let base = name.split('[').next().unwrap_or("");
 
                 match base {
-                    "BASH_SOURCE" => Some(
-                        self.get("0")
-                            .unwrap_or_else(|| "sfsh".to_string()),
-                    ),
+                    "BASH_SOURCE" => Some(self.get("0").unwrap_or_else(|| "sfsh".to_string())),
                     "BASH_LINENO" => Some("1".to_string()),
                     "FUNCNAME" => Some("main".to_string()),
                     _ => None,
@@ -126,6 +125,26 @@ impl ShellVars {
     }
 
     pub fn set_force(&mut self, name: &str, val: &str, export: bool) {
+        if let Some(start) = name.find('[') {
+            if name.ends_with(']') {
+                let base = &name[..start];
+                let idx_str = &name[start + 1..name.len() - 1];
+
+                if idx_str != "@" && idx_str != "*" && is_var_name(base) {
+                    let idx = if let Ok(n) = idx_str.parse::<usize>() {
+                        n
+                    } else {
+                        crate::sfsh::expand::eval_arith(idx_str, self)
+                            .parse()
+                            .unwrap_or(0)
+                    };
+
+                    self.set_array_elem(base, idx, val);
+                    return;
+                }
+            }
+        }
+
         if export {
             self.vars.remove(name);
             self.exported.insert(name.to_string(), val.to_string());
@@ -207,4 +226,41 @@ impl ShellVars {
             self.vars.insert(name.to_string(), val.to_string());
         }
     }
+
+    pub fn set_array(&mut self, name: &str, vals: Vec<String>) {
+        self.arrays.insert(name.to_string(), vals);
+    }
+
+    pub fn get_array(&self, name: &str) -> Option<&Vec<String>> {
+        self.arrays.get(name)
+    }
+
+    pub fn get_array_elem(&self, name: &str, idx: usize) -> Option<String> {
+        self.arrays.get(name).and_then(|a| a.get(idx).cloned())
+    }
+
+    pub fn get_array_len(&self, name: &str) -> usize {
+        self.arrays.get(name).map(|a| a.len()).unwrap_or(0)
+    }
+
+    pub fn set_array_elem(&mut self, name: &str, idx: usize, val: &str) {
+        let arr = self.arrays.entry(name.to_string()).or_default();
+
+        if idx >= arr.len() {
+            arr.resize(idx + 1, String::new());
+        }
+
+        arr[idx] = val.to_string();
+    }
+}
+
+fn is_var_name(s: &str) -> bool {
+    let mut chars = s.chars();
+
+    match chars.next() {
+        Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
+        _ => return false,
+    }
+
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }

@@ -1,4 +1,4 @@
-use crate::sfsh::ast::{Command as AstCommand, Redirect, Word};
+use crate::sfsh::ast::{CaseSep, Command as AstCommand, Redirect, Word};
 use crate::sfsh::builtin::run_builtin;
 use crate::sfsh::expand::{expand_assignment, expand_word, match_glob};
 use crate::sfsh::job::JobTable;
@@ -23,7 +23,7 @@ pub enum ExecResult {
 }
 
 fn is_interactive() -> bool {
-unsafe { libc::isatty(libc::STDIN_FILENO) != 0 }
+    unsafe { libc::isatty(libc::STDIN_FILENO) != 0 }
 }
 
 thread_local! {
@@ -31,92 +31,92 @@ static PROCSUB_SCOPES: RefCell<Vec<Vec<(RawFd, Pid)>>> = RefCell::new(Vec::new()
 }
 
 fn procsub_scope_start() {
-PROCSUB_SCOPES.with(|s| s.borrow_mut().push(Vec::new()));
+    PROCSUB_SCOPES.with(|s| s.borrow_mut().push(Vec::new()));
 }
 
 fn procsub_scope_end(blocking: bool) {
-let entries = PROCSUB_SCOPES.with(|s| s.borrow_mut().pop().unwrap_or_default());
-for (fd, pid) in entries {
-unsafe {
-libc::close(fd);
-}
-if blocking {
-let _ = waitpid(pid, None);
-} else {
-let _ = waitpid(pid, Some(WaitPidFlag::WNOHANG));
-}
-}
+    let entries = PROCSUB_SCOPES.with(|s| s.borrow_mut().pop().unwrap_or_default());
+    for (fd, pid) in entries {
+        unsafe {
+            libc::close(fd);
+        }
+        if blocking {
+            let _ = waitpid(pid, None);
+        } else {
+            let _ = waitpid(pid, Some(WaitPidFlag::WNOHANG));
+        }
+    }
 }
 
 fn procsub_register(fd: RawFd, pid: Pid) {
-PROCSUB_SCOPES.with(|s| {
-let mut b = s.borrow_mut();
-if b.is_empty() {
-b.push(Vec::new());
-}
-if let Some(v) = b.last_mut() {
-v.push((fd, pid));
-}
-});
+    PROCSUB_SCOPES.with(|s| {
+        let mut b = s.borrow_mut();
+        if b.is_empty() {
+            b.push(Vec::new());
+        }
+        if let Some(v) = b.last_mut() {
+            v.push((fd, pid));
+        }
+    });
 }
 
 pub fn spawn_procsub(
-cmd: &str,
-is_in: bool,
-vars: &mut ShellVars,
-aliases: &HashMap<String, String>,
-funcs: &HashMap<String, AstCommand>,
+    cmd: &str,
+    is_in: bool,
+    vars: &mut ShellVars,
+    aliases: &HashMap<String, String>,
+    funcs: &HashMap<String, AstCommand>,
 ) -> String {
-let mut fds = [0i32; 2];
-unsafe {
-libc::pipe(fds.as_mut_ptr());
-}
-let shell_pgid = getpgrp().as_raw();
-match unsafe { fork() } {
-Ok(ForkResult::Child) => {
-unsafe {
-if is_in {
-libc::close(fds[0]);
-libc::dup2(fds[1], 1);
-libc::close(fds[1]);
-} else {
-libc::close(fds[1]);
-libc::dup2(fds[0], 0);
-libc::close(fds[0]);
-}
-libc::setpgid(0, 0);
-}
-let mut child_aliases = unsafe { std::ptr::read(aliases as *const _) };
-let mut child_funcs = unsafe { std::ptr::read(funcs as *const _) };
-let mut child_jobs = JobTable::new();
-let code = execute_script(
-cmd,
-vars,
-&mut child_aliases,
-&mut child_funcs,
-&mut child_jobs,
-shell_pgid,
-);
-let _ = std::io::Write::flush(&mut std::io::stdout());
-shell_exit(code);
-}
-Ok(ForkResult::Parent { child }) => {
-let fd = if is_in {
-unsafe {
-libc::close(fds[1]);
-}
-fds[0]
-} else {
-unsafe {
-libc::close(fds[0]);
-}
-fds[1]
-};
-procsub_register(fd, child);
-format!("/dev/fd/{}", fd)
-}
-Err(_) => "/dev/null".to_string(),
-}
+    let mut fds = [0i32; 2];
+    unsafe {
+        libc::pipe(fds.as_mut_ptr());
+    }
+    let shell_pgid = getpgrp().as_raw();
+    match unsafe { fork() } {
+        Ok(ForkResult::Child) => {
+            unsafe {
+                if is_in {
+                    libc::close(fds[0]);
+                    libc::dup2(fds[1], 1);
+                    libc::close(fds[1]);
+                } else {
+                    libc::close(fds[1]);
+                    libc::dup2(fds[0], 0);
+                    libc::close(fds[0]);
+                }
+                libc::setpgid(0, 0);
+            }
+            let mut child_aliases = aliases.clone();
+            let mut child_funcs = funcs.clone();
+            let mut child_jobs = JobTable::new();
+            let code = execute_script(
+                cmd,
+                vars,
+                &mut child_aliases,
+                &mut child_funcs,
+                &mut child_jobs,
+                shell_pgid,
+            );
+            let _ = std::io::Write::flush(&mut std::io::stdout());
+            shell_exit(code);
+        }
+        Ok(ForkResult::Parent { child }) => {
+            let fd = if is_in {
+                unsafe {
+                    libc::close(fds[1]);
+                }
+                fds[0]
+            } else {
+                unsafe {
+                    libc::close(fds[0]);
+                }
+                fds[1]
+            };
+            procsub_register(fd, child);
+            format!("/dev/fd/{}", fd)
+        }
+        Err(_) => "/dev/null".to_string(),
+    }
 }
 
 pub fn shell_exit(code: i32) -> ! {
@@ -137,7 +137,7 @@ fn save_fds(redirs: &[Redirect]) -> Vec<SavedFd> {
         let mut to_save: Vec<RawFd> = Vec::new();
         match redir {
             Redirect::HereString(_) => to_save.push(0),
-                Redirect::OutErr(_) => {
+            Redirect::OutErr(_) => {
                 to_save.push(1);
                 to_save.push(2);
             }
@@ -188,7 +188,11 @@ pub fn execute_script(
     let ast = parser.parse();
 
     if let Some(err) = parser.error() {
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("/tmp/sfsh-parse-error.log") {
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open("/tmp/sfsh-parse-error.log")
+        {
             use std::io::Write;
             let _ = writeln!(f, "ERROR {}", err);
             let _ = writeln!(f, "INPUT {}", input);
@@ -231,10 +235,9 @@ pub fn execute_script_capture(
                 libc::setpgid(0, 0);
             }
 
-            let mut child_aliases = unsafe { std::ptr::read(aliases as *const _) };
-            let mut child_funcs = unsafe { std::ptr::read(funcs as *const _) };
+            let mut child_aliases = aliases.clone();
+            let mut child_funcs = funcs.clone();
             let mut child_jobs = JobTable::new();
-
             procsub_scope_start();
             let special = crate::sfsh::expand::read_cmd_substitution(
                 input,
@@ -398,17 +401,42 @@ pub fn execute_command(
         }
         AstCommand::Case(word, arms) => {
             let val = expand_assignment(word, vars, aliases, funcs);
-            for (pats, cmd) in arms {
-                for pat in pats {
-                    let p = expand_assignment(pat, vars, aliases, funcs);
-                    if match_glob(&p, &val) {
-                        return execute_command(
-                            cmd, vars, aliases, funcs, jobs, shell_pgid, false, None,
-                        );
+            let mut last = 0;
+            let mut force_next = false;
+
+            for (pats, cmd, sep) in arms {
+                let mut run = force_next;
+                force_next = false;
+
+                if !run {
+                    for pat in pats {
+                        let p = expand_assignment(pat, vars, aliases, funcs);
+                        if match_glob(&p, &val) {
+                            run = true;
+                            break;
+                        }
                     }
                 }
+
+                if !run {
+                    continue;
+                }
+
+                match execute_command(cmd, vars, aliases, funcs, jobs, shell_pgid, false, None) {
+                    ExecResult::Value(v) => last = v,
+                    ExecResult::Return(v) => return ExecResult::Return(v),
+                    ExecResult::Exit(v) => return ExecResult::Exit(v),
+                    other => return other,
+                }
+
+                match sep {
+                    CaseSep::Break => return ExecResult::Value(last),
+                    CaseSep::Fallthrough => force_next = true,
+                    CaseSep::TestNext => {}
+                }
             }
-            ExecResult::Value(0)
+
+            ExecResult::Value(last)
         }
         AstCommand::Function(name, body) => {
             funcs.insert(name.clone(), *body.clone());
@@ -438,14 +466,7 @@ pub fn execute_command(
         }
         AstCommand::Not(body) => {
             match execute_command(
-                body,
-                vars,
-                aliases,
-                funcs,
-                jobs,
-                shell_pgid,
-                background,
-                pgid,
+                body, vars, aliases, funcs, jobs, shell_pgid, background, pgid,
             ) {
                 ExecResult::Value(0) => ExecResult::Value(1),
                 ExecResult::Value(_) => ExecResult::Value(0),
@@ -500,41 +521,52 @@ fn is_shell_builtin(name: &str) -> bool {
             | "command"
             | "readonly"
             | "times"
-            | "getopts" | "getopt" | "lem" | "pushd" | "popd" | "dirs" | "declare" | "typeset" | "shopt" | "caller" | "let"
+            | "getopts"
+            | "getopt"
+            | "lem"
+            | "pushd"
+            | "popd"
+            | "dirs"
+            | "declare"
+            | "typeset"
+            | "shopt"
+            | "caller"
+            | "let"
+            | "kill"
     )
 }
 
 fn execute_simple_scoped(
-assignments: &[(String, Word)],
-words: &[Word],
-redirs: &[Redirect],
-vars: &mut ShellVars,
-aliases: &mut HashMap<String, String>,
-funcs: &mut HashMap<String, AstCommand>,
-jobs: &mut JobTable,
-shell_pgid: i32,
-background: bool,
-pgid: Option<Pid>,
+    assignments: &[crate::sfsh::ast::Assignment],
+    words: &[Word],
+    redirs: &[Redirect],
+    vars: &mut ShellVars,
+    aliases: &mut HashMap<String, String>,
+    funcs: &mut HashMap<String, AstCommand>,
+    jobs: &mut JobTable,
+    shell_pgid: i32,
+    background: bool,
+    pgid: Option<Pid>,
 ) -> ExecResult {
-procsub_scope_start();
-let result = execute_simple_inner(
-assignments,
-words,
-redirs,
-vars,
-aliases,
-funcs,
-jobs,
-shell_pgid,
-background,
-pgid,
-);
-procsub_scope_end(!background);
-result
+    procsub_scope_start();
+    let result = execute_simple_inner(
+        assignments,
+        words,
+        redirs,
+        vars,
+        aliases,
+        funcs,
+        jobs,
+        shell_pgid,
+        background,
+        pgid,
+    );
+    procsub_scope_end(!background);
+    result
 }
 
 fn execute_simple_inner(
-assignments: &[(String, Word)],
+    assignments: &[crate::sfsh::ast::Assignment],
     words: &[Word],
     redirs: &[Redirect],
     vars: &mut ShellVars,
@@ -551,9 +583,20 @@ assignments: &[(String, Word)],
             restore_fds(&saved);
             return ExecResult::Value(1);
         }
-        for (name, word) in assignments {
-            let val = expand_assignment(word, vars, aliases, funcs);
-            vars.set(name, &val, false);
+        for assign in assignments {
+            match assign {
+                crate::sfsh::ast::Assignment::Scalar(name, word) => {
+                    let val = expand_assignment(word, vars, aliases, funcs);
+                    vars.set(name, &val, false);
+                }
+                crate::sfsh::ast::Assignment::Array(name, words) => {
+                    let mut vals = Vec::new();
+                    for w in words {
+                        vals.push(expand_assignment(w, vars, aliases, funcs));
+                    }
+                    vars.set_array(name, vals);
+                }
+            }
         }
         restore_fds(&saved);
         return ExecResult::Value(0);
@@ -575,9 +618,20 @@ assignments: &[(String, Word)],
     }
 
     let mut assignment_values: Vec<(String, String)> = Vec::new();
-    for (name, word) in assignments {
-        let val = expand_assignment(word, vars, aliases, funcs);
-        assignment_values.push((name.clone(), val));
+    for assign in assignments {
+        match assign {
+            crate::sfsh::ast::Assignment::Scalar(name, word) => {
+                let val = expand_assignment(word, vars, aliases, funcs);
+                assignment_values.push((name.clone(), val));
+            }
+            crate::sfsh::ast::Assignment::Array(name, words) => {
+                let mut vals = Vec::new();
+                for w in words {
+                    vals.push(expand_assignment(w, vars, aliases, funcs));
+                }
+                vars.set_array(name, vals);
+            }
+        }
     }
 
     let mut args = expanded;
@@ -746,9 +800,9 @@ assignments: &[(String, Word)],
             unsafe {
                 libc::setpgid(child.as_raw(), pgid.as_raw());
             }
-
             if background {
-                let id = jobs.add(pgid, args.join(" "));
+                let cmd_str = args.join(" ");
+                let id = jobs.add(pgid, vec![child], cmd_str);
                 println!("[{}] {}", id, child.as_raw());
                 vars.last_bg_pid = child.as_raw() as u32;
                 return ExecResult::Value(0);
@@ -850,23 +904,45 @@ fn execute_pipeline(
 
                 if let AstCommand::Simple(assignments, words, redirs) = cmd {
                     if words.is_empty() {
-                    procsub_scope_start();
-                    for (name, word) in assignments {
-                    let val = expand_assignment(word, vars, aliases, funcs);
-                    vars.set(name, &val, false);
-                    }
-                    if !apply_redirects(redirs, vars, aliases, funcs) {
-                    procsub_scope_end(true);
-                    shell_exit(1);
-                    }
-                    procsub_scope_end(true);
-                    shell_exit(0);
+                        procsub_scope_start();
+                        for assign in assignments {
+                            match assign {
+                                crate::sfsh::ast::Assignment::Scalar(name, word) => {
+                                    let val = expand_assignment(word, vars, aliases, funcs);
+                                    vars.set(name, &val, false);
+                                }
+                                crate::sfsh::ast::Assignment::Array(name, words) => {
+                                    let mut vals = Vec::new();
+                                    for w in words {
+                                        vals.push(expand_assignment(w, vars, aliases, funcs));
+                                    }
+                                    vars.set_array(name, vals);
+                                }
+                            }
+                        }
+                        if !apply_redirects(redirs, vars, aliases, funcs) {
+                            procsub_scope_end(true);
+                            shell_exit(1);
+                        }
+                        procsub_scope_end(true);
+                        shell_exit(0);
                     }
 
                     let mut assignment_values: Vec<(String, String)> = Vec::new();
-                    for (name, word) in assignments {
-                        let val = expand_assignment(word, vars, aliases, funcs);
-                        assignment_values.push((name.clone(), val));
+                    for assign in assignments {
+                        match assign {
+                            crate::sfsh::ast::Assignment::Scalar(name, word) => {
+                                let val = expand_assignment(word, vars, aliases, funcs);
+                                assignment_values.push((name.clone(), val));
+                            }
+                            crate::sfsh::ast::Assignment::Array(name, words) => {
+                                let mut vals = Vec::new();
+                                for w in words {
+                                    vals.push(expand_assignment(w, vars, aliases, funcs));
+                                }
+                                vars.set_array(name, vals);
+                            }
+                        }
                     }
 
                     let mut expanded: Vec<String> = Vec::new();
@@ -909,8 +985,8 @@ fn execute_pipeline(
                                 .unwrap_or(ExecResult::Value(0))
                         };
                         let code = match result {
-                        ExecResult::Value(v) | ExecResult::Return(v) | ExecResult::Exit(v) => v,
-                        _ => 0,
+                            ExecResult::Value(v) | ExecResult::Return(v) | ExecResult::Exit(v) => v,
+                            _ => 0,
                         };
                         procsub_scope_end(true);
                         let _ = std::io::Write::flush(&mut std::io::stdout());
@@ -993,7 +1069,7 @@ fn execute_pipeline(
 
     let pgid = pgid.unwrap();
     if background {
-        let id = jobs.add(pgid, "pipeline".to_string());
+        let id = jobs.add(pgid, children.clone(), "pipeline".to_string());
         println!("[{}] {}", id, pgid.as_raw());
         vars.last_bg_pid = pgid.as_raw() as u32;
         return ExecResult::Value(0);
@@ -1091,11 +1167,11 @@ fn dup_fd(raw: RawFd, target: RawFd) -> bool {
 }
 
 fn open_out_path(path: &str) -> std::io::Result<File> {
-if path.starts_with("/dev/fd/") {
-OpenOptions::new().write(true).open(path)
-} else {
-File::create(path)
-}
+    if path.starts_with("/dev/fd/") {
+        OpenOptions::new().write(true).open(path)
+    } else {
+        File::create(path)
+    }
 }
 
 fn apply_redirects(
@@ -1261,48 +1337,53 @@ fn apply_redirects(
                 }
             }
             Redirect::HereString(word) => {
-    let mut content = expand_word(word, vars, aliases, funcs).join(" ");
-    content.push('\n');
-    let name = CString::new("sfsh_herestring").unwrap();
-    let raw = unsafe { libc::memfd_create(name.as_ptr(), 0) };
-    if raw < 0 {
-        eprintln!("sfsh: memfd_create: {}", std::io::Error::last_os_error());
-        return false;
-    }
-    let bytes = content.as_bytes();
-    let mut written = 0;
-    while written < bytes.len() {
-        let n = unsafe {
-            libc::write(
-                raw,
-                bytes[written..].as_ptr() as *const libc::c_void,
-                bytes.len() - written,
-            )
-        };
-        if n < 0 {
-            unsafe {
-                libc::close(raw);
+                let mut content = expand_word(word, vars, aliases, funcs).join(" ");
+                content.push('\n');
+                let name = CString::new("sfsh_herestring").unwrap();
+                let raw = unsafe { libc::memfd_create(name.as_ptr(), 0) };
+                if raw < 0 {
+                    eprintln!("sfsh: memfd_create: {}", std::io::Error::last_os_error());
+                    return false;
+                }
+                let bytes = content.as_bytes();
+                let mut written = 0;
+                while written < bytes.len() {
+                    let n = unsafe {
+                        libc::write(
+                            raw,
+                            bytes[written..].as_ptr() as *const libc::c_void,
+                            bytes.len() - written,
+                        )
+                    };
+                    if n < 0 {
+                        unsafe {
+                            libc::close(raw);
+                        }
+                        eprintln!(
+                            "sfsh: herestring write: {}",
+                            std::io::Error::last_os_error()
+                        );
+                        return false;
+                    }
+                    written += n as usize;
+                }
+                unsafe {
+                    libc::lseek(raw, 0, libc::SEEK_SET);
+                }
+                if !dup_fd(raw, 0) {
+                    return false;
+                }
             }
-            eprintln!("sfsh: herestring write: {}", std::io::Error::last_os_error());
-            return false;
-        }
-        written += n as usize;
-    }
-    unsafe {
-        libc::lseek(raw, 0, libc::SEEK_SET);
-    }
-    if !dup_fd(raw, 0) {
-        return false;
-    }
-}
-Redirect::OutErr(word) => {
+            Redirect::OutErr(word) => {
                 let path = expand_word(word, vars, aliases, funcs).join(" ");
                 match open_out_path(&path) {
                     Ok(f) => {
                         let raw = f.into_raw_fd();
                         let r1 = unsafe { libc::dup2(raw, 1) };
                         let r2 = unsafe { libc::dup2(raw, 2) };
-                        unsafe { libc::close(raw); }
+                        unsafe {
+                            libc::close(raw);
+                        }
                         if r1 < 0 || r2 < 0 {
                             eprintln!("sfsh: dup2: {}", std::io::Error::last_os_error());
                             return false;
@@ -1394,12 +1475,18 @@ fn eval_cond(
                     let ma = std::fs::metadata(&lhs).ok();
                     let mb = std::fs::metadata(&rhs).ok();
                     match op.as_str() {
-                        "-nt" => match (ma.as_ref().and_then(|m| m.modified().ok()), mb.as_ref().and_then(|m| m.modified().ok())) {
+                        "-nt" => match (
+                            ma.as_ref().and_then(|m| m.modified().ok()),
+                            mb.as_ref().and_then(|m| m.modified().ok()),
+                        ) {
                             (Some(ta), Some(tb)) => ta > tb,
                             (Some(_), None) => true,
                             _ => false,
                         },
-                        "-ot" => match (ma.as_ref().and_then(|m| m.modified().ok()), mb.as_ref().and_then(|m| m.modified().ok())) {
+                        "-ot" => match (
+                            ma.as_ref().and_then(|m| m.modified().ok()),
+                            mb.as_ref().and_then(|m| m.modified().ok()),
+                        ) {
                             (Some(ta), Some(tb)) => ta < tb,
                             (None, Some(_)) => true,
                             _ => false,
@@ -1430,9 +1517,15 @@ fn eval_cond_unary(op: &str, val: &str) -> bool {
             .map(|m| m.file_type().is_symlink())
             .unwrap_or(false),
         "-s" => std::fs::metadata(val).map(|m| m.len() > 0).unwrap_or(false),
-        "-r" => std::fs::metadata(val).map(|m| (m.permissions().mode() & 0o444) != 0).unwrap_or(false),
-        "-w" => std::fs::metadata(val).map(|m| (m.permissions().mode() & 0o222) != 0).unwrap_or(false),
-        "-x" => std::fs::metadata(val).map(|m| (m.permissions().mode() & 0o111) != 0).unwrap_or(false),
+        "-r" => std::fs::metadata(val)
+            .map(|m| (m.permissions().mode() & 0o444) != 0)
+            .unwrap_or(false),
+        "-w" => std::fs::metadata(val)
+            .map(|m| (m.permissions().mode() & 0o222) != 0)
+            .unwrap_or(false),
+        "-x" => std::fs::metadata(val)
+            .map(|m| (m.permissions().mode() & 0o111) != 0)
+            .unwrap_or(false),
         "-b" | "-c" | "-p" | "-S" => {
             let mode = std::fs::metadata(val)
                 .map(|m| m.permissions().mode())
@@ -1474,8 +1567,6 @@ fn eval_cond_unary(op: &str, val: &str) -> bool {
         _ => false,
     }
 }
-
-
 
 fn cond_word_is_quoted(w: &Word) -> bool {
     w.0.iter().any(|p| {

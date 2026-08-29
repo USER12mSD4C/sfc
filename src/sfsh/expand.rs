@@ -10,6 +10,29 @@ pub fn expand_word(
     funcs: &HashMap<String, Command>,
 ) -> Vec<String> {
     let ifs = vars.get("IFS").unwrap_or_else(|| " \t\n".to_string());
+
+    if w.0.len() == 1 {
+        if let WordPart::Param(name, None) = &w.0[0] {
+            if let Some((base, index)) = parse_array_subscript(name) {
+                if index == "@" || index == "*" {
+                    let arr = vars.get_array(base).cloned().unwrap_or_default();
+                    let noglob = vars.opts.get(&'f').copied().unwrap_or(false);
+
+                    if noglob {
+                        return arr;
+                    }
+
+                    let mut result = Vec::new();
+
+                    for item in arr {
+                        result.extend(glob_word(&item));
+                    }
+
+                    return result;
+                }
+            }
+        }
+    }
     let mut fields: Vec<(String, bool)> = vec![(String::new(), false)];
 
     for p in &w.0 {
@@ -36,7 +59,11 @@ pub fn expand_word(
                     }
                 }
             }
-            WordPart::Lit(_) | WordPart::Tilde(_) | WordPart::Arith(_) | WordPart::ProcSubIn(_) | WordPart::ProcSubOut(_) => {
+            WordPart::Lit(_)
+            | WordPart::Tilde(_)
+            | WordPart::Arith(_)
+            | WordPart::ProcSubIn(_)
+            | WordPart::ProcSubOut(_) => {
                 let mut s = String::new();
                 expand_part(p, vars, &mut s, aliases, funcs);
                 fields.last_mut().unwrap().0.push_str(&s);
@@ -118,6 +145,12 @@ fn expand_dquote_fields(
 ) -> Vec<String> {
     if parts.len() == 1 {
         if let WordPart::Param(name, None) = &parts[0] {
+            if let Some((base, index)) = parse_array_subscript(name) {
+                if index == "@" || index == "*" {
+                    return vars.get_array(base).cloned().unwrap_or_default();
+                }
+            }
+
             if name == "@" {
                 return vars.positional.clone();
             }
@@ -341,6 +374,140 @@ fn expand_part(
             }
         }
         WordPart::Param(name, op) => {
+            if let Some((base, index)) = parse_array_subscript(name) {
+                if matches!(op, Some(ParamOp::Len)) {
+                    if index == "@" || index == "*" {
+                        out.push_str(&vars.get_array_len(base).to_string());
+                    } else {
+                        let idx = array_index(index, vars);
+                        let elem = vars.get_array_elem(base, idx).unwrap_or_default();
+                        out.push_str(&elem.chars().count().to_string());
+                    }
+
+                    return;
+                }
+
+                if index == "@" || index == "*" {
+                    let mut arr = vars.get_array(base).cloned().unwrap_or_default();
+
+                    if let Some(o) = op {
+                        match o {
+                            ParamOp::Off(off) => {
+                                let start: usize = off.parse().unwrap_or(0);
+                                arr = arr.into_iter().skip(start).collect();
+                            }
+                            ParamOp::OffLen(off, len) => {
+                                let start: usize = off.parse().unwrap_or(0);
+                                let length: usize = len.parse().unwrap_or(0);
+                                arr = arr.into_iter().skip(start).take(length).collect();
+                            }
+                            _ => {}
+                        }
+                    }
+
+                    let sep = if index == "*" {
+                        vars.get("IFS")
+                            .unwrap_or_else(|| " \t\n".to_string())
+                            .chars()
+                            .next()
+                            .unwrap_or(' ')
+                            .to_string()
+                    } else {
+                        " ".to_string()
+                    };
+
+                    out.push_str(&arr.join(&sep));
+                    return;
+                }
+
+                let idx = array_index(index, vars);
+                let mut val = vars.get_array_elem(base, idx).unwrap_or_default();
+
+                if let Some(o) = op {
+                    match o {
+                        ParamOp::Def(def, col) => {
+                            if val.is_empty() {
+                                let _ = col;
+                                val = def.clone();
+                            }
+                        }
+                        ParamOp::Assign(def, col) => {
+                            if val.is_empty() {
+                                let _ = col;
+                                val = def.clone();
+                                vars.set_array_elem(base, idx, &val);
+                            }
+                        }
+                        ParamOp::Err(msg, col) => {
+                            if val.is_empty() {
+                                let _ = col;
+                                eprintln!("sfsh: {}[{}]: {}", base, idx, msg);
+                                val = String::new();
+                            }
+                        }
+                        ParamOp::Alt(alt, col) => {
+                            if *col {
+                                if !val.is_empty() {
+                                    val = alt.clone();
+                                } else {
+                                    val = String::new();
+                                }
+                            } else if !val.is_empty() {
+                                val = alt.clone();
+                            } else {
+                                val = String::new();
+                            }
+                        }
+                        ParamOp::Off(off) => {
+                            let start: usize = off.parse().unwrap_or(0);
+                            val = val.chars().skip(start).collect();
+                        }
+                        ParamOp::OffLen(off, len) => {
+                            let start: usize = off.parse().unwrap_or(0);
+                            let length: usize = len.parse().unwrap_or(0);
+                            val = val.chars().skip(start).take(length).collect();
+                        }
+                        ParamOp::RemSF(pat) => {
+                            val = remove_prefix(&val, pat, false);
+                        }
+                        ParamOp::RemLF(pat) => {
+                            val = remove_prefix(&val, pat, true);
+                        }
+                        ParamOp::RemSB(pat) => {
+                            val = remove_suffix(&val, pat, false);
+                        }
+                        ParamOp::RemLB(pat) => {
+                            val = remove_suffix(&val, pat, true);
+                        }
+                        ParamOp::Replace(pat, rep, all) => {
+                            val = replace_pattern(&val, pat, rep, *all, false, false);
+                        }
+                        ParamOp::ReplacePrefix(pat, rep) => {
+                            val = replace_pattern(&val, pat, rep, false, true, false);
+                        }
+                        ParamOp::ReplaceSuffix(pat, rep) => {
+                            val = replace_pattern(&val, pat, rep, false, false, true);
+                        }
+                        ParamOp::UpperFirst => {
+                            val = case_transform(&val, true, false);
+                        }
+                        ParamOp::UpperAll => {
+                            val = case_transform(&val, true, true);
+                        }
+                        ParamOp::LowerFirst => {
+                            val = case_transform(&val, false, false);
+                        }
+                        ParamOp::LowerAll => {
+                            val = case_transform(&val, false, true);
+                        }
+                        ParamOp::Len => unreachable!(),
+                    }
+                }
+
+                out.push_str(&val);
+                return;
+            }
+
             if name == "@" || name == "*" {
                 let vals: Vec<String> = vars.positional.clone();
                 if let Some(ref o) = op {
@@ -355,7 +522,12 @@ fn expand_part(
                                 Vec::new()
                             };
                             let sep = if name == "*" {
-                                vars.get("IFS").unwrap_or_else(|| " \t\n".to_string()).chars().next().unwrap_or(' ').to_string()
+                                vars.get("IFS")
+                                    .unwrap_or_else(|| " \t\n".to_string())
+                                    .chars()
+                                    .next()
+                                    .unwrap_or(' ')
+                                    .to_string()
                             } else {
                                 " ".to_string()
                             };
@@ -366,14 +538,23 @@ fn expand_part(
                             let start: usize = off.parse().unwrap_or(0);
                             let length: usize = len.parse().unwrap_or(0);
                             let sliced = if start > 0 && start <= vals.len() {
-                                vals[start - 1..].iter().take(length).cloned().collect::<Vec<_>>()
+                                vals[start - 1..]
+                                    .iter()
+                                    .take(length)
+                                    .cloned()
+                                    .collect::<Vec<_>>()
                             } else if start == 0 {
                                 vals.iter().take(length).cloned().collect::<Vec<_>>()
                             } else {
                                 Vec::new()
                             };
                             let sep = if name == "*" {
-                                vars.get("IFS").unwrap_or_else(|| " \t\n".to_string()).chars().next().unwrap_or(' ').to_string()
+                                vars.get("IFS")
+                                    .unwrap_or_else(|| " \t\n".to_string())
+                                    .chars()
+                                    .next()
+                                    .unwrap_or(' ')
+                                    .to_string()
                             } else {
                                 " ".to_string()
                             };
@@ -489,15 +670,40 @@ fn expand_part(
                         let v = vars.get(name).unwrap_or_default();
                         val = remove_suffix(&v, pat, true);
                     }
+                    ParamOp::Replace(pat, rep, all) => {
+                        val = replace_pattern(&val, pat, rep, *all, false, false);
+                    }
+                    ParamOp::ReplacePrefix(pat, rep) => {
+                        val = replace_pattern(&val, pat, rep, false, true, false);
+                    }
+                    ParamOp::ReplaceSuffix(pat, rep) => {
+                        val = replace_pattern(&val, pat, rep, false, false, true);
+                    }
+                    ParamOp::UpperFirst => {
+                        val = case_transform(&val, true, false);
+                    }
+                    ParamOp::UpperAll => {
+                        val = case_transform(&val, true, true);
+                    }
+                    ParamOp::LowerFirst => {
+                        val = case_transform(&val, false, false);
+                    }
+                    ParamOp::LowerAll => {
+                        val = case_transform(&val, false, true);
+                    }
                 }
             }
             out.push_str(&val);
         }
         WordPart::ProcSubIn(cmd) => {
-        out.push_str(&crate::sfsh::exec::spawn_procsub(cmd, true, vars, aliases, funcs));
+            out.push_str(&crate::sfsh::exec::spawn_procsub(
+                cmd, true, vars, aliases, funcs,
+            ));
         }
         WordPart::ProcSubOut(cmd) => {
-        out.push_str(&crate::sfsh::exec::spawn_procsub(cmd, false, vars, aliases, funcs));
+            out.push_str(&crate::sfsh::exec::spawn_procsub(
+                cmd, false, vars, aliases, funcs,
+            ));
         }
         WordPart::Cmd(cmd) => match execute_script_capture(cmd, vars, aliases, funcs) {
             Ok(mut buf) => {
@@ -517,6 +723,28 @@ fn expand_part(
             }
         }
     }
+}
+
+fn parse_array_subscript(name: &str) -> Option<(&str, &str)> {
+    let start = name.find('[')?;
+
+    if !name.ends_with(']') {
+        return None;
+    }
+
+    Some((&name[..start], &name[start + 1..name.len() - 1]))
+}
+
+fn array_index(index: &str, vars: &mut ShellVars) -> usize {
+    if index == "@" || index == "*" {
+        return 0;
+    }
+
+    if let Ok(n) = index.parse::<usize>() {
+        return n;
+    }
+
+    eval_arith(index, vars).parse().unwrap_or(0)
 }
 
 fn remove_prefix(val: &str, pat: &str, longest: bool) -> String {
@@ -561,6 +789,138 @@ fn remove_suffix(val: &str, pat: &str, longest: bool) -> String {
     }
 }
 
+fn glob_match_prefix(pc: &[char], sc: &[char]) -> Option<usize> {
+    for end in (0..=sc.len()).rev() {
+        if match_glob_chars(pc, &sc[..end]) {
+            return Some(end);
+        }
+    }
+
+    None
+}
+
+fn replace_pattern(
+    val: &str,
+    pat: &str,
+    rep: &str,
+    all: bool,
+    prefix_only: bool,
+    suffix_only: bool,
+) -> String {
+    let pc: Vec<char> = pat.chars().collect();
+    let sc: Vec<char> = val.chars().collect();
+
+    if prefix_only {
+        if let Some(len) = glob_match_prefix(&pc, &sc) {
+            let mut out = String::new();
+            out.push_str(rep);
+            out.extend(sc[len..].iter().copied());
+            return out;
+        }
+
+        return val.to_string();
+    }
+
+    if suffix_only {
+        for start in 0..=sc.len() {
+            if match_glob_chars(&pc, &sc[start..]) {
+                let mut out: String = sc[..start].iter().collect();
+                out.push_str(rep);
+                return out;
+            }
+        }
+
+        return val.to_string();
+    }
+
+    if !all {
+        for pos in 0..=sc.len() {
+            if let Some(len) = glob_match_prefix(&pc, &sc[pos..]) {
+                if len > 0 || pat.is_empty() {
+                    let mut out: String = sc[..pos].iter().collect();
+                    out.push_str(rep);
+
+                    if len == 0 {
+                        if pos < sc.len() {
+                            out.push(sc[pos]);
+                            out.extend(sc[pos + 1..].iter().copied());
+                        }
+                    } else {
+                        out.extend(sc[pos + len..].iter().copied());
+                    }
+
+                    return out;
+                }
+            }
+        }
+
+        return val.to_string();
+    }
+
+    let mut out = String::new();
+    let mut pos = 0;
+
+    while pos <= sc.len() {
+        let mut matched = false;
+
+        for start in pos..=sc.len() {
+            if let Some(len) = glob_match_prefix(&pc, &sc[start..]) {
+                if len > 0 || pat.is_empty() {
+                    out.extend(sc[pos..start].iter().copied());
+                    out.push_str(rep);
+
+                    if len == 0 {
+                        if start < sc.len() {
+                            out.push(sc[start]);
+                            pos = start + 1;
+                        } else {
+                            pos = start + 1;
+                        }
+                    } else {
+                        pos = start + len;
+                    }
+
+                    matched = true;
+                    break;
+                }
+            }
+        }
+
+        if !matched {
+            out.extend(sc[pos..].iter().copied());
+            break;
+        }
+    }
+
+    out
+}
+
+fn case_transform(s: &str, upper: bool, all: bool) -> String {
+    if all {
+        if upper {
+            s.to_uppercase()
+        } else {
+            s.to_lowercase()
+        }
+    } else {
+        let mut chars = s.chars();
+
+        match chars.next() {
+            Some(c) => {
+                let mut out: String = if upper {
+                    c.to_uppercase().collect()
+                } else {
+                    c.to_lowercase().collect()
+                };
+
+                out.push_str(chars.as_str());
+                out
+            }
+            None => String::new(),
+        }
+    }
+}
+
 fn lookup_user_home(user: &str) -> Option<String> {
     let passwd = std::fs::read_to_string("/etc/passwd").ok()?;
     for line in passwd.lines() {
@@ -572,329 +932,840 @@ fn lookup_user_home(user: &str) -> Option<String> {
     None
 }
 
-pub fn eval_arith(expr: &str, vars: &ShellVars) -> String {
-    let mut expanded = String::new();
-    let mut chars = expr.chars().peekable();
-    while let Some(&c) = chars.peek() {
-        if c == '$' {
-            chars.next();
-            if let Some(&'{') = chars.peek() {
-                chars.next();
-                let mut name = String::new();
-                while let Some(&c2) = chars.peek() {
-                    if c2 == '}' {
-                        chars.next();
-                        break;
-                    }
-                    name.push(c2);
-                    chars.next();
-                }
-                let val = vars.get(&name).unwrap_or_default();
-                expanded.push_str(&val);
-            } else {
-                let mut name = String::new();
-                while let Some(&c2) = chars.peek() {
-                    if c2.is_alphanumeric() || c2 == '_' {
-                        name.push(c2);
-                        chars.next();
-                    } else {
-                        break;
-                    }
-                }
-                let val = vars.get(&name).unwrap_or_default();
-                expanded.push_str(&val);
-            }
-            continue;
+fn parse_arith_number(s: &str) -> Result<i64, ()> {
+    if let Some(hash_pos) = s.find('#') {
+        let base_str = &s[..hash_pos];
+        let num_str = &s[hash_pos + 1..];
+        let base = base_str.parse::<u32>().map_err(|_| ())?;
+
+        if base < 2 || base > 64 {
+            return Err(());
         }
-        if c.is_alphabetic() || c == '_' {
-            let mut name = String::new();
-            while let Some(&c2) = chars.peek() {
-                if c2.is_alphanumeric() || c2 == '_' {
-                    name.push(c2);
-                    chars.next();
-                } else {
-                    break;
-                }
+
+        let mut val = 0i64;
+
+        for ch in num_str.chars() {
+            let digit = match ch {
+                '0'..='9' => ch as u32 - '0' as u32,
+                'a'..='z' => ch as u32 - 'a' as u32 + 10,
+                'A'..='Z' => ch as u32 - 'A' as u32 + 10,
+                '@' => 62,
+                '_' => 63,
+                _ => return Err(()),
+            };
+
+            if digit >= base {
+                return Err(());
             }
-            let val = vars.get(&name).unwrap_or_default();
-            expanded.push_str(&val);
-        } else {
-            expanded.push(c);
-            chars.next();
+
+            val = val
+                .checked_mul(base as i64)
+                .and_then(|v| v.checked_add(digit as i64))
+                .ok_or(())?;
         }
+
+        return Ok(val);
     }
-    match eval_expr(&expanded) {
-        Ok(n) => n.to_string(),
-        Err(_) => "0".to_string(),
+
+    if s.starts_with("0x") || s.starts_with("0X") {
+        return i64::from_str_radix(&s[2..], 16).map_err(|_| ());
     }
+
+    if s.starts_with("0o") || s.starts_with("0O") {
+        return i64::from_str_radix(&s[2..], 8).map_err(|_| ());
+    }
+
+    if s.starts_with("0b") || s.starts_with("0B") {
+        return i64::from_str_radix(&s[2..], 2).map_err(|_| ());
+    }
+
+    if s.starts_with('0') && s.len() > 1 {
+        return i64::from_str_radix(s, 8).map_err(|_| ());
+    }
+
+    s.parse().map_err(|_| ())
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, PartialEq)]
 enum ArithToken {
     Num(i64),
-    Op(char),
-    Cmp(&'static str),
-    And,
+    Ident(String),
+    Assign,
+    AddAssign,
+    SubAssign,
+    MulAssign,
+    DivAssign,
+    ModAssign,
+    AndAssign,
+    OrAssign,
+    XorAssign,
+    ShlAssign,
+    ShrAssign,
+    Inc,
+    Dec,
+    Question,
+    Colon,
+    Comma,
     Or,
+    And,
+    BitOr,
+    BitXor,
+    BitAnd,
+    Eq,
+    Ne,
+    Lt,
+    Gt,
+    Le,
+    Ge,
+    Shl,
+    Shr,
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Percent,
     Not,
+    BitNot,
     LParen,
     RParen,
+    Eof,
 }
 
 fn tokenize_arith(s: &str) -> Result<Vec<ArithToken>, ()> {
     let mut tokens = Vec::new();
     let mut chars = s.chars().peekable();
+
     while let Some(&c) = chars.peek() {
         if c.is_whitespace() {
             chars.next();
             continue;
         }
+
         if c.is_ascii_digit() {
-            let mut num = 0i64;
-            while let Some(&c2) = chars.peek() {
-                if c2.is_ascii_digit() {
-                    num = num * 10 + (c2 as i64 - '0' as i64);
+            let mut num_str = String::new();
+
+            while let Some(&ch) = chars.peek() {
+                if ch.is_alphanumeric() || ch == '#' {
+                    num_str.push(ch);
                     chars.next();
                 } else {
                     break;
                 }
             }
-            tokens.push(ArithToken::Num(num));
+
+            let val = parse_arith_number(&num_str)?;
+            tokens.push(ArithToken::Num(val));
             continue;
         }
-        if c == '&' {
-            chars.next();
-            if chars.peek() == Some(&'&') {
+
+        if c.is_alphabetic() || c == '_' || c == '$' {
+            let mut name = String::new();
+
+            if c == '$' {
                 chars.next();
-                tokens.push(ArithToken::And);
-                continue;
-            }
-            return Err(());
-        }
-        if c == '|' {
-            chars.next();
-            if chars.peek() == Some(&'|') {
-                chars.next();
-                tokens.push(ArithToken::Or);
-                continue;
-            }
-            return Err(());
-        }
-        if c == '!' {
-            chars.next();
-            if chars.peek() == Some(&'=') {
-                chars.next();
-                tokens.push(ArithToken::Cmp("!="));
-                continue;
-            }
-            tokens.push(ArithToken::Not);
-            continue;
-        }
-        if c == '=' {
-            chars.next();
-            if chars.peek() == Some(&'=') {
-                chars.next();
-                tokens.push(ArithToken::Cmp("=="));
-                continue;
-            }
-            return Err(());
-        }
-        if c == '<' {
-            chars.next();
-            if chars.peek() == Some(&'=') {
-                chars.next();
-                tokens.push(ArithToken::Cmp("<="));
+
+                if let Some(&'{') = chars.peek() {
+                    chars.next();
+
+                    while let Some(&ch) = chars.peek() {
+                        if ch == '}' {
+                            chars.next();
+                            break;
+                        }
+
+                        name.push(ch);
+                        chars.next();
+                    }
+                } else if let Some(&ch) = chars.peek() {
+                    if "?$!#-@*".contains(ch) || ch.is_ascii_digit() {
+                        name.push(ch);
+                        chars.next();
+                    } else {
+                        while let Some(&ch) = chars.peek() {
+                            if ch.is_alphanumeric() || ch == '_' {
+                                name.push(ch);
+                                chars.next();
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                }
             } else {
-                tokens.push(ArithToken::Cmp("<"));
-            }
-            continue;
-        }
-        if c == '>' {
-            chars.next();
-            if chars.peek() == Some(&'=') {
+                name.push(c);
                 chars.next();
-                tokens.push(ArithToken::Cmp(">="));
-            } else {
-                tokens.push(ArithToken::Cmp(">"));
+
+                while let Some(&ch) = chars.peek() {
+                    if ch.is_alphanumeric() || ch == '_' {
+                        name.push(ch);
+                        chars.next();
+                    } else {
+                        break;
+                    }
+                }
             }
+
+            tokens.push(ArithToken::Ident(name));
             continue;
         }
-        if c == '+' || c == '-' || c == '*' || c == '/' || c == '%' {
-            tokens.push(ArithToken::Op(c));
-            chars.next();
-            continue;
+
+        match c {
+            '+' => {
+                chars.next();
+                if let Some(&'+') = chars.peek() {
+                    chars.next();
+                    tokens.push(ArithToken::Inc);
+                } else if let Some(&'=') = chars.peek() {
+                    chars.next();
+                    tokens.push(ArithToken::AddAssign);
+                } else {
+                    tokens.push(ArithToken::Plus);
+                }
+            }
+            '-' => {
+                chars.next();
+                if let Some(&'-') = chars.peek() {
+                    chars.next();
+                    tokens.push(ArithToken::Dec);
+                } else if let Some(&'=') = chars.peek() {
+                    chars.next();
+                    tokens.push(ArithToken::SubAssign);
+                } else {
+                    tokens.push(ArithToken::Minus);
+                }
+            }
+            '*' => {
+                chars.next();
+                if let Some(&'=') = chars.peek() {
+                    chars.next();
+                    tokens.push(ArithToken::MulAssign);
+                } else {
+                    tokens.push(ArithToken::Star);
+                }
+            }
+            '/' => {
+                chars.next();
+                if let Some(&'=') = chars.peek() {
+                    chars.next();
+                    tokens.push(ArithToken::DivAssign);
+                } else {
+                    tokens.push(ArithToken::Slash);
+                }
+            }
+            '%' => {
+                chars.next();
+                if let Some(&'=') = chars.peek() {
+                    chars.next();
+                    tokens.push(ArithToken::ModAssign);
+                } else {
+                    tokens.push(ArithToken::Percent);
+                }
+            }
+            '&' => {
+                chars.next();
+                if let Some(&'&') = chars.peek() {
+                    chars.next();
+                    tokens.push(ArithToken::And);
+                } else if let Some(&'=') = chars.peek() {
+                    chars.next();
+                    tokens.push(ArithToken::AndAssign);
+                } else {
+                    tokens.push(ArithToken::BitAnd);
+                }
+            }
+            '|' => {
+                chars.next();
+                if let Some(&'|') = chars.peek() {
+                    chars.next();
+                    tokens.push(ArithToken::Or);
+                } else if let Some(&'=') = chars.peek() {
+                    chars.next();
+                    tokens.push(ArithToken::OrAssign);
+                } else {
+                    tokens.push(ArithToken::BitOr);
+                }
+            }
+            '^' => {
+                chars.next();
+                if let Some(&'=') = chars.peek() {
+                    chars.next();
+                    tokens.push(ArithToken::XorAssign);
+                } else {
+                    tokens.push(ArithToken::BitXor);
+                }
+            }
+            '<' => {
+                chars.next();
+                if let Some(&'<') = chars.peek() {
+                    chars.next();
+                    if let Some(&'=') = chars.peek() {
+                        chars.next();
+                        tokens.push(ArithToken::ShlAssign);
+                    } else {
+                        tokens.push(ArithToken::Shl);
+                    }
+                } else if let Some(&'=') = chars.peek() {
+                    chars.next();
+                    tokens.push(ArithToken::Le);
+                } else {
+                    tokens.push(ArithToken::Lt);
+                }
+            }
+            '>' => {
+                chars.next();
+                if let Some(&'>') = chars.peek() {
+                    chars.next();
+                    if let Some(&'=') = chars.peek() {
+                        chars.next();
+                        tokens.push(ArithToken::ShrAssign);
+                    } else {
+                        tokens.push(ArithToken::Shr);
+                    }
+                } else if let Some(&'=') = chars.peek() {
+                    chars.next();
+                    tokens.push(ArithToken::Ge);
+                } else {
+                    tokens.push(ArithToken::Gt);
+                }
+            }
+            '=' => {
+                chars.next();
+                if let Some(&'=') = chars.peek() {
+                    chars.next();
+                    tokens.push(ArithToken::Eq);
+                } else {
+                    tokens.push(ArithToken::Assign);
+                }
+            }
+            '!' => {
+                chars.next();
+                if let Some(&'=') = chars.peek() {
+                    chars.next();
+                    tokens.push(ArithToken::Ne);
+                } else {
+                    tokens.push(ArithToken::Not);
+                }
+            }
+            '~' => {
+                chars.next();
+                tokens.push(ArithToken::BitNot);
+            }
+            '?' => {
+                chars.next();
+                tokens.push(ArithToken::Question);
+            }
+            ':' => {
+                chars.next();
+                tokens.push(ArithToken::Colon);
+            }
+            ',' => {
+                chars.next();
+                tokens.push(ArithToken::Comma);
+            }
+            '(' => {
+                chars.next();
+                tokens.push(ArithToken::LParen);
+            }
+            ')' => {
+                chars.next();
+                tokens.push(ArithToken::RParen);
+            }
+            _ => return Err(()),
         }
-        if c == '(' {
-            tokens.push(ArithToken::LParen);
-            chars.next();
-            continue;
-        }
-        if c == ')' {
-            tokens.push(ArithToken::RParen);
-            chars.next();
-            continue;
-        }
-        return Err(());
     }
+
+    tokens.push(ArithToken::Eof);
     Ok(tokens)
 }
 
-fn eval_expr(s: &str) -> Result<i64, ()> {
-    let tokens = tokenize_arith(s)?;
-    let mut pos = 0;
-    parse_or(&tokens, &mut pos)
+struct ArithParser<'a> {
+    tokens: Vec<ArithToken>,
+    pos: usize,
+    vars: &'a mut ShellVars,
 }
 
-fn parse_or(tokens: &[ArithToken], pos: &mut usize) -> Result<i64, ()> {
-    let mut left = parse_and(tokens, pos)?;
-    while *pos < tokens.len() {
-        if matches!(tokens[*pos], ArithToken::Or) {
-            *pos += 1;
-            let right = parse_and(tokens, pos)?;
-            left = if left != 0 || right != 0 { 1 } else { 0 };
-        } else {
-            break;
+impl<'a> ArithParser<'a> {
+    fn new(tokens: Vec<ArithToken>, vars: &'a mut ShellVars) -> Self {
+        Self {
+            tokens,
+            pos: 0,
+            vars,
         }
     }
-    Ok(left)
-}
 
-fn parse_and(tokens: &[ArithToken], pos: &mut usize) -> Result<i64, ()> {
-    let mut left = parse_equality(tokens, pos)?;
-    while *pos < tokens.len() {
-        if matches!(tokens[*pos], ArithToken::And) {
-            *pos += 1;
-            let right = parse_equality(tokens, pos)?;
-            left = if left != 0 && right != 0 { 1 } else { 0 };
-        } else {
-            break;
-        }
+    fn peek(&self) -> &ArithToken {
+        self.tokens.get(self.pos).unwrap_or(&ArithToken::Eof)
     }
-    Ok(left)
-}
 
-fn parse_equality(tokens: &[ArithToken], pos: &mut usize) -> Result<i64, ()> {
-    let mut left = parse_relational(tokens, pos)?;
-    while *pos < tokens.len() {
-        if let ArithToken::Cmp(op) = tokens[*pos] {
-            if op == "==" || op == "!=" {
-                *pos += 1;
-                let right = parse_relational(tokens, pos)?;
-                left = match op {
-                    "==" => if left == right { 1 } else { 0 },
-                    "!=" => if left != right { 1 } else { 0 },
-                    _ => unreachable!(),
-                };
-                continue;
-            }
-        }
-        break;
+    fn next(&mut self) -> ArithToken {
+        let t = self
+            .tokens
+            .get(self.pos)
+            .cloned()
+            .unwrap_or(ArithToken::Eof);
+        self.pos += 1;
+        t
     }
-    Ok(left)
-}
 
-fn parse_relational(tokens: &[ArithToken], pos: &mut usize) -> Result<i64, ()> {
-    let mut left = parse_additive(tokens, pos)?;
-    while *pos < tokens.len() {
-        if let ArithToken::Cmp(op) = tokens[*pos] {
-            if op == "<" || op == ">" || op == "<=" || op == ">=" {
-                *pos += 1;
-                let right = parse_additive(tokens, pos)?;
-                left = match op {
-                    "<" => if left < right { 1 } else { 0 },
-                    ">" => if left > right { 1 } else { 0 },
-                    "<=" => if left <= right { 1 } else { 0 },
-                    ">=" => if left >= right { 1 } else { 0 },
-                    _ => unreachable!(),
-                };
-                continue;
-            }
-        }
-        break;
+    fn get_var(&self, name: &str) -> i64 {
+        self.vars
+            .get(name)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0)
     }
-    Ok(left)
-}
 
-fn parse_additive(tokens: &[ArithToken], pos: &mut usize) -> Result<i64, ()> {
-    let mut left = parse_term(tokens, pos)?;
-    while *pos < tokens.len() {
-        match tokens[*pos] {
-            ArithToken::Op('+') => {
-                *pos += 1;
-                left = left.checked_add(parse_term(tokens, pos)?).ok_or(())?;
-            }
-            ArithToken::Op('-') => {
-                *pos += 1;
-                left = left.checked_sub(parse_term(tokens, pos)?).ok_or(())?;
-            }
-            _ => break,
-        }
+    fn set_var(&mut self, name: &str, val: i64) {
+        self.vars.set(name, &val.to_string(), false);
     }
-    Ok(left)
-}
 
-fn parse_term(tokens: &[ArithToken], pos: &mut usize) -> Result<i64, ()> {
-    let mut left = parse_factor(tokens, pos)?;
-    while *pos < tokens.len() {
-        match tokens[*pos] {
-            ArithToken::Op('*') => {
-                *pos += 1;
-                left = left.checked_mul(parse_factor(tokens, pos)?).ok_or(())?;
-            }
-            ArithToken::Op('/') => {
-                *pos += 1;
-                let right = parse_factor(tokens, pos)?;
-                if right == 0 {
-                    return Err(());
+    fn parse(&mut self) -> Result<i64, ()> {
+        let (val, _) = self.parse_comma()?;
+        Ok(val)
+    }
+
+    fn parse_comma(&mut self) -> Result<(i64, Option<String>), ()> {
+        let mut result = self.parse_assign()?;
+
+        while *self.peek() == ArithToken::Comma {
+            self.next();
+            result = self.parse_assign()?;
+        }
+
+        Ok(result)
+    }
+
+    fn parse_assign(&mut self) -> Result<(i64, Option<String>), ()> {
+        let (left, var_name) = self.parse_ternary()?;
+
+        if let Some(name) = var_name.clone() {
+            let op = self.peek().clone();
+
+            match op {
+                ArithToken::Assign => {
+                    self.next();
+                    let (right, _) = self.parse_assign()?;
+                    self.set_var(&name, right);
+                    return Ok((right, None));
                 }
-                left = left / right;
-            }
-            ArithToken::Op('%') => {
-                *pos += 1;
-                let right = parse_factor(tokens, pos)?;
-                if right == 0 {
-                    return Err(());
+                ArithToken::AddAssign => {
+                    self.next();
+                    let (right, _) = self.parse_assign()?;
+                    let val = left.checked_add(right).ok_or(())?;
+                    self.set_var(&name, val);
+                    return Ok((val, None));
                 }
-                left = left % right;
+                ArithToken::SubAssign => {
+                    self.next();
+                    let (right, _) = self.parse_assign()?;
+                    let val = left.checked_sub(right).ok_or(())?;
+                    self.set_var(&name, val);
+                    return Ok((val, None));
+                }
+                ArithToken::MulAssign => {
+                    self.next();
+                    let (right, _) = self.parse_assign()?;
+                    let val = left.checked_mul(right).ok_or(())?;
+                    self.set_var(&name, val);
+                    return Ok((val, None));
+                }
+                ArithToken::DivAssign => {
+                    self.next();
+                    let (right, _) = self.parse_assign()?;
+                    if right == 0 {
+                        return Err(());
+                    }
+                    let val = left / right;
+                    self.set_var(&name, val);
+                    return Ok((val, None));
+                }
+                ArithToken::ModAssign => {
+                    self.next();
+                    let (right, _) = self.parse_assign()?;
+                    if right == 0 {
+                        return Err(());
+                    }
+                    let val = left % right;
+                    self.set_var(&name, val);
+                    return Ok((val, None));
+                }
+                ArithToken::AndAssign => {
+                    self.next();
+                    let (right, _) = self.parse_assign()?;
+                    let val = left & right;
+                    self.set_var(&name, val);
+                    return Ok((val, None));
+                }
+                ArithToken::OrAssign => {
+                    self.next();
+                    let (right, _) = self.parse_assign()?;
+                    let val = left | right;
+                    self.set_var(&name, val);
+                    return Ok((val, None));
+                }
+                ArithToken::XorAssign => {
+                    self.next();
+                    let (right, _) = self.parse_assign()?;
+                    let val = left ^ right;
+                    self.set_var(&name, val);
+                    return Ok((val, None));
+                }
+                ArithToken::ShlAssign => {
+                    self.next();
+                    let (right, _) = self.parse_assign()?;
+                    let val = left << right;
+                    self.set_var(&name, val);
+                    return Ok((val, None));
+                }
+                ArithToken::ShrAssign => {
+                    self.next();
+                    let (right, _) = self.parse_assign()?;
+                    let val = left >> right;
+                    self.set_var(&name, val);
+                    return Ok((val, None));
+                }
+                _ => {}
             }
-            _ => break,
         }
-    }
-    Ok(left)
-}
 
-fn parse_factor(tokens: &[ArithToken], pos: &mut usize) -> Result<i64, ()> {
-    if *pos >= tokens.len() {
-        return Err(());
+        Ok((left, var_name))
     }
-    match tokens[*pos] {
-        ArithToken::Num(n) => {
-            *pos += 1;
-            Ok(n)
-        }
-        ArithToken::Op('+') => {
-            *pos += 1;
-            parse_factor(tokens, pos)
-        }
-        ArithToken::Op('-') => {
-            *pos += 1;
-            Ok(-parse_factor(tokens, pos)?)
-        }
-        ArithToken::Not => {
-            *pos += 1;
-            let v = parse_factor(tokens, pos)?;
-            Ok(if v == 0 { 1 } else { 0 })
-        }
-        ArithToken::LParen => {
-            *pos += 1;
-            let val = parse_or(tokens, pos)?;
-            if *pos >= tokens.len() || !matches!(tokens[*pos], ArithToken::RParen) {
+
+    fn parse_ternary(&mut self) -> Result<(i64, Option<String>), ()> {
+        let (cond, var_name) = self.parse_logical_or()?;
+
+        if *self.peek() == ArithToken::Question {
+            self.next();
+            let (then_val, _) = self.parse_assign()?;
+
+            if *self.peek() != ArithToken::Colon {
                 return Err(());
             }
-            *pos += 1;
-            Ok(val)
+            self.next();
+
+            let (else_val, _) = self.parse_assign()?;
+
+            let val = if cond != 0 { then_val } else { else_val };
+            Ok((val, None))
+        } else {
+            Ok((cond, var_name))
         }
-        _ => Err(()),
+    }
+
+    fn parse_logical_or(&mut self) -> Result<(i64, Option<String>), ()> {
+        let mut left = self.parse_logical_and()?;
+
+        while *self.peek() == ArithToken::Or {
+            self.next();
+            let right = self.parse_logical_and()?;
+            let val = if left.0 != 0 || right.0 != 0 { 1 } else { 0 };
+            left = (val, None);
+        }
+
+        Ok(left)
+    }
+
+    fn parse_logical_and(&mut self) -> Result<(i64, Option<String>), ()> {
+        let mut left = self.parse_bit_or()?;
+
+        while *self.peek() == ArithToken::And {
+            self.next();
+            let right = self.parse_bit_or()?;
+            let val = if left.0 != 0 && right.0 != 0 { 1 } else { 0 };
+            left = (val, None);
+        }
+
+        Ok(left)
+    }
+
+    fn parse_bit_or(&mut self) -> Result<(i64, Option<String>), ()> {
+        let mut left = self.parse_bit_xor()?;
+
+        while *self.peek() == ArithToken::BitOr {
+            self.next();
+            let right = self.parse_bit_xor()?;
+            let val = left.0 | right.0;
+            left = (val, None);
+        }
+
+        Ok(left)
+    }
+
+    fn parse_bit_xor(&mut self) -> Result<(i64, Option<String>), ()> {
+        let mut left = self.parse_bit_and()?;
+
+        while *self.peek() == ArithToken::BitXor {
+            self.next();
+            let right = self.parse_bit_and()?;
+            let val = left.0 ^ right.0;
+            left = (val, None);
+        }
+
+        Ok(left)
+    }
+
+    fn parse_bit_and(&mut self) -> Result<(i64, Option<String>), ()> {
+        let mut left = self.parse_equality()?;
+
+        while *self.peek() == ArithToken::BitAnd {
+            self.next();
+            let right = self.parse_equality()?;
+            let val = left.0 & right.0;
+            left = (val, None);
+        }
+
+        Ok(left)
+    }
+
+    fn parse_equality(&mut self) -> Result<(i64, Option<String>), ()> {
+        let mut left = self.parse_relational()?;
+
+        loop {
+            match self.peek() {
+                ArithToken::Eq => {
+                    self.next();
+                    let right = self.parse_relational()?;
+                    let val = if left.0 == right.0 { 1 } else { 0 };
+                    left = (val, None);
+                }
+                ArithToken::Ne => {
+                    self.next();
+                    let right = self.parse_relational()?;
+                    let val = if left.0 != right.0 { 1 } else { 0 };
+                    left = (val, None);
+                }
+                _ => break,
+            }
+        }
+
+        Ok(left)
+    }
+
+    fn parse_relational(&mut self) -> Result<(i64, Option<String>), ()> {
+        let mut left = self.parse_shift()?;
+
+        loop {
+            match self.peek() {
+                ArithToken::Lt => {
+                    self.next();
+                    let right = self.parse_shift()?;
+                    let val = if left.0 < right.0 { 1 } else { 0 };
+                    left = (val, None);
+                }
+                ArithToken::Gt => {
+                    self.next();
+                    let right = self.parse_shift()?;
+                    let val = if left.0 > right.0 { 1 } else { 0 };
+                    left = (val, None);
+                }
+                ArithToken::Le => {
+                    self.next();
+                    let right = self.parse_shift()?;
+                    let val = if left.0 <= right.0 { 1 } else { 0 };
+                    left = (val, None);
+                }
+                ArithToken::Ge => {
+                    self.next();
+                    let right = self.parse_shift()?;
+                    let val = if left.0 >= right.0 { 1 } else { 0 };
+                    left = (val, None);
+                }
+                _ => break,
+            }
+        }
+
+        Ok(left)
+    }
+
+    fn parse_shift(&mut self) -> Result<(i64, Option<String>), ()> {
+        let mut left = self.parse_additive()?;
+
+        loop {
+            match self.peek() {
+                ArithToken::Shl => {
+                    self.next();
+                    let right = self.parse_additive()?;
+                    let val = left.0 << right.0;
+                    left = (val, None);
+                }
+                ArithToken::Shr => {
+                    self.next();
+                    let right = self.parse_additive()?;
+                    let val = left.0 >> right.0;
+                    left = (val, None);
+                }
+                _ => break,
+            }
+        }
+
+        Ok(left)
+    }
+
+    fn parse_additive(&mut self) -> Result<(i64, Option<String>), ()> {
+        let mut left = self.parse_multiplicative()?;
+
+        loop {
+            match self.peek() {
+                ArithToken::Plus => {
+                    self.next();
+                    let right = self.parse_multiplicative()?;
+                    let val = left.0.checked_add(right.0).ok_or(())?;
+                    left = (val, None);
+                }
+                ArithToken::Minus => {
+                    self.next();
+                    let right = self.parse_multiplicative()?;
+                    let val = left.0.checked_sub(right.0).ok_or(())?;
+                    left = (val, None);
+                }
+                _ => break,
+            }
+        }
+
+        Ok(left)
+    }
+
+    fn parse_multiplicative(&mut self) -> Result<(i64, Option<String>), ()> {
+        let mut left = self.parse_unary()?;
+
+        loop {
+            match self.peek() {
+                ArithToken::Star => {
+                    self.next();
+                    let right = self.parse_unary()?;
+                    let val = left.0.checked_mul(right.0).ok_or(())?;
+                    left = (val, None);
+                }
+                ArithToken::Slash => {
+                    self.next();
+                    let right = self.parse_unary()?;
+                    if right.0 == 0 {
+                        return Err(());
+                    }
+                    let val = left.0 / right.0;
+                    left = (val, None);
+                }
+                ArithToken::Percent => {
+                    self.next();
+                    let right = self.parse_unary()?;
+                    if right.0 == 0 {
+                        return Err(());
+                    }
+                    let val = left.0 % right.0;
+                    left = (val, None);
+                }
+                _ => break,
+            }
+        }
+
+        Ok(left)
+    }
+
+    fn parse_unary(&mut self) -> Result<(i64, Option<String>), ()> {
+        match self.peek() {
+            ArithToken::Plus => {
+                self.next();
+                let (val, _) = self.parse_unary()?;
+                Ok((val, None))
+            }
+            ArithToken::Minus => {
+                self.next();
+                let (val, _) = self.parse_unary()?;
+                Ok((-val, None))
+            }
+            ArithToken::Not => {
+                self.next();
+                let (val, _) = self.parse_unary()?;
+                Ok((if val == 0 { 1 } else { 0 }, None))
+            }
+            ArithToken::BitNot => {
+                self.next();
+                let (val, _) = self.parse_unary()?;
+                Ok((!val, None))
+            }
+            ArithToken::Inc => {
+                self.next();
+                let (val, var) = self.parse_unary()?;
+                if let Some(name) = var {
+                    let new_val = val + 1;
+                    self.set_var(&name, new_val);
+                    Ok((new_val, None))
+                } else {
+                    Err(())
+                }
+            }
+            ArithToken::Dec => {
+                self.next();
+                let (val, var) = self.parse_unary()?;
+                if let Some(name) = var {
+                    let new_val = val - 1;
+                    self.set_var(&name, new_val);
+                    Ok((new_val, None))
+                } else {
+                    Err(())
+                }
+            }
+            _ => self.parse_postfix(),
+        }
+    }
+
+    fn parse_postfix(&mut self) -> Result<(i64, Option<String>), ()> {
+        let (val, var) = self.parse_primary()?;
+
+        match self.peek() {
+            ArithToken::Inc => {
+                if let Some(name) = var {
+                    self.next();
+                    let new_val = val + 1;
+                    self.set_var(&name, new_val);
+                    Ok((val, None))
+                } else {
+                    Err(())
+                }
+            }
+            ArithToken::Dec => {
+                if let Some(name) = var {
+                    self.next();
+                    let new_val = val - 1;
+                    self.set_var(&name, new_val);
+                    Ok((val, None))
+                } else {
+                    Err(())
+                }
+            }
+            _ => Ok((val, var)),
+        }
+    }
+
+    fn parse_primary(&mut self) -> Result<(i64, Option<String>), ()> {
+        match self.next() {
+            ArithToken::Num(n) => Ok((n, None)),
+            ArithToken::Ident(name) => {
+                let val = self.get_var(&name);
+                Ok((val, Some(name)))
+            }
+            ArithToken::LParen => {
+                let (val, _) = self.parse_comma()?;
+                if *self.peek() != ArithToken::RParen {
+                    return Err(());
+                }
+                self.next();
+                Ok((val, None))
+            }
+            _ => Err(()),
+        }
+    }
+}
+
+pub fn eval_arith(expr: &str, vars: &mut ShellVars) -> String {
+    match tokenize_arith(expr) {
+        Ok(tokens) => {
+            let mut parser = ArithParser::new(tokens, vars);
+            match parser.parse() {
+                Ok(val) => val.to_string(),
+                Err(_) => "0".to_string(),
+            }
+        }
+        Err(_) => "0".to_string(),
     }
 }
 

@@ -11,6 +11,13 @@ pub enum ParamOp {
     RemLF(String),
     RemSB(String),
     RemLB(String),
+    Replace(String, String, bool),
+    ReplacePrefix(String, String),
+    ReplaceSuffix(String, String),
+    UpperFirst,
+    UpperAll,
+    LowerFirst,
+    LowerAll,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,16 +59,29 @@ pub enum CondExpr {
     Binary(String, Word, Word),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaseSep {
+    Break,
+    Fallthrough,
+    TestNext,
+}
+
+#[derive(Debug, Clone)]
+pub enum Assignment {
+    Scalar(String, Word),
+    Array(String, Vec<Word>),
+}
+
 #[derive(Debug, Clone)]
 pub enum Command {
-    Simple(Vec<(String, Word)>, Vec<Word>, Vec<Redirect>),
+    Simple(Vec<Assignment>, Vec<Word>, Vec<Redirect>),
     Pipeline(Vec<Command>),
     List(Vec<(Command, Option<String>)>),
     If(Box<Command>, Box<Command>, Option<Box<Command>>),
     For(String, Vec<Word>, Box<Command>),
     While(Box<Command>, Box<Command>),
     Until(Box<Command>, Box<Command>),
-    Case(Word, Vec<(Vec<Word>, Command)>),
+    Case(Word, Vec<(Vec<Word>, Command, CaseSep)>),
     Function(String, Box<Command>),
     Subshell(Box<Command>),
     Brace(Box<Command>),
