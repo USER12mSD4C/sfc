@@ -479,6 +479,18 @@ pub fn execute_command(
             procsub_scope_end(true);
             ExecResult::Value(if ok { 0 } else { 1 })
         }
+        AstCommand::Redirect(body, redirs) => {
+            let saved = save_fds(redirs);
+            let result = if apply_redirects(redirs, vars, aliases, funcs) {
+                execute_command(
+                    body, vars, aliases, funcs, jobs, shell_pgid, background, pgid,
+                )
+            } else {
+                ExecResult::Value(1)
+            };
+            restore_fds(&saved);
+            result
+        }
     }
 }
 

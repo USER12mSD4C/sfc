@@ -165,6 +165,57 @@ impl Parser {
     }
 
     fn parse_command(&mut self) -> Command {
+        let cmd = self.parse_command_inner();
+        // Simple commands consume their own redirections in parse_simple().
+        // Compound commands can also carry them after their terminator, as in
+        // `while ... done < file` or `{ ...; } > out`.
+        match cmd {
+            Command::Simple(..) | Command::Empty => cmd,
+            other => self.attach_compound_redirs(other),
+        }
+    }
+
+    fn attach_compound_redirs(&mut self, cmd: Command) -> Command {
+        let mut redirs = Vec::new();
+        loop {
+            match self.peek() {
+                Token::IoNumber(n) => {
+                    let n = *n;
+                    self.next();
+                    if let Some(r) = self.parse_redir(Some(n)) {
+                        redirs.push(r);
+                    }
+                }
+                Token::Op(ref s) if is_redir_op(s) => {
+                    if let Some(r) = self.parse_redir(None) {
+                        redirs.push(r);
+                    } else {
+                        self.next();
+                    }
+                }
+                Token::HereBody(body) => {
+                    let body = body.clone();
+                    self.next();
+                    for r in redirs.iter_mut().rev() {
+                        if let Redirect::Here(_, _, _, _, ref mut b) = r {
+                            if b.is_none() {
+                                *b = Some(body.clone());
+                                break;
+                            }
+                        }
+                    }
+                }
+                _ => break,
+            }
+        }
+        if redirs.is_empty() {
+            cmd
+        } else {
+            Command::Redirect(Box::new(cmd), redirs)
+        }
+    }
+
+    fn parse_command_inner(&mut self) -> Command {
         if self.consume("(") {
             let c = self.parse_list();
             self.expect(")");

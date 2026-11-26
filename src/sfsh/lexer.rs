@@ -826,27 +826,8 @@ fn read_dollar(cs: &mut std::iter::Peekable<std::str::Chars>) -> WordPart {
     let mut name = String::new();
     if let Some(&'{') = cs.peek() {
         cs.next();
-        if let Some(&'#') = cs.peek() {
-            cs.next();
-            while let Some(&c) = cs.peek() {
-                if c == '}' {
-                    cs.next();
-                    break;
-                }
-                name.push(c);
-                cs.next();
-            }
-            return WordPart::Param(name, Some(ParamOp::Len));
-        }
-        while let Some(&c) = cs.peek() {
-            if c == '}' {
-                cs.next();
-                break;
-            }
-            name.push(c);
-            cs.next();
-        }
-        let (name, op) = parse_param_expansion(&name);
+        let inner = read_braced_param(cs);
+        let (name, op) = parse_param_expansion(&inner);
         return WordPart::Param(name, op);
     }
     if let Some(&c) = cs.peek() {
@@ -911,6 +892,81 @@ fn split_replace_parts(s: &str) -> (String, String) {
     }
 
     (pat, rep)
+}
+
+// Read the inside of a braced parameter expansion. The terminating '}' is the
+// one at nesting depth zero; nested ${...}, $(...), and quoted text must not
+// end it early (e.g. ${AR-"${CROSS_PREFIX}ar"}).
+fn read_braced_param(cs: &mut std::iter::Peekable<std::str::Chars>) -> String {
+    let mut inner = String::new();
+    let mut brace_depth = 0usize;
+    let mut paren_depth = 0usize;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+
+    while let Some(c) = cs.next() {
+        if let Some(q) = quote {
+            inner.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' && q == '"' {
+                escaped = true;
+            } else if c == q {
+                quote = None;
+            }
+            continue;
+        }
+
+        if c == '\\' {
+            inner.push(c);
+            if let Some(n) = cs.next() {
+                inner.push(n);
+            }
+            continue;
+        }
+
+        if c == '\'' || c == '"' {
+            quote = Some(c);
+            inner.push(c);
+            continue;
+        }
+
+        if c == '$' {
+            inner.push(c);
+            match cs.peek().copied() {
+                Some('{') => {
+                    cs.next();
+                    inner.push('{');
+                    brace_depth += 1;
+                }
+                Some('(') => {
+                    cs.next();
+                    inner.push('(');
+                    paren_depth += 1;
+                }
+                _ => {}
+            }
+            continue;
+        }
+
+        if c == '}' {
+            if brace_depth == 0 && paren_depth == 0 {
+                break;
+            }
+            inner.push(c);
+            if brace_depth > 0 {
+                brace_depth -= 1;
+            }
+            continue;
+        }
+
+        if c == ')' && paren_depth > 0 {
+            paren_depth -= 1;
+        }
+        inner.push(c);
+    }
+
+    inner
 }
 
 fn parse_param_expansion(inner: &str) -> (String, Option<ParamOp>) {

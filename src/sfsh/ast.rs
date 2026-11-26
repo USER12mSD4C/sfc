@@ -87,5 +87,7 @@ pub enum Command {
     Brace(Box<Command>),
     Not(Box<Command>),
     Cond(Box<CondExpr>),
+    /// Redirections applied to a compound command, e.g. `while ... done < f`.
+    Redirect(Box<Command>, Vec<Redirect>),
     Empty,
 }

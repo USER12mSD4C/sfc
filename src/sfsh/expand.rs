@@ -352,6 +352,26 @@ fn match_char_class(class: &[char], c: char) -> bool {
     false
 }
 
+// The lexer stores the word after :- / := / :? / :+ as raw text. Expand it
+// when it is used, otherwise "${X:-$HOME/x}" keeps a literal "$HOME" when X
+// is unset.
+fn expand_param_word(
+    text: &str,
+    vars: &mut ShellVars,
+    aliases: &HashMap<String, String>,
+    funcs: &HashMap<String, Command>,
+) -> String {
+    let mut out = String::new();
+    for tok in crate::sfsh::lexer::lex(text) {
+        if let crate::sfsh::lexer::Token::Word(w) = tok {
+            for part in &w.0 {
+                expand_part(part, vars, &mut out, aliases, funcs);
+            }
+        }
+    }
+    out
+}
+
 fn expand_part(
     p: &WordPart,
     vars: &mut ShellVars,
@@ -428,19 +448,20 @@ fn expand_part(
                         ParamOp::Def(def, col) => {
                             if val.is_empty() {
                                 let _ = col;
-                                val = def.clone();
+                                val = expand_param_word(def, vars, aliases, funcs);
                             }
                         }
                         ParamOp::Assign(def, col) => {
                             if val.is_empty() {
                                 let _ = col;
-                                val = def.clone();
+                                val = expand_param_word(def, vars, aliases, funcs);
                                 vars.set_array_elem(base, idx, &val);
                             }
                         }
                         ParamOp::Err(msg, col) => {
                             if val.is_empty() {
                                 let _ = col;
+                                let msg = expand_param_word(msg, vars, aliases, funcs);
                                 eprintln!("sfsh: {}[{}]: {}", base, idx, msg);
                                 val = String::new();
                             }
@@ -448,12 +469,12 @@ fn expand_part(
                         ParamOp::Alt(alt, col) => {
                             if *col {
                                 if !val.is_empty() {
-                                    val = alt.clone();
+                                    val = expand_param_word(alt, vars, aliases, funcs);
                                 } else {
                                     val = String::new();
                                 }
                             } else if !val.is_empty() {
-                                val = alt.clone();
+                                val = expand_param_word(alt, vars, aliases, funcs);
                             } else {
                                 val = String::new();
                             }
@@ -607,19 +628,20 @@ fn expand_part(
                     ParamOp::Def(def, col) => {
                         let col = *col;
                         if (col && val.is_empty()) || (!col && unset) {
-                            val = def.clone();
+                            val = expand_param_word(def, vars, aliases, funcs);
                         }
                     }
                     ParamOp::Assign(def, col) => {
                         let col = *col;
                         if (col && val.is_empty()) || (!col && unset) {
-                            val = def.clone();
+                            val = expand_param_word(def, vars, aliases, funcs);
                             vars.set(name, &val, false);
                         }
                     }
                     ParamOp::Err(msg, col) => {
                         let col = *col;
                         if (col && val.is_empty()) || (!col && unset) {
+                            let msg = expand_param_word(msg, vars, aliases, funcs);
                             eprintln!("sfsh: {}: {}", name, msg);
                             val = String::new();
                         }
@@ -628,13 +650,13 @@ fn expand_part(
                         let col = *col;
                         if col {
                             if !val.is_empty() {
-                                val = alt.clone();
+                                val = expand_param_word(alt, vars, aliases, funcs);
                             } else {
                                 val = String::new();
                             }
                         } else {
                             if !unset {
-                                val = alt.clone();
+                                val = expand_param_word(alt, vars, aliases, funcs);
                             } else {
                                 val = String::new();
                             }

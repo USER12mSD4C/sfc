@@ -103,7 +103,17 @@ pub fn run_builtin(
 }
 
 fn builtin_cd(args: &[String], vars: &mut ShellVars) -> i32 {
-    let dest = args.get(1).map(|s| s.as_str());
+    // POSIX allows option terminators before the directory. Scripts commonly
+    // use `cd -- "$dir"` to protect paths beginning with a dash.
+    let mut idx = 1;
+    while args
+        .get(idx)
+        .map(|s| s == "--" || s == "-P" || s == "-L")
+        .unwrap_or(false)
+    {
+        idx += 1;
+    }
+    let dest = args.get(idx).map(|s| s.as_str());
     let path = match dest {
         None | Some("~") => env::var("HOME").unwrap_or_default(),
         Some("-") => {
