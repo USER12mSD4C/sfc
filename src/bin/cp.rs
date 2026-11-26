@@ -204,6 +204,23 @@ fn parse_args() -> Result<Options, String> {
     Ok(opts)
 }
 
+// GNU cp treats a source ending in "/." as "copy the contents of this
+// directory" instead of copying the directory itself. Scripts rely on that
+// behaviour (e.g. `cp -a src/. dest`), so match it here.
+fn trailing_dot_source(src: &Path) -> bool {
+    let bytes = src.as_os_str().as_bytes();
+    bytes == b"." || bytes.ends_with(b"/.")
+}
+
+fn source_without_trailing_dot(src: &Path) -> PathBuf {
+    let bytes = src.as_os_str().as_bytes();
+    if bytes == b"." {
+        PathBuf::from(".")
+    } else {
+        PathBuf::from(std::ffi::OsStr::from_bytes(&bytes[..bytes.len() - 2]))
+    }
+}
+
 fn main() -> ExitCode {
     let opts = match parse_args() {
         Ok(o) => o,
@@ -246,16 +263,22 @@ fn main() -> ExitCode {
     let mut had_error = false;
 
     for src in sources {
-        let final_dest = if dest.is_dir() && !opts.no_target_dir {
+        let copy_contents = trailing_dot_source(src);
+        let effective_src = if copy_contents {
+            source_without_trailing_dot(src)
+        } else {
+            src.clone()
+        };
+        let final_dest = if dest.is_dir() && !opts.no_target_dir && !copy_contents {
             dest.join(src.file_name().unwrap_or(src.as_os_str()))
         } else {
             dest.clone()
         };
 
         let meta = if opts.dereference {
-            fs::metadata(src)
+            fs::metadata(&effective_src)
         } else {
-            fs::symlink_metadata(src)
+            fs::symlink_metadata(&effective_src)
         };
 
         let meta = match meta {
@@ -268,25 +291,29 @@ fn main() -> ExitCode {
         };
 
         let res = if meta.file_type().is_symlink() && !opts.dereference && opts.preserve_links {
-            copy_symlink(src, &final_dest, &opts)
+            copy_symlink(&effective_src, &final_dest, &opts)
         } else if meta.is_dir() {
             if !opts.recursive {
                 eprintln!(
                     "cp: -r not specified; omitting directory '{}'",
-                    src.display()
+                    effective_src.display()
                 );
                 had_error = true;
                 continue;
             }
-            copy_dir(src, &final_dest, &opts)
+            if copy_contents {
+                copy_dir_contents(&effective_src, &final_dest, &opts)
+            } else {
+                copy_dir(&effective_src, &final_dest, &opts)
+            }
         } else {
-            copy_file(src, &final_dest, &meta, &opts)
+            copy_file(&effective_src, &final_dest, &meta, &opts)
         };
 
         if let Err(e) = res {
             eprintln!(
                 "cp: cannot copy '{}' to '{}': {}",
-                src.display(),
+                effective_src.display(),
                 final_dest.display(),
                 e
             );
@@ -470,20 +497,38 @@ fn copy_file(src: &Path, dest: &Path, meta: &fs::Metadata, opts: &Options) -> io
 }
 
 fn copy_dir(src: &Path, dest: &Path, opts: &Options) -> io::Result<()> {
+    copy_dir_inner(src, dest, opts, false)
+}
+
+fn copy_dir_contents(src: &Path, dest: &Path, opts: &Options) -> io::Result<()> {
+    copy_dir_inner(src, dest, opts, true)
+}
+
+fn copy_dir_inner(
+    src: &Path,
+    dest: &Path,
+    opts: &Options,
+    contents_only: bool,
+) -> io::Result<()> {
     let src_meta = fs::symlink_metadata(src)?;
 
-    if let Ok(dest_meta) = fs::symlink_metadata(dest) {
-        if !dest_meta.is_dir() {
-            if opts.no_clobber {
-                return Ok(());
-            }
-            if opts.force {
-                let _ = fs::remove_file(dest);
+    if contents_only {
+        if !dest.is_dir() {
+            fs::create_dir_all(dest)?;
+        }
+    } else {
+        if let Ok(dest_meta) = fs::symlink_metadata(dest) {
+            if !dest_meta.is_dir() {
+                if opts.no_clobber {
+                    return Ok(());
+                }
+                if opts.force {
+                    let _ = fs::remove_file(dest);
+                }
             }
         }
+        fs::create_dir(dest)?;
     }
-
-    fs::create_dir(dest)?;
 
     let dest_c = std::ffi::CString::new(dest.as_os_str().as_bytes()).unwrap();
     unsafe {
