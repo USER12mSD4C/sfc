@@ -6,6 +6,7 @@ use std::process::ExitCode;
 
 struct Options {
     tab_stops: Vec<usize>,
+    initial: bool,
     files: Vec<PathBuf>,
 }
 
@@ -28,6 +29,7 @@ fn parse_stops(s: &str) -> Result<Vec<usize>, String> {
 
 fn parse_args() -> Result<Options, String> {
     let mut tab_stops = vec![8usize];
+    let mut initial = false;
     let mut files: Vec<PathBuf> = Vec::new();
     let mut args = env::args_os().skip(1).peekable();
 
@@ -48,6 +50,8 @@ fn parse_args() -> Result<Options, String> {
             tab_stops = parse_stops(rest)?;
         } else if let Some(val) = arg.strip_prefix("--tabs=") {
             tab_stops = parse_stops(val)?;
+        } else if arg == "-i" || arg == "--initial" {
+            initial = true;
         } else if arg == "--help" {
             println!("Usage: expand [OPTION]... [FILE]...");
             std::process::exit(0);
@@ -61,7 +65,7 @@ fn parse_args() -> Result<Options, String> {
         }
     }
 
-    Ok(Options { tab_stops, files })
+    Ok(Options { tab_stops, initial, files })
 }
 
 fn next_tab_stop(stops: &[usize], col: usize) -> usize {
@@ -78,9 +82,15 @@ fn next_tab_stop(stops: &[usize], col: usize) -> usize {
     col + 1
 }
 
-fn process<R: Read, W: Write>(r: &mut R, w: &mut W, stops: &[usize]) -> io::Result<()> {
+fn process<R: Read, W: Write>(
+    r: &mut R,
+    w: &mut W,
+    stops: &[usize],
+    initial: bool,
+) -> io::Result<()> {
     let mut buf = [0u8; 64 * 1024];
     let mut col = 0usize;
+    let mut leading = true;
     loop {
         let n = r.read(&mut buf)?;
         if n == 0 {
@@ -90,22 +100,33 @@ fn process<R: Read, W: Write>(r: &mut R, w: &mut W, stops: &[usize]) -> io::Resu
             match b {
                 b'\t' => {
                     let stop = next_tab_stop(stops, col);
-                    for _ in col..stop {
-                        w.write_all(b" ")?;
+                    if !initial || leading {
+                        for _ in col..stop {
+                            w.write_all(b" ")?;
+                        }
+                    } else {
+                        w.write_all(&[b])?;
                     }
                     col = stop;
                 }
                 b'\n' => {
                     w.write_all(&[b])?;
                     col = 0;
+                    leading = true;
+                }
+                b' ' => {
+                    w.write_all(&[b])?;
+                    col += 1;
                 }
                 0x08 => {
                     w.write_all(&[b])?;
                     col = col.saturating_sub(1);
+                    leading = false;
                 }
                 _ => {
                     w.write_all(&[b])?;
                     col += 1;
+                    leading = false;
                 }
             }
         }
@@ -133,10 +154,20 @@ fn main() -> ExitCode {
 
     for path in &files {
         let res = if path.as_os_str() == "-" {
-            process(&mut io::stdin().lock(), &mut out, &opts.tab_stops)
+            process(
+                &mut io::stdin().lock(),
+                &mut out,
+                &opts.tab_stops,
+                opts.initial,
+            )
         } else {
             match File::open(path) {
-                Ok(f) => process(&mut BufReader::new(f), &mut out, &opts.tab_stops),
+                Ok(f) => process(
+                    &mut BufReader::new(f),
+                    &mut out,
+                    &opts.tab_stops,
+                    opts.initial,
+                ),
                 Err(e) => {
                     eprintln!("expand: {}: {}", path.display(), e);
                     had_error = true;
