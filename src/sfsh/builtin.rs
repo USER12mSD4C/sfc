@@ -80,7 +80,7 @@ pub fn run_builtin(
         "echo" => Some(ExecResult::Value(builtin_echo(args))),
         "true" => Some(ExecResult::Value(0)),
         "false" => Some(ExecResult::Value(1)),
-        "printf" => Some(ExecResult::Value(builtin_printf(args))),
+        "printf" => Some(ExecResult::Value(builtin_printf(args, vars))),
         "pwd" => Some(ExecResult::Value(builtin_pwd())),
         "whoami" => Some(ExecResult::Value(builtin_whoami())),
         "command" => Some(ExecResult::Value(builtin_command(
@@ -101,7 +101,12 @@ pub fn run_builtin(
         "getopts" => Some(ExecResult::Value(builtin_getopts(args, vars))),
         "getopt" => Some(ExecResult::Value(builtin_getopt(args))),
         "declare" | "typeset" => Some(ExecResult::Value(builtin_declare(args, vars))),
-        "shopt" => Some(ExecResult::Value(0)),
+        "shopt" => Some(ExecResult::Value(builtin_shopt(args, vars))),
+        "mapfile" | "readarray" => Some(ExecResult::Value(builtin_mapfile(args, vars))),
+        "time" => Some(ExecResult::Value(builtin_time(
+            args, vars, aliases, funcs, jobs, shell_pgid,
+        ))),
+        "coproc" => Some(ExecResult::Value(builtin_coproc(args, vars))),
         "caller" => Some(ExecResult::Value(0)),
         "let" => Some(ExecResult::Value(builtin_let(args, vars))),
         "lem" => Some(ExecResult::Value(builtin_lem(args))),
@@ -218,7 +223,22 @@ fn builtin_unset(
 
     for t in targets {
         if unset_vars {
-            vars.unset(t);
+            if let Some(base) = t
+                .strip_suffix(']')
+                .and_then(|rest| rest.rfind('[').map(|start| &rest[..start]))
+            {
+                if let Some(index) = t.rfind('[').and_then(|start| {
+                    t[start + 1..t.len() - 1]
+                        .parse::<usize>()
+                        .ok()
+                }) {
+                    vars.remove_array_elem(base, index);
+                } else {
+                    vars.unset(base);
+                }
+            } else {
+                vars.unset(t);
+            }
         }
 
         if unset_funcs {
@@ -429,11 +449,16 @@ fn builtin_read(args: &[String], vars: &mut ShellVars) -> i32 {
     let mut raw = false;
     let mut prompt: Option<String> = None;
     let mut n_chars: Option<usize> = None;
+    let mut array_name: Option<String> = None;
     let mut i = 1;
 
     while i < args.len() {
         match args[i].as_str() {
             "-r" => raw = true,
+            "-a" => {
+                i += 1;
+                array_name = args.get(i).cloned();
+            }
             "-p" => {
                 i += 1;
                 prompt = args.get(i).cloned();
@@ -447,6 +472,9 @@ fn builtin_read(args: &[String], vars: &mut ShellVars) -> i32 {
             }
             _ if args[i].starts_with("-n") => {
                 n_chars = args[i][2..].parse().ok();
+            }
+            _ if args[i].starts_with("-a") && args[i].len() > 2 => {
+                array_name = Some(args[i][2..].to_string());
             }
             _ => {
                 names.push(args[i].clone());
@@ -506,6 +534,18 @@ fn builtin_read(args: &[String], vars: &mut ShellVars) -> i32 {
 
     let ifs = vars.get("IFS").unwrap_or_else(|| " \t\n".to_string());
 
+    if let Some(ref arr) = array_name {
+        let fields: Vec<String> = if ifs.is_empty() {
+            vec![line.clone()]
+        } else {
+            line.split(|c: char| ifs.contains(c))
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .collect()
+        };
+        vars.set_array(arr, fields);
+    }
+
     if names.len() == 1 {
         vars.set(&names[0], &line, false);
     } else {
@@ -532,6 +572,229 @@ fn builtin_read(args: &[String], vars: &mut ShellVars) -> i32 {
         }
     }
 
+    0
+}
+
+fn builtin_mapfile(args: &[String], vars: &mut ShellVars) -> i32 {
+    let mut strip_trailing_delim = false;
+    let mut delim = b'\n';
+    let mut max: Option<usize> = None;
+    let mut origin = 0usize;
+    let mut skip = 0usize;
+    let mut name = "MAPFILE".to_string();
+    let mut i = 1usize;
+
+    while i < args.len() {
+        let arg = args[i].as_str();
+        match arg {
+            "-t" => strip_trailing_delim = true,
+            "-d" => {
+                i += 1;
+                if let Some(value) = args.get(i).and_then(|s| s.as_bytes().first()) {
+                    delim = *value;
+                }
+            }
+            "-n" => {
+                i += 1;
+                max = args.get(i).and_then(|s| s.parse().ok());
+            }
+            "-O" => {
+                i += 1;
+                origin = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(0);
+            }
+            "-s" => {
+                i += 1;
+                skip = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(0);
+            }
+            "-u" => {
+                i += 1;
+            }
+            "--" => {
+                i += 1;
+                if i < args.len() {
+                    name = args[i].clone();
+                }
+                break;
+            }
+            _ if arg.starts_with('-') && arg.len() > 1 => {
+                eprintln!("mapfile: invalid option: {}", arg);
+                return 2;
+            }
+            _ => {
+                name = arg.to_string();
+                break;
+            }
+        }
+        i += 1;
+    }
+
+    let mut lines = Vec::new();
+    let stdin = std::io::stdin();
+    let mut lock = stdin.lock();
+    let mut skipped = 0usize;
+    loop {
+        let mut buf = Vec::new();
+        let read = match std::io::BufRead::read_until(&mut lock, delim, &mut buf) {
+            Ok(n) => n,
+            Err(_) => break,
+        };
+        if read == 0 {
+            break;
+        }
+        if skipped < skip {
+            skipped += 1;
+            continue;
+        }
+        let mut line = String::from_utf8_lossy(&buf).into_owned();
+        if strip_trailing_delim {
+            let delim_char = delim as char;
+            if line.ends_with(delim_char) {
+                line.pop();
+            }
+        }
+        lines.push(line);
+        if max.map(|m| lines.len() >= m).unwrap_or(false) {
+            break;
+        }
+    }
+    drop(lock);
+
+    for (offset, line) in lines.into_iter().enumerate() {
+        vars.set_array_elem(&name, origin + offset, &line);
+    }
+    if name != "MAPFILE" {
+        if let Some(values) = vars.get_array(&name).cloned() {
+            vars.set_array("MAPFILE", values);
+        }
+    }
+    0
+}
+
+const KNOWN_SHOPTS: &[&str] = &[
+    "checkwinsize", "cmdhist", "dotglob", "expand_aliases", "extglob", "failglob",
+    "globstar", "histappend", "huponexit", "interactive_comments", "login_shell",
+    "nocaseglob", "nocasematch", "nullglob", "promptvars", "sourcepath",
+];
+
+fn builtin_shopt(args: &[String], vars: &mut ShellVars) -> i32 {
+    let mut set: Option<bool> = None;
+    let mut query = false;
+    let mut print = false;
+    let mut names: Vec<String> = Vec::new();
+    let mut i = 1usize;
+
+    while i < args.len() {
+        match args[i].as_str() {
+            "-s" => set = Some(true),
+            "-u" => set = Some(false),
+            "-q" => query = true,
+            "-p" => print = true,
+            "-o" => {}
+            "--" => {
+                names.extend(args[i + 1..].iter().cloned());
+                break;
+            }
+            arg if arg.starts_with('-') && arg.len() > 1 => {
+                eprintln!("shopt: invalid option: {}", arg);
+                return 2;
+            }
+            arg => names.push(arg.to_string()),
+        }
+        i += 1;
+    }
+
+    if names.is_empty() {
+        let mut all: Vec<&str> = KNOWN_SHOPTS.to_vec();
+        all.sort_unstable();
+        all.dedup();
+        for name in all {
+            if print {
+                println!(
+                    "shopt -{} {}",
+                    if vars.shopt(name) { "s" } else { "u" },
+                    name
+                );
+            } else {
+                println!("{}\t{}", name, if vars.shopt(name) { "on" } else { "off" });
+            }
+        }
+        return 0;
+    }
+
+    let mut rc = 0;
+    for name in names {
+        if let Some(value) = set {
+            vars.set_shopt(&name, value);
+            continue;
+        }
+        let enabled = vars.shopt(&name);
+        if print {
+            println!("shopt -{} {}", if enabled { "s" } else { "u" }, name);
+        } else if query {
+            if !enabled {
+                rc = 1;
+            }
+        } else {
+            println!("{}\t{}", name, if enabled { "on" } else { "off" });
+        }
+    }
+    rc
+}
+
+fn builtin_time(
+    args: &[String],
+    vars: &mut ShellVars,
+    aliases: &mut HashMap<String, String>,
+    funcs: &mut HashMap<String, AstCommand>,
+    jobs: &mut JobTable,
+    shell_pgid: i32,
+) -> i32 {
+    let start = std::time::Instant::now();
+    let code = if args.len() > 1 {
+        let command = args[1..].join(" ");
+        execute_script(&command, vars, aliases, funcs, jobs, shell_pgid)
+    } else {
+        0
+    };
+    let elapsed = start.elapsed();
+    eprintln!(
+        "\nreal\t{}m{:06.3}s",
+        elapsed.as_secs() / 60,
+        elapsed.as_secs_f64() % 60.0
+    );
+    code
+}
+
+fn builtin_coproc(args: &[String], vars: &mut ShellVars) -> i32 {
+    let mut parts: Vec<String> = args[1..].to_vec();
+    if parts.first().map(|s| s.as_str()) == Some("{") {
+        parts.remove(0);
+    }
+    if parts.last().map(|s| s.as_str()) == Some("}") {
+        parts.pop();
+    }
+    parts.retain(|s| s != "{");
+
+    let name = if parts.len() > 1 && !parts[0].contains('=') {
+        Some(parts.remove(0))
+    } else {
+        None
+    };
+    let command = parts.join(" ");
+
+    if let Ok(exe) = std::env::current_exe() {
+        if let Ok(child) = std::process::Command::new(exe)
+            .arg("-c")
+            .arg(&command)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+        {
+            vars.set("COPROC_PID", &child.id().to_string(), false);
+            if let Some(name) = name {
+                vars.set(&format!("{}_PID", name), &child.id().to_string(), false);
+            }
+        }
+    }
     0
 }
 
@@ -917,17 +1180,36 @@ fn builtin_type(
     funcs: &HashMap<String, AstCommand>,
 ) -> i32 {
     let mut rc = 0;
+    let all = args[1..].iter().any(|a| a == "-a");
 
-    for arg in &args[1..] {
+    for arg in args[1..].iter().filter(|a| a.as_str() != "-a" && !a.starts_with('-')) {
+        let mut found = false;
         if let Some(alias) = aliases.get(arg) {
             println!("{} is an alias for {}", arg, alias);
-        } else if funcs.contains_key(arg) {
+            found = true;
+            if !all {
+                continue;
+            }
+        }
+        if funcs.contains_key(arg) {
             println!("{} is a shell function", arg);
-        } else if is_shell_builtin(arg) {
+            found = true;
+            if !all {
+                continue;
+            }
+        }
+        if is_shell_builtin(arg) {
             println!("{} is a shell builtin", arg);
-        } else if let Ok(path) = which(arg) {
+            found = true;
+            if !all {
+                continue;
+            }
+        }
+        if let Ok(path) = which(arg) {
             println!("{} is {}", arg, path);
-        } else {
+            found = true;
+        }
+        if !found {
             eprintln!("type: {}: not found", arg);
             rc = 1;
         }
@@ -985,6 +1267,10 @@ fn is_shell_builtin(name: &str) -> bool {
             | "declare"
             | "typeset"
             | "shopt"
+            | "mapfile"
+            | "readarray"
+            | "time"
+            | "coproc"
             | "caller"
             | "let"
             | "kill"
@@ -1085,7 +1371,7 @@ fn builtin_trap(args: &[String]) -> i32 {
     let sig = args.last().unwrap().clone();
     let removing = args[1] == "-";
 
-    if sig == "EXIT" || sig == "0" {
+    if sig == "EXIT" || sig == "0" || sig == "ERR" || sig == "DEBUG" || sig == "RETURN" {
         if removing {
             traps().lock().unwrap().remove(&sig);
         } else {
@@ -1487,13 +1773,19 @@ fn echo_unescape_bytes(input: &[u8], out: &mut Vec<u8>) -> bool {
     false
 }
 
-fn builtin_printf(args: &[String]) -> i32 {
-    if args.len() < 2 {
-        eprintln!("printf: usage: printf format [arguments...]");
+fn builtin_printf(args: &[String], vars: &mut ShellVars) -> i32 {
+    let mut idx = 1usize;
+    let mut target: Option<String> = None;
+    if args.get(idx).map(|s| s.as_str()) == Some("-v") {
+        target = args.get(idx + 1).cloned();
+        idx += 2;
+    }
+    if idx >= args.len() {
+        eprintln!("printf: usage: printf [-v var] format [arguments...]");
         return 1;
     }
-    let fmt = &args[1];
-    let fmt_args = &args[2..];
+    let fmt = &args[idx];
+    let fmt_args = &args[idx + 1..];
     let mut arg_idx = 0;
     let mut output = String::new();
 
@@ -1714,8 +2006,12 @@ fn builtin_printf(args: &[String]) -> i32 {
             break;
         }
     }
-    print!("{}", output);
-    let _ = std::io::Write::flush(&mut std::io::stdout());
+    if let Some(name) = target {
+        vars.set(&name, &output, false);
+    } else {
+        print!("{}", output);
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+    }
     0
 }
 
@@ -2013,7 +2309,11 @@ fn builtin_command(
         let mut rc = 0;
 
         for name in &args[i..] {
-            if is_shell_builtin(name) {
+            if let Some(alias) = aliases.get(name) {
+                println!("alias {}={}", name, shell_quote(alias));
+            } else if funcs.contains_key(name) {
+                println!("{}", name);
+            } else if is_shell_builtin(name) {
                 println!("{}", name);
             } else if let Ok(path) = which(name) {
                 println!("{}", path);
@@ -2119,51 +2419,182 @@ fn builtin_times() -> i32 {
     0
 }
 
+fn declare_quote(s: &str) -> String {
+    format!(
+        "\"{}\"",
+        s.replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('$', "\\$")
+            .replace('`', "\\`")
+    )
+}
+
+fn declare_repr(name: &str, vars: &ShellVars) -> String {
+    let mut attrs = String::new();
+    if vars.arrays.contains_key(name) {
+        attrs.push('a');
+    }
+    if vars.has_attr(name, 'i') {
+        attrs.push('i');
+    }
+    if vars.has_attr(name, 'l') {
+        attrs.push('l');
+    }
+    if vars.has_attr(name, 'u') {
+        attrs.push('u');
+    }
+    if vars.namerefs.contains_key(name) {
+        attrs.push('n');
+    }
+    if vars.readonly.contains(name) {
+        attrs.push('r');
+    }
+    if vars.exported.contains_key(name) {
+        attrs.push('x');
+    }
+
+    let value = if let Some(values) = vars.get_array(name) {
+        format!(
+            "({})",
+            values
+                .iter()
+                .map(|v| declare_quote(v))
+                .collect::<Vec<_>>()
+                .join(" ")
+        )
+    } else {
+        declare_quote(&vars.get(name).unwrap_or_default())
+    };
+
+    format!("declare -{} {}={}", attrs, name, value)
+}
+
 fn builtin_declare(args: &[String], vars: &mut ShellVars) -> i32 {
-    let mut i = 1;
-    let mut export = false;
-    let mut readonly = false;
+    let mut i = 1usize;
+    let mut enabled = true;
+    let mut print = false;
+    let mut attrs: Vec<char> = Vec::new();
+    let mut remove_attrs: Vec<char> = Vec::new();
+
     while i < args.len() {
         let arg = &args[i];
         if arg == "--" {
             i += 1;
             break;
         }
-        if arg.starts_with('-') && arg.len() > 1 {
-            for c in arg[1..].chars() {
+        if let Some(flags) = arg.strip_prefix('-') {
+            enabled = true;
+            for c in flags.chars() {
                 match c {
-                    'x' => export = true,
-                    'r' => readonly = true,
-                    'A' | 'a' | 'i' | 'l' | 'u' | 'p' | 'g' | 'n' => {}
-                    _ => {}
+                    'p' => print = true,
+                    'g' => {}
+                    other => {
+                        if !attrs.contains(&other) {
+                            attrs.push(other);
+                        }
+                    }
                 }
             }
             i += 1;
             continue;
         }
-        if arg.starts_with('+') && arg.len() > 1 {
+        if let Some(flags) = arg.strip_prefix('+') {
+            enabled = false;
+            remove_attrs.extend(flags.chars());
             i += 1;
             continue;
         }
         break;
     }
-    for arg in &args[i..] {
-        if let Some((k, v)) = arg.split_once('=') {
-            vars.set(k, v, export);
-            if readonly {
-                vars.mark_readonly(k);
-            }
-        } else {
-            if !arg.is_empty() {
-                if vars.get(arg).is_none() {
-                    vars.set(arg, "", export);
+
+    if !enabled {
+        for name in &args[i..] {
+            for c in &remove_attrs {
+                match c {
+                    'x' => {
+                        vars.exported.remove(name);
+                        env::remove_var(name);
+                    }
+                    'r' => {
+                        // Bash cannot remove readonly; keep the attribute.
+                    }
+                    _ => {}
                 }
-                if readonly {
-                    vars.mark_readonly(arg);
-                }
+                let entry = vars.var_attrs.entry(name.clone()).or_default();
+                entry.retain(|a| a != *c);
             }
         }
+        return 0;
     }
+
+    let targets: Vec<String> = if i >= args.len() {
+        let mut names: Vec<String> = vars
+            .vars
+            .keys()
+            .chain(vars.exported.keys())
+            .chain(vars.arrays.keys())
+            .chain(vars.namerefs.keys())
+            .cloned()
+            .collect();
+        names.sort();
+        names.dedup();
+        names
+    } else {
+        args[i..].to_vec()
+    };
+
+    for arg in targets {
+        let (name, mut value) = match arg.split_once('=') {
+            Some((k, v)) => (k.to_string(), v.to_string()),
+            None => (arg.clone(), String::new()),
+        };
+
+        if !print {
+            if attrs.contains(&'n') {
+                vars.namerefs.insert(name.clone(), value.clone());
+            }
+            for c in &attrs {
+                match c {
+                    'a' | 'A' | 'i' | 'l' | 'u' | 'n' | 'r' | 'x' => vars.add_attr(&name, *c),
+                    _ => {}
+                }
+            }
+            if attrs.contains(&'i') {
+                value = crate::sfsh::expand::eval_arith(&value, vars);
+            }
+            if attrs.contains(&'u') {
+                value = value.to_uppercase();
+            }
+            if attrs.contains(&'l') {
+                value = value.to_lowercase();
+            }
+            if attrs.contains(&'a') || attrs.contains(&'A') {
+                if !vars.arrays.contains_key(&name) {
+                    vars.set_array(&name, Vec::new());
+                }
+                if !value.is_empty() {
+                    vars.set_array_elem(&name, 0, &value);
+                }
+            } else if !attrs.contains(&'n') {
+                if arg.contains('=') || vars.get(&name).is_none() {
+                    vars.set(&name, &value, attrs.contains(&'x'));
+                }
+                if attrs.contains(&'x') {
+                    vars.export(&name);
+                }
+            }
+            if attrs.contains(&'r') {
+                vars.mark_readonly(&name);
+            }
+        }
+
+        if print {
+            println!("{}", declare_repr(&name, vars));
+        } else if i >= args.len() && !arg.contains('=') {
+            // Query form with no assignment already printed above.
+        }
+    }
+
     0
 }
 

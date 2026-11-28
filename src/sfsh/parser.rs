@@ -239,6 +239,7 @@ impl Parser {
                     "while" => return self.parse_while(),
                     "until" => return self.parse_until(),
                     "case" => return self.parse_case(),
+                    "coproc" => return self.parse_coproc(),
                     "function" => return self.parse_function_keyword(),
                     "[[" => return self.parse_double_bracket(),
                     _ => {}
@@ -308,8 +309,58 @@ impl Parser {
         None
     }
 
+    fn parse_coproc(&mut self) -> Command {
+        self.next();
+
+        let name = if matches!(self.peek(), Token::Word(w) if word_str(w) != "{") {
+            Some(self.expect_word())
+        } else {
+            None
+        };
+
+        if self.at("{") {
+            self.next();
+            while self.consume_newline() {}
+            let body = self.parse_list();
+            self.expect("}");
+            return Command::Coproc(name, Box::new(body));
+        }
+
+        let mut words = Vec::new();
+        while self.at_word() {
+            if let Token::Word(w) = self.peek().clone() {
+                words.push(w);
+                self.next();
+            } else {
+                break;
+            }
+        }
+        Command::Coproc(name, Box::new(Command::Simple(Vec::new(), words, Vec::new())))
+    }
+
     fn parse_for(&mut self) -> Command {
         self.next();
+
+        if let Token::Word(w) = self.peek() {
+            let raw = word_str(w);
+            if raw.starts_with("((") && raw.ends_with("))") && raw.len() >= 4 {
+                self.next();
+                let inner = &raw[2..raw.len() - 2];
+                let parts = split_top_level_semicolons(inner);
+                self.consume(";");
+                while self.consume_newline() {}
+                self.expect("do");
+                let body = self.parse_list();
+                self.expect("done");
+                return Command::CFor(
+                    parts.first().cloned(),
+                    parts.get(1).cloned(),
+                    parts.get(2).cloned(),
+                    Box::new(body),
+                );
+            }
+        }
+
         let var = self.expect_word();
         while self.consume_newline() {}
         let mut words = Vec::new();
@@ -457,6 +508,26 @@ impl Parser {
                                     self.expect(")");
 
                                     assignments.push(Assignment::Array(name, elems));
+                                    continue;
+                                }
+                                Assignment::ScalarAppend(name, value)
+                                    if value.0.is_empty() && self.at("(") =>
+                                {
+                                    self.next();
+
+                                    while self.consume_newline() {}
+
+                                    let mut elems = Vec::new();
+
+                                    while !self.at(")") && !matches!(self.peek(), Token::Eof) {
+                                        elems.push(self.expect_word_obj());
+
+                                        while self.consume_newline() {}
+                                    }
+
+                                    self.expect(")");
+
+                                    assignments.push(Assignment::ArrayAppend(name, elems));
                                     continue;
                                 }
                                 other => {
@@ -836,7 +907,11 @@ fn assignment_word(w: &Word) -> Option<Assignment> {
         _ => return None,
     };
     let eq = first.find('=')?;
-    let name = &first[..eq];
+    let name_part = &first[..eq];
+    let (name, append) = match name_part.strip_suffix('+') {
+        Some(base) => (base, true),
+        None => (name_part, false),
+    };
     if !is_valid_assign_name(name) {
         return None;
     }
@@ -846,7 +921,48 @@ fn assignment_word(w: &Word) -> Option<Assignment> {
         parts.push(WordPart::Lit(rest.to_string()));
     }
     parts.extend(w.0.iter().skip(1).cloned());
-    Some(Assignment::Scalar(name.to_string(), Word(parts)))
+    let value = Word(parts);
+    Some(if append {
+        Assignment::ScalarAppend(name.to_string(), value)
+    } else {
+        Assignment::Scalar(name.to_string(), value)
+    })
+}
+
+fn split_top_level_semicolons(s: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut depth = 0i32;
+    let mut quote: Option<char> = None;
+    for c in s.chars() {
+        if let Some(q) = quote {
+            current.push(c);
+            if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            '\'' | '"' | '`' => {
+                quote = Some(c);
+                current.push(c);
+            }
+            '(' | '[' | '{' => {
+                depth += 1;
+                current.push(c);
+            }
+            ')' | ']' | '}' => {
+                depth -= 1;
+                current.push(c);
+            }
+            ';' if depth == 0 => {
+                parts.push(std::mem::take(&mut current));
+            }
+            _ => current.push(c),
+        }
+    }
+    parts.push(current);
+    parts
 }
 
 fn is_valid_assign_name(s: &str) -> bool {

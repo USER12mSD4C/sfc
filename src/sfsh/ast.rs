@@ -18,6 +18,9 @@ pub enum ParamOp {
     UpperAll,
     LowerFirst,
     LowerAll,
+    Indirect,
+    PrefixNames(char),
+    Transform(char),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,7 +72,9 @@ pub enum CaseSep {
 #[derive(Debug, Clone)]
 pub enum Assignment {
     Scalar(String, Word),
+    ScalarAppend(String, Word),
     Array(String, Vec<Word>),
+    ArrayAppend(String, Vec<Word>),
 }
 
 #[derive(Debug, Clone)]
@@ -79,6 +84,7 @@ pub enum Command {
     List(Vec<(Command, Option<String>)>),
     If(Box<Command>, Box<Command>, Option<Box<Command>>),
     For(String, Vec<Word>, Box<Command>),
+    CFor(Option<String>, Option<String>, Option<String>, Box<Command>),
     While(Box<Command>, Box<Command>),
     Until(Box<Command>, Box<Command>),
     Case(Word, Vec<(Vec<Word>, Command, CaseSep)>),
@@ -87,6 +93,7 @@ pub enum Command {
     Brace(Box<Command>),
     Not(Box<Command>),
     Cond(Box<CondExpr>),
+    Coproc(Option<String>, Box<Command>),
     /// Redirections applied to a compound command, e.g. `while ... done < f`.
     Redirect(Box<Command>, Vec<Redirect>),
     Empty,

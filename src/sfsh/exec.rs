@@ -1,6 +1,6 @@
 use crate::sfsh::ast::{CaseSep, Command as AstCommand, Redirect, Word};
 use crate::sfsh::builtin::run_builtin;
-use crate::sfsh::expand::{expand_assignment, expand_word, match_glob};
+use crate::sfsh::expand::{expand_assignment, expand_word, match_glob_with};
 use crate::sfsh::job::JobTable;
 use crate::sfsh::vars::ShellVars;
 use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
@@ -127,6 +127,32 @@ pub fn shell_exit(code: i32) -> ! {
 }
 
 static EXIT_TRAP_DONE: AtomicBool = AtomicBool::new(false);
+static ERR_TRAP_RUNNING: AtomicBool = AtomicBool::new(false);
+
+/// Run an ERR trap for a failed simple command, unless bash would suppress it.
+fn maybe_run_err_trap(
+    status: i32,
+    vars: &mut ShellVars,
+    aliases: &mut HashMap<String, String>,
+    funcs: &mut HashMap<String, AstCommand>,
+    jobs: &mut JobTable,
+    shell_pgid: i32,
+) {
+    if status == 0 || vars.suppress_err || EXIT_TRAP_DONE.load(Ordering::SeqCst) {
+        return;
+    }
+    let Some(cmd) = crate::sfsh::builtin::get_trap_command("ERR") else {
+        return;
+    };
+    if ERR_TRAP_RUNNING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let saved_status = vars.last_status;
+    vars.last_status = status;
+    let _ = execute_script(&cmd, vars, aliases, funcs, jobs, shell_pgid);
+    vars.last_status = saved_status;
+    ERR_TRAP_RUNNING.store(false, Ordering::SeqCst);
+}
 
 /// Run an EXIT trap once per shell process (forked children get their own flag).
 pub fn run_exit_trap_once(
@@ -249,7 +275,7 @@ pub fn execute_script(
     if vars.nounset_error {
         vars.nounset_error = false;
         run_exit_trap_once(vars, aliases, funcs, jobs, shell_pgid);
-        shell_exit(1);
+        shell_exit(127);
     }
 
     match result {
@@ -359,7 +385,9 @@ pub fn execute_command(
         AstCommand::List(list) => execute_list(list, vars, aliases, funcs, jobs, shell_pgid),
         AstCommand::If(cond, then_, else_) => {
             let old_e = vars.opts.get(&'e').copied().unwrap_or(false);
+            let old_suppress = vars.suppress_err;
             vars.set_opt('e', false);
+            vars.suppress_err = true;
             let st =
                 match execute_command(cond, vars, aliases, funcs, jobs, shell_pgid, false, None) {
                     ExecResult::Value(v) => v,
@@ -368,6 +396,7 @@ pub fn execute_command(
                     other => return other,
                 };
             vars.set_opt('e', old_e);
+            vars.suppress_err = old_suppress;
             vars.last_status = st;
             if st == 0 {
                 execute_command(then_, vars, aliases, funcs, jobs, shell_pgid, false, None)
@@ -400,11 +429,68 @@ pub fn execute_command(
             }
             ExecResult::Value(last)
         }
+        AstCommand::CFor(init, cond, step, body) => {
+            if let Some(expr) = init {
+                let _ = crate::sfsh::expand::eval_arith(expr, vars);
+            }
+            loop {
+                if let Some(expr) = cond {
+                    let value = crate::sfsh::expand::eval_arith(expr, vars);
+                    let n: i64 = value.parse().unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                }
+                let mut continue_loop = false;
+                match execute_command(body, vars, aliases, funcs, jobs, shell_pgid, false, None) {
+                    ExecResult::Break => break,
+                    ExecResult::Continue => continue_loop = true,
+                    ExecResult::Return(v) => return ExecResult::Return(v),
+                    ExecResult::Exit(v) => return ExecResult::Exit(v),
+                    ExecResult::Value(v) => vars.last_status = v,
+                }
+                if let Some(expr) = step {
+                    let _ = crate::sfsh::expand::eval_arith(expr, vars);
+                }
+                if continue_loop {
+                    continue;
+                }
+            }
+            ExecResult::Value(vars.last_status)
+        }
+        AstCommand::Coproc(name, body) => match unsafe { fork() } {
+            Ok(ForkResult::Child) => {
+                if let Ok(null) = OpenOptions::new().write(true).open("/dev/null") {
+                    dup_fd(null.into_raw_fd(), 1);
+                }
+                let code = match execute_command(
+                    body, vars, aliases, funcs, jobs, shell_pgid, false, None,
+                ) {
+                    ExecResult::Value(v) | ExecResult::Return(v) | ExecResult::Exit(v) => v,
+                    _ => 0,
+                };
+                shell_exit(code)
+            }
+            Ok(ForkResult::Parent { child }) => {
+                let pid = child.as_raw();
+                let id = jobs.add(Pid::from_raw(pid), vec![child], "coproc".to_string());
+                vars.last_bg_pid = pid as u32;
+                vars.set("COPROC_PID", &pid.to_string(), false);
+                if let Some(name) = name {
+                    vars.set(&format!("{}_PID", name), &pid.to_string(), false);
+                }
+                let _ = id;
+                ExecResult::Value(0)
+            }
+            Err(_) => ExecResult::Value(1),
+        },
         AstCommand::While(cond, body) => {
             let mut last = 0;
             loop {
                 let old_e = vars.opts.get(&'e').copied().unwrap_or(false);
+                let old_suppress = vars.suppress_err;
                 vars.set_opt('e', false);
+                vars.suppress_err = true;
                 let st = match execute_command(
                     cond, vars, aliases, funcs, jobs, shell_pgid, false, None,
                 ) {
@@ -414,6 +500,7 @@ pub fn execute_command(
                     other => return other,
                 };
                 vars.set_opt('e', old_e);
+                vars.suppress_err = old_suppress;
                 vars.last_status = st;
                 if st != 0 {
                     break;
@@ -432,7 +519,9 @@ pub fn execute_command(
             let mut last = 0;
             loop {
                 let old_e = vars.opts.get(&'e').copied().unwrap_or(false);
+                let old_suppress = vars.suppress_err;
                 vars.set_opt('e', false);
+                vars.suppress_err = true;
                 let st = match execute_command(
                     cond, vars, aliases, funcs, jobs, shell_pgid, false, None,
                 ) {
@@ -442,6 +531,7 @@ pub fn execute_command(
                     other => return other,
                 };
                 vars.set_opt('e', old_e);
+                vars.suppress_err = old_suppress;
                 vars.last_status = st;
                 if st == 0 {
                     break;
@@ -468,7 +558,7 @@ pub fn execute_command(
                 if !run {
                     for pat in pats {
                         let p = expand_assignment(pat, vars, aliases, funcs);
-                        if match_glob(&p, &val) {
+                        if match_glob_with(&p, &val, vars.shopt("nocasematch")) {
                             run = true;
                             break;
                         }
@@ -613,6 +703,10 @@ fn is_shell_builtin(name: &str) -> bool {
             | "declare"
             | "typeset"
             | "shopt"
+            | "mapfile"
+            | "readarray"
+            | "time"
+            | "coproc"
             | "caller"
             | "let"
             | "kill"
@@ -645,7 +739,50 @@ fn execute_simple_scoped(
         pgid,
     );
     procsub_scope_end(!background);
+    let status = match &result {
+        ExecResult::Value(v) | ExecResult::Return(v) | ExecResult::Exit(v) => *v,
+        _ => 0,
+    };
+    maybe_run_err_trap(status, vars, aliases, funcs, jobs, shell_pgid);
     result
+}
+
+fn apply_assignment(
+    assign: &crate::sfsh::ast::Assignment,
+    vars: &mut ShellVars,
+    aliases: &HashMap<String, String>,
+    funcs: &HashMap<String, AstCommand>,
+) -> Option<(String, String)> {
+    use crate::sfsh::ast::Assignment;
+    match assign {
+        Assignment::Scalar(name, word) => {
+            Some((name.clone(), expand_assignment(word, vars, aliases, funcs)))
+        }
+        Assignment::ScalarAppend(name, word) => {
+            let extra = expand_assignment(word, vars, aliases, funcs);
+            let mut value = vars.get(name).unwrap_or_default();
+            value.push_str(&extra);
+            Some((name.clone(), value))
+        }
+        Assignment::Array(name, words) => {
+            let vals = words
+                .iter()
+                .map(|w| expand_assignment(w, vars, aliases, funcs))
+                .collect();
+            vars.set_array(name, vals);
+            None
+        }
+        Assignment::ArrayAppend(name, words) => {
+            let mut vals = vars.get_array(name).cloned().unwrap_or_default();
+            vals.extend(
+                words
+                    .iter()
+                    .map(|w| expand_assignment(w, vars, aliases, funcs)),
+            );
+            vars.set_array(name, vals);
+            None
+        }
+    }
 }
 
 /// Run a shell builtin or function in the current process (after applying
@@ -734,18 +871,8 @@ fn execute_simple_inner(
             return ExecResult::Value(1);
         }
         for assign in assignments {
-            match assign {
-                crate::sfsh::ast::Assignment::Scalar(name, word) => {
-                    let val = expand_assignment(word, vars, aliases, funcs);
-                    vars.set(name, &val, false);
-                }
-                crate::sfsh::ast::Assignment::Array(name, words) => {
-                    let mut vals = Vec::new();
-                    for w in words {
-                        vals.push(expand_assignment(w, vars, aliases, funcs));
-                    }
-                    vars.set_array(name, vals);
-                }
+            if let Some((name, val)) = apply_assignment(assign, vars, aliases, funcs) {
+                vars.set(&name, &val, false);
             }
         }
         restore_fds(&saved);
@@ -757,7 +884,7 @@ fn execute_simple_inner(
         expanded.extend(expand_word(w, vars, aliases, funcs));
     }
     if vars.nounset_error {
-        return ExecResult::Exit(1);
+        return ExecResult::Exit(127);
     }
 
     if expanded.is_empty() {
@@ -772,18 +899,8 @@ fn execute_simple_inner(
 
     let mut assignment_values: Vec<(String, String)> = Vec::new();
     for assign in assignments {
-        match assign {
-            crate::sfsh::ast::Assignment::Scalar(name, word) => {
-                let val = expand_assignment(word, vars, aliases, funcs);
-                assignment_values.push((name.clone(), val));
-            }
-            crate::sfsh::ast::Assignment::Array(name, words) => {
-                let mut vals = Vec::new();
-                for w in words {
-                    vals.push(expand_assignment(w, vars, aliases, funcs));
-                }
-                vars.set_array(name, vals);
-            }
+        if let Some(pair) = apply_assignment(assign, vars, aliases, funcs) {
+            assignment_values.push(pair);
         }
     }
 
@@ -1063,18 +1180,10 @@ fn execute_pipeline(
                     if words.is_empty() {
                         procsub_scope_start();
                         for assign in assignments {
-                            match assign {
-                                crate::sfsh::ast::Assignment::Scalar(name, word) => {
-                                    let val = expand_assignment(word, vars, aliases, funcs);
-                                    vars.set(name, &val, false);
-                                }
-                                crate::sfsh::ast::Assignment::Array(name, words) => {
-                                    let mut vals = Vec::new();
-                                    for w in words {
-                                        vals.push(expand_assignment(w, vars, aliases, funcs));
-                                    }
-                                    vars.set_array(name, vals);
-                                }
+                            if let Some((name, val)) =
+                                apply_assignment(assign, vars, aliases, funcs)
+                            {
+                                vars.set(&name, &val, false);
                             }
                         }
                         if !apply_redirects(redirs, vars, aliases, funcs) {
@@ -1087,18 +1196,8 @@ fn execute_pipeline(
 
                     let mut assignment_values: Vec<(String, String)> = Vec::new();
                     for assign in assignments {
-                        match assign {
-                            crate::sfsh::ast::Assignment::Scalar(name, word) => {
-                                let val = expand_assignment(word, vars, aliases, funcs);
-                                assignment_values.push((name.clone(), val));
-                            }
-                            crate::sfsh::ast::Assignment::Array(name, words) => {
-                                let mut vals = Vec::new();
-                                for w in words {
-                                    vals.push(expand_assignment(w, vars, aliases, funcs));
-                                }
-                                vars.set_array(name, vals);
-                            }
+                        if let Some(pair) = apply_assignment(assign, vars, aliases, funcs) {
+                            assignment_values.push(pair);
                         }
                     }
 
@@ -1288,7 +1387,13 @@ fn execute_list(
     for (cmd, op) in list {
         let bg = op.as_deref() == Some("&");
         if run_current {
+            let is_left_of_conditional = matches!(op.as_deref(), Some("&&") | Some("||"));
+            let old_suppress = vars.suppress_err;
+            if is_left_of_conditional {
+                vars.suppress_err = true;
+            }
             let result = execute_command(cmd, vars, aliases, funcs, jobs, shell_pgid, bg, None);
+            vars.suppress_err = old_suppress;
             last = match result {
                 ExecResult::Value(v) => v,
                 ExecResult::Return(v) => return ExecResult::Return(v),
@@ -1607,19 +1712,33 @@ fn eval_cond(
                 ">" => lhs > rhs,
                 "=" | "==" => {
                     if cond_word_is_quoted(right) {
-                        lhs == rhs
+                        if vars.shopt("nocasematch") {
+                            lhs.to_lowercase() == rhs.to_lowercase()
+                        } else {
+                            lhs == rhs
+                        }
                     } else {
-                        match_glob(&rhs, &lhs)
+                        match_glob_with(&rhs, &lhs, vars.shopt("nocasematch"))
                     }
                 }
                 "!=" => {
                     if cond_word_is_quoted(right) {
-                        lhs != rhs
+                        if vars.shopt("nocasematch") {
+                            lhs.to_lowercase() != rhs.to_lowercase()
+                        } else {
+                            lhs != rhs
+                        }
                     } else {
-                        !match_glob(&rhs, &lhs)
+                        !match_glob_with(&rhs, &lhs, vars.shopt("nocasematch"))
                     }
                 }
-                "=~" => regex_match(&rhs, &lhs),
+                "=~" => {
+                    if vars.shopt("nocasematch") {
+                        regex_match(&rhs.to_lowercase(), &lhs.to_lowercase())
+                    } else {
+                        regex_match(&rhs, &lhs)
+                    }
+                }
                 "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge" => {
                     let l: i64 = lhs.parse().unwrap_or(0);
                     let r: i64 = rhs.parse().unwrap_or(0);

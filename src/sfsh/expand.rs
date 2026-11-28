@@ -3,6 +3,85 @@ use crate::sfsh::exec::execute_script_capture;
 use crate::sfsh::vars::ShellVars;
 use std::collections::HashMap;
 
+fn resolve_offset(off: &str, len: usize) -> usize {
+    let off = off.trim();
+    if let Some(neg) = off.strip_prefix('-') {
+        let n: usize = neg.trim().parse().unwrap_or(0);
+        len.saturating_sub(n)
+    } else {
+        off.trim_start_matches('+').parse().unwrap_or(0)
+    }
+}
+
+fn shell_quote_value(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+fn double_quote_value(s: &str) -> String {
+    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"").replace('$', "\\$").replace('`', "\\`"))
+}
+
+fn prefix_names(prefix: &str, vars: &ShellVars) -> String {
+    let special = [
+        "BASH", "BASHOPTS", "BASHPID", "BASH_ALIASES", "BASH_ARGC", "BASH_ARGV",
+        "BASH_ARGV0", "BASH_CMDS", "BASH_COMMAND", "BASH_EXECUTION_STRING", "BASH_LINENO",
+        "BASH_LOADABLES_PATH", "BASH_MONOSECONDS", "BASH_SOURCE", "BASH_SUBSHELL",
+        "BASH_VERSINFO", "BASH_VERSION", "BASH_COMPAT",
+    ];
+    let mut names: Vec<String> = vars
+        .vars
+        .keys()
+        .chain(vars.exported.keys())
+        .map(|s| s.as_str())
+        .chain(special.iter().copied())
+        .filter(|k| k.starts_with(prefix))
+        .map(|s| s.to_string())
+        .collect();
+    names.sort();
+    names.dedup();
+    names.join(" ")
+}
+
+fn transform_parameter(value: &str, kind: char, name: &str, vars: &ShellVars) -> String {
+    match kind {
+        'Q' => shell_quote_value(value),
+        'E' => value
+            .replace('\\', "\\\\")
+            .replace('\n', "\\n")
+            .replace('\t', "\\t")
+            .replace('\r', "\\r"),
+        'A' => {
+            let base = name.split('[').next().unwrap_or(name);
+            if vars.arrays.contains_key(base) {
+                format!("declare -a {}={}", base, shell_quote_value(value))
+            } else {
+                let exported = vars.exported.contains_key(base);
+                format!(
+                    "declare -{}{}={}",
+                    if exported { "x" } else { "" },
+                    base,
+                    double_quote_value(value)
+                )
+            }
+        }
+        'a' => {
+            let base = name.split('[').next().unwrap_or(name);
+            let mut attrs = String::new();
+            if vars.exported.contains_key(base) {
+                attrs.push('x');
+            }
+            if vars.has_attr(base, 'i') {
+                attrs.push('i');
+            }
+            if vars.has_attr(base, 'r') {
+                attrs.push('r');
+            }
+            attrs
+        }
+        _ => value.to_string(),
+    }
+}
+
 pub fn expand_word(
     w: &Word,
     vars: &mut ShellVars,
@@ -25,7 +104,7 @@ pub fn expand_word(
                     let mut result = Vec::new();
 
                     for item in arr {
-                        result.extend(glob_word(&item));
+                        result.extend(glob_word(&item, vars));
                     }
 
                     return result;
@@ -94,7 +173,7 @@ pub fn expand_word(
             if quoted || noglob {
                 result.push(variant);
             } else {
-                result.extend(glob_word(&variant));
+                result.extend(glob_word(&variant, vars));
             }
         }
     }
@@ -254,6 +333,33 @@ fn brace_range(inner: &str) -> Option<Vec<String>> {
     if parts.len() != 2 && parts.len() != 3 {
         return None;
     }
+    if parts[0].chars().count() == 1 && parts[1].chars().count() == 1 {
+        let start = parts[0].chars().next()? as u32;
+        let end = parts[1].chars().next()? as u32;
+        let step: i32 = if parts.len() == 3 {
+            parts[2].parse().ok()?
+        } else if start <= end {
+            1
+        } else {
+            -1
+        };
+        if step == 0 {
+            return None;
+        }
+        let mut out = Vec::new();
+        let mut value = start as i64;
+        let end = end as i64;
+        let step = step as i64;
+        loop {
+            if (step > 0 && value > end) || (step < 0 && value < end) {
+                break;
+            }
+            out.push(char::from_u32(value as u32)?.to_string());
+            value = value.checked_add(step)?;
+        }
+        return Some(out);
+    }
+
     let start: i64 = parts[0].parse().ok()?;
     let end: i64 = parts[1].parse().ok()?;
     let step: i64 = if parts.len() == 3 {
@@ -415,10 +521,13 @@ fn expand_dquote_fields(
     fields
 }
 
-fn glob_word(s: &str) -> Vec<String> {
+fn glob_word(s: &str, vars: &ShellVars) -> Vec<String> {
     if !s.contains('*') && !s.contains('?') && !s.contains('[') {
         return vec![s.to_string()];
     }
+    let nocase = vars.shopt("nocasematch");
+    let dotglob = vars.shopt("dotglob");
+    let nullglob = vars.shopt("nullglob");
     let (dir, pat, prefix) = if let Some(pos) = s.rfind('/') {
         let d = if pos == 0 { "/" } else { &s[..pos] };
         (d, &s[pos + 1..], format!("{}/", &s[..pos]))
@@ -429,10 +538,10 @@ fn glob_word(s: &str) -> Vec<String> {
     if let Ok(entries) = std::fs::read_dir(dir) {
         for e in entries.flatten() {
             let name = e.file_name().to_string_lossy().to_string();
-            if name.starts_with('.') && !pat.starts_with('.') {
+            if name.starts_with('.') && !pat.starts_with('.') && !dotglob {
                 continue;
             }
-            if match_glob(pat, &name) {
+            if match_glob_with(pat, &name, nocase) {
                 let full = if prefix.is_empty() {
                     name
                 } else if prefix == "/" {
@@ -444,7 +553,9 @@ fn glob_word(s: &str) -> Vec<String> {
             }
         }
     }
-    if res.is_empty() {
+    if res.is_empty() && nullglob {
+        Vec::new()
+    } else if res.is_empty() {
         vec![s.to_string()]
     } else {
         res.sort();
@@ -453,15 +564,100 @@ fn glob_word(s: &str) -> Vec<String> {
 }
 
 pub fn match_glob(pat: &str, s: &str) -> bool {
+    match_glob_with(pat, s, false)
+}
+
+pub fn match_glob_with(pat: &str, s: &str, nocase: bool) -> bool {
+    let pat = if nocase { pat.to_lowercase() } else { pat.to_string() };
+    let s = if nocase { s.to_lowercase() } else { s.to_string() };
     let pc: Vec<char> = pat.chars().collect();
     let sc: Vec<char> = s.chars().collect();
     match_glob_chars(&pc, &sc)
+}
+
+fn parse_ext_alts(pc: &[char], start: usize) -> Option<(Vec<Vec<char>>, usize)> {
+    if pc.get(start + 1) != Some(&'(') {
+        return None;
+    }
+    let mut depth = 1usize;
+    let mut current = Vec::new();
+    let mut alts = Vec::new();
+    let mut i = start + 2;
+    while i < pc.len() {
+        match pc[i] {
+            '(' => {
+                depth += 1;
+                current.push(pc[i]);
+            }
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    alts.push(current);
+                    return Some((alts, i + 1));
+                }
+                current.push(pc[i]);
+            }
+            '|' if depth == 1 => {
+                alts.push(std::mem::take(&mut current));
+            }
+            c => current.push(c),
+        }
+        i += 1;
+    }
+    None
+}
+
+fn ext_alt_matches(alts: &[Vec<char>], text: &[char]) -> bool {
+    alts.iter().any(|alt| match_glob_chars(alt, text))
+}
+
+fn ext_star_matches(alts: &[Vec<char>], sc: &[char], si: usize, tail: &[char]) -> bool {
+    if match_glob_chars(tail, &sc[si..]) {
+        return true;
+    }
+    for end in (si + 1)..=sc.len() {
+        if ext_alt_matches(alts, &sc[si..end]) && ext_star_matches(alts, sc, end, tail) {
+            return true;
+        }
+    }
+    false
 }
 
 fn match_glob_chars(pc: &[char], sc: &[char]) -> bool {
     let mut pi = 0;
     let mut si = 0;
     while pi < pc.len() {
+        if matches!(pc[pi], '@' | '!' | '?' | '*' | '+')
+            && pc.get(pi + 1) == Some(&'(')
+        {
+            if let Some((alts, next)) = parse_ext_alts(pc, pi) {
+                let op = pc[pi];
+                let tail = &pc[next..];
+                return match op {
+                    '@' => (si..=sc.len()).any(|end| {
+                        ext_alt_matches(&alts, &sc[si..end])
+                            && match_glob_chars(tail, &sc[end..])
+                    }),
+                    '?' => {
+                        match_glob_chars(tail, &sc[si..])
+                            || (si + 1..=sc.len()).any(|end| {
+                                ext_alt_matches(&alts, &sc[si..end])
+                                    && match_glob_chars(tail, &sc[end..])
+                            })
+                    }
+                    '*' => ext_star_matches(&alts, sc, si, tail),
+                    '+' => (si + 1..=sc.len()).any(|end| {
+                        ext_alt_matches(&alts, &sc[si..end])
+                            && ext_star_matches(&alts, sc, end, tail)
+                    }),
+                    '!' => (si + 1..=sc.len()).any(|end| {
+                        !ext_alt_matches(&alts, &sc[si..end])
+                            && match_glob_chars(tail, &sc[end..])
+                    }),
+                    _ => false,
+                };
+            }
+        }
         if pc[pi] == '*' {
             pi += 1;
             if pi == pc.len() {
@@ -599,12 +795,12 @@ fn expand_part(
                     if let Some(o) = op {
                         match o {
                             ParamOp::Off(off) => {
-                                let start: usize = off.parse().unwrap_or(0);
+                                let start = resolve_offset(off, arr.len());
                                 arr = arr.into_iter().skip(start).collect();
                             }
                             ParamOp::OffLen(off, len) => {
-                                let start: usize = off.parse().unwrap_or(0);
-                                let length: usize = len.parse().unwrap_or(0);
+                                let start = resolve_offset(off, arr.len());
+                                let length: usize = len.trim().parse().unwrap_or(0);
                                 arr = arr.into_iter().skip(start).take(length).collect();
                             }
                             _ => {}
@@ -666,12 +862,12 @@ fn expand_part(
                             }
                         }
                         ParamOp::Off(off) => {
-                            let start: usize = off.parse().unwrap_or(0);
+                            let start = resolve_offset(off, val.chars().count());
                             val = val.chars().skip(start).collect();
                         }
                         ParamOp::OffLen(off, len) => {
-                            let start: usize = off.parse().unwrap_or(0);
-                            let length: usize = len.parse().unwrap_or(0);
+                            let start = resolve_offset(off, val.chars().count());
+                            let length: usize = len.trim().parse().unwrap_or(0);
                             val = val.chars().skip(start).take(length).collect();
                         }
                         ParamOp::RemSF(pat) => {
@@ -707,6 +903,15 @@ fn expand_part(
                         ParamOp::LowerAll => {
                             val = case_transform(&val, false, true);
                         }
+                        ParamOp::Indirect => {
+                            val = vars.get(&val).unwrap_or_default();
+                        }
+                        ParamOp::PrefixNames(_) => {
+                            val = prefix_names(name, vars);
+                        }
+                        ParamOp::Transform(kind) => {
+                            val = transform_parameter(&val, *kind, name, vars);
+                        }
                         ParamOp::Len => unreachable!(),
                     }
                 }
@@ -720,7 +925,11 @@ fn expand_part(
                 if let Some(ref o) = op {
                     match o {
                         ParamOp::Off(off) => {
-                            let start: usize = off.parse().unwrap_or(0);
+                            let start: usize = if let Some(n) = off.trim().strip_prefix('-') {
+                                vals.len().saturating_sub(n.trim().parse().unwrap_or(0)) + 1
+                            } else {
+                                off.trim().trim_start_matches('+').parse().unwrap_or(0)
+                            };
                             let sliced = if start > 0 && start <= vals.len() {
                                 vals[start - 1..].to_vec()
                             } else if start == 0 {
@@ -742,8 +951,12 @@ fn expand_part(
                             return;
                         }
                         ParamOp::OffLen(off, len) => {
-                            let start: usize = off.parse().unwrap_or(0);
-                            let length: usize = len.parse().unwrap_or(0);
+                            let start: usize = if let Some(n) = off.trim().strip_prefix('-') {
+                                vals.len().saturating_sub(n.trim().parse().unwrap_or(0)) + 1
+                            } else {
+                                off.trim().trim_start_matches('+').parse().unwrap_or(0)
+                            };
+                            let length: usize = len.trim().parse().unwrap_or(0);
                             let sliced = if start > 0 && start <= vals.len() {
                                 vals[start - 1..]
                                     .iter()
@@ -856,13 +1069,13 @@ fn expand_part(
                     }
                     ParamOp::Off(off) => {
                         let v = vars.get(name).unwrap_or_default();
-                        let start: usize = off.parse().unwrap_or(0);
+                        let start = resolve_offset(off, v.chars().count());
                         val = v.chars().skip(start).collect();
                     }
                     ParamOp::OffLen(off, len) => {
                         let v = vars.get(name).unwrap_or_default();
-                        let start: usize = off.parse().unwrap_or(0);
-                        let length: usize = len.parse().unwrap_or(0);
+                        let start = resolve_offset(off, v.chars().count());
+                        let length: usize = len.trim().parse().unwrap_or(0);
                         val = v.chars().skip(start).take(length).collect();
                     }
                     ParamOp::RemSF(pat) => {
@@ -901,6 +1114,15 @@ fn expand_part(
                     }
                     ParamOp::LowerAll => {
                         val = case_transform(&val, false, true);
+                    }
+                    ParamOp::Indirect => {
+                        val = vars.get(&val).unwrap_or_default();
+                    }
+                    ParamOp::PrefixNames(_) => {
+                        val = prefix_names(name, vars);
+                    }
+                    ParamOp::Transform(kind) => {
+                        val = transform_parameter(&val, *kind, name, vars);
                     }
                 }
             }
