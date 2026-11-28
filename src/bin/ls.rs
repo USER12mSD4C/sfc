@@ -5,6 +5,7 @@ use std::env;
 use std::ffi::CStr;
 use std::fs::{self, Metadata};
 use std::io::{self, IsTerminal, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -231,6 +232,24 @@ fn parse_args() -> Result<Options, String> {
                     opts.dereference = true;
                     continue;
                 }
+                "--escape" => {
+                    opts.escape = true;
+                    opts.quote = false;
+                    opts.literal = false;
+                    continue;
+                }
+                "--literal" => {
+                    opts.literal = true;
+                    opts.quote = false;
+                    opts.escape = false;
+                    continue;
+                }
+                "--quote-name" => {
+                    opts.quote = true;
+                    opts.literal = false;
+                    opts.escape = false;
+                    continue;
+                }
                 _ => {}
             }
 
@@ -304,9 +323,21 @@ fn parse_args() -> Result<Options, String> {
                         opts.columns = false;
                         opts.one_line = false;
                     }
-                    'Q' => opts.quote = true,
-                    'N' => opts.literal = true,
-                    'b' => opts.escape = true,
+                    'Q' => {
+                        opts.quote = true;
+                        opts.literal = false;
+                        opts.escape = false;
+                    }
+                    'N' => {
+                        opts.literal = true;
+                        opts.quote = false;
+                        opts.escape = false;
+                    }
+                    'b' => {
+                        opts.escape = true;
+                        opts.quote = false;
+                        opts.literal = false;
+                    }
                     'I' => {
                         let rest: String = arg.chars().skip(2).collect();
                         let value = if rest.is_empty() {
@@ -361,6 +392,9 @@ fn parse_args() -> Result<Options, String> {
 
 struct Entry {
     name: String,
+    /// The name's original bytes, before any lossy UTF-8 conversion.  Used
+    /// when quoting styles need to escape non-UTF-8 or control characters.
+    name_bytes: Vec<u8>,
     path: PathBuf,
     metadata: Option<Metadata>,
     file_type: fs::FileType,
@@ -520,6 +554,7 @@ fn collect_entries(path: &Path, opts: &Options) -> io::Result<Vec<Entry>> {
             };
             entries.push(Entry {
                 name: name.to_string(),
+                name_bytes: name.as_bytes().to_vec(),
                 path: child,
                 metadata: meta,
                 file_type: ft,
@@ -530,7 +565,9 @@ fn collect_entries(path: &Path, opts: &Options) -> io::Result<Vec<Entry>> {
 
     for entry in fs::read_dir(path)? {
         let entry = entry?;
-        let name = entry.file_name().to_string_lossy().into_owned();
+        let os_name = entry.file_name();
+        let name = os_name.to_string_lossy().into_owned();
+        let name_bytes = os_name.as_bytes().to_vec();
 
         if opts.ignore.iter().any(|pattern| glob_match(pattern, &name)) {
             continue;
@@ -566,6 +603,7 @@ fn collect_entries(path: &Path, opts: &Options) -> io::Result<Vec<Entry>> {
 
         entries.push(Entry {
             name,
+            name_bytes,
             path: entry.path(),
             metadata: meta,
             file_type: ft,
@@ -573,9 +611,16 @@ fn collect_entries(path: &Path, opts: &Options) -> io::Result<Vec<Entry>> {
         });
     }
 
+    // In the C locale GNU ls compares the original file-name bytes; in a
+    // UTF-8 locale it uses collation, which ignores leading punctuation.
+    let byte_sort = !uses_utf8_locale();
     match opts.sort_by {
         SortBy::Name => entries.sort_by(|a, b| {
-            collate_key(&a.name).cmp(&collate_key(&b.name)).then_with(|| a.name.cmp(&b.name))
+            if byte_sort {
+                a.name_bytes.cmp(&b.name_bytes)
+            } else {
+                collate_key(&a.name).cmp(&collate_key(&b.name)).then_with(|| a.name.cmp(&b.name))
+            }
         }),
         SortBy::Version => entries.sort_by(|a, b| {
             version_key(&a.name).cmp(&version_key(&b.name)).then_with(|| a.name.cmp(&b.name))
@@ -589,7 +634,13 @@ fn collect_entries(path: &Path, opts: &Options) -> io::Result<Vec<Entry>> {
                 .unwrap()
                 .len()
                 .cmp(&a.metadata.as_ref().unwrap().len())
-                .then_with(|| a.name.cmp(&b.name))
+                .then_with(|| {
+                    if byte_sort {
+                        a.name_bytes.cmp(&b.name_bytes)
+                    } else {
+                        a.name.cmp(&b.name)
+                    }
+                })
         }),
         SortBy::Time => entries.sort_by(|a, b| {
             let am = a.metadata.as_ref().unwrap();
@@ -703,6 +754,91 @@ fn classify_char(e: &Entry) -> &'static str {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum NameStyle {
+    Literal,
+    Escape,
+    Quote,
+}
+
+/// GNU ls uses a multibyte locale when one is selected via the environment,
+/// and treats every byte >= 0x80 as a nonprintable single-byte character in
+/// the C locale.
+fn uses_utf8_locale() -> bool {
+    for key in ["LC_ALL", "LC_CTYPE", "LANG"] {
+        if let Ok(value) = env::var(key) {
+            if !value.is_empty() {
+                return value.to_ascii_lowercase().contains("utf");
+            }
+        }
+    }
+    false
+}
+
+/// Length of a printable UTF-8 character at the start of `bytes`, if any.
+/// Control characters (including U+0085, which glibc also considers
+/// unprintable) and malformed sequences are escaped byte by byte instead.
+fn printable_utf8_len(bytes: &[u8]) -> Option<usize> {
+    let len = match *bytes.first()? {
+        0xc0..=0xdf => 2,
+        0xe0..=0xef => 3,
+        0xf0..=0xf4 => 4,
+        _ => return None,
+    };
+    if bytes.len() < len {
+        return None;
+    }
+    let ch = std::str::from_utf8(&bytes[..len]).ok()?.chars().next()?;
+    if ch.is_control() {
+        return None;
+    }
+    Some(len)
+}
+
+/// Render a file name using the shell-escaping rules of GNU coreutils:
+/// `-b` (escape style) escapes spaces and backslashes, while `-Q`
+/// (C quoting style) wraps the name in double quotes and escapes quotes.
+/// Both use named C escapes and three-digit octal escapes for nonprintable
+/// bytes.
+fn escape_name(bytes: &[u8], style: NameStyle) -> String {
+    let utf8_locale = uses_utf8_locale();
+    let quoted = style == NameStyle::Quote;
+    let mut out = Vec::with_capacity(bytes.len() + 2);
+    if quoted {
+        out.push(b'"');
+    }
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if utf8_locale && b >= 0x80 {
+            if let Some(len) = printable_utf8_len(&bytes[i..]) {
+                out.extend_from_slice(&bytes[i..i + len]);
+                i += len;
+                continue;
+            }
+        }
+        match b {
+            b'\\' => out.extend_from_slice(b"\\\\"),
+            b'"' if quoted => out.extend_from_slice(b"\\\""),
+            b' ' if style == NameStyle::Escape => out.extend_from_slice(b"\\ "),
+            0x07 => out.extend_from_slice(b"\\a"),
+            0x08 => out.extend_from_slice(b"\\b"),
+            0x09 => out.extend_from_slice(b"\\t"),
+            0x0a => out.extend_from_slice(b"\\n"),
+            0x0b => out.extend_from_slice(b"\\v"),
+            0x0c => out.extend_from_slice(b"\\f"),
+            0x0d => out.extend_from_slice(b"\\r"),
+            0x20..=0x7e => out.push(b),
+            _ => out.extend_from_slice(format!("\\{:03o}", b).as_bytes()),
+        }
+        i += 1;
+    }
+    if quoted {
+        out.push(b'"');
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 struct FormattedName {
     text: String,
     visible_len: usize,
@@ -710,10 +846,16 @@ struct FormattedName {
 
 fn format_name(e: &Entry, opts: &Options) -> FormattedName {
     let mut text = String::new();
-    let display = if opts.quote {
-        format!("\"{}\"", e.name.replace('\\', "\\\\").replace('"', "\\\""))
+    let style = if opts.quote {
+        NameStyle::Quote
+    } else if opts.escape {
+        NameStyle::Escape
     } else {
-        e.name.clone()
+        NameStyle::Literal
+    };
+    let display = match style {
+        NameStyle::Literal => e.name.clone(),
+        _ => escape_name(&e.name_bytes, style),
     };
     let mut visible_len = display.len();
     let color = if opts.color {
@@ -750,11 +892,15 @@ fn get_term_width() -> usize {
     unsafe {
         let mut ws: libc::winsize = std::mem::zeroed();
         if libc::ioctl(1, libc::TIOCGWINSZ, &mut ws) == 0 && ws.ws_col > 0 {
-            ws.ws_col as usize
-        } else {
-            80
+            return ws.ws_col as usize;
         }
     }
+    if let Ok(value) = env::var("COLUMNS") {
+        if let Ok(width) = value.parse::<usize>() {
+            return width;
+        }
+    }
+    80
 }
 
 fn print_columns<W: Write>(
@@ -788,6 +934,119 @@ fn print_columns<W: Write>(
     Ok(())
 }
 
+fn get_tab_size() -> usize {
+    if let Ok(value) = env::var("TABSIZE") {
+        if let Ok(size) = value.parse::<usize>() {
+            return size;
+        }
+    }
+    8
+}
+
+/// Advance a line from column `from` to `to`, emitting a TAB whenever it
+/// crosses a tab stop; otherwise emit spaces.  This mirrors GNU ls's
+/// `indent` function.
+fn indent<W: Write>(w: &mut W, mut from: usize, to: usize, tab_size: usize) -> io::Result<()> {
+    while from < to {
+        if tab_size != 0 && to / tab_size > (from + 1) / tab_size {
+            w.write_all(b"\t")?;
+            from += tab_size - from % tab_size;
+        } else {
+            w.write_all(b" ")?;
+            from += 1;
+        }
+    }
+    Ok(())
+}
+
+struct ColumnInfo {
+    valid: bool,
+    line_len: usize,
+    col_arr: Vec<usize>,
+}
+
+/// GNU ls's column-width calculation: all columns but the last reserve two
+/// spaces of padding, and the widest layout that fits the terminal width is
+/// selected.
+fn calculate_columns(names: &[FormattedName], term_width: usize) -> Vec<ColumnInfo> {
+    let n = names.len();
+    let max_cols = if term_width == 0 {
+        n
+    } else {
+        n.min((term_width + 2) / 3)
+    };
+    let mut infos: Vec<ColumnInfo> = (1..=max_cols)
+        .map(|cols| {
+            let mut col_arr = vec![3; cols];
+            col_arr[cols - 1] = 1;
+            ColumnInfo {
+                valid: true,
+                line_len: (cols - 1) * 3 + 1,
+                col_arr,
+            }
+        })
+        .collect();
+
+    for (filesno, name) in names.iter().enumerate() {
+        for i in 0..max_cols {
+            if !infos[i].valid {
+                continue;
+            }
+            let cols = i + 1;
+            let idx = filesno % cols;
+            let real_len = name.visible_len + if idx == cols - 1 { 0 } else { 2 };
+            if infos[i].col_arr[idx] < real_len {
+                infos[i].line_len += real_len - infos[i].col_arr[idx];
+                infos[i].col_arr[idx] = real_len;
+                if term_width != 0 {
+                    infos[i].valid = infos[i].line_len <= term_width;
+                }
+            }
+        }
+    }
+    infos
+}
+
+/// `-x`: list entries across the screen, padding each column to its maximum
+/// width with GNU-style tab stops.
+fn print_horizontal<W: Write>(
+    w: &mut W,
+    entries: &[Entry],
+    opts: &Options,
+    term_width: usize,
+) -> io::Result<()> {
+    let names: Vec<FormattedName> = entries.iter().map(|e| format_name(e, opts)).collect();
+    if names.is_empty() {
+        return Ok(());
+    }
+    let infos = calculate_columns(&names, term_width);
+    let cols = (1..=infos.len()).rev().find(|&c| infos[c - 1].valid).unwrap_or(1);
+    let fmt = &infos[cols - 1];
+    let tab_size = if opts.color { 0 } else { get_tab_size() };
+
+    let mut pos = 0usize;
+    for (i, name) in names.iter().enumerate() {
+        if i > 0 {
+            let col = i % cols;
+            if col == 0 {
+                writeln!(w)?;
+                pos = 0;
+            } else {
+                let prev_width = fmt.col_arr[col - 1];
+                indent(
+                    w,
+                    pos + names[i - 1].visible_len,
+                    pos + prev_width,
+                    tab_size,
+                )?;
+                pos += prev_width;
+            }
+        }
+        write!(w, "{}", name.text)?;
+    }
+    writeln!(w)
+}
+
 fn print_short<W: Write>(
     w: &mut W,
     entries: &[Entry],
@@ -800,23 +1059,7 @@ fn print_short<W: Write>(
         return Ok(());
     }
     if opts.across {
-        let width = get_term_width();
-        let mut line = String::new();
-        for e in entries {
-            let name = format_name(e, opts);
-            if !line.is_empty() && line.len() + name.visible_len + 2 > width {
-                writeln!(w, "{}", line)?;
-                line.clear();
-            }
-            if !line.is_empty() {
-                line.push_str("  ");
-            }
-            line.push_str(&name.text);
-        }
-        if !line.is_empty() {
-            writeln!(w, "{}", line)?;
-        }
-        return Ok(());
+        return print_horizontal(w, entries, opts, get_term_width());
     }
     if opts.blocks && show_total {
         let total: u64 = entries
@@ -1121,18 +1364,20 @@ fn operand_entry(path: &Path, opts: &Options) -> io::Result<Entry> {
     } else {
         None
     };
+    let raw = path.as_os_str().to_string_lossy().into_owned();
+    let (name, name_bytes) = if raw.ends_with('/') || raw == "." || raw == ".." {
+        (raw, path.as_os_str().as_bytes().to_vec())
+    } else if let Some(file_name) = path.file_name() {
+        (
+            file_name.to_string_lossy().into_owned(),
+            file_name.as_bytes().to_vec(),
+        )
+    } else {
+        (raw, path.as_os_str().as_bytes().to_vec())
+    };
     Ok(Entry {
-        name: {
-            let raw = path.as_os_str().to_string_lossy();
-            if raw.ends_with('/') || raw == "." || raw == ".." {
-                raw.into_owned()
-            } else {
-                path.file_name()
-                    .unwrap_or(path.as_os_str())
-                    .to_string_lossy()
-                    .into_owned()
-            }
-        },
+        name,
+        name_bytes,
         path: path.to_path_buf(),
         metadata: Some(metadata),
         file_type,
