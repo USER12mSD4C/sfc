@@ -58,7 +58,7 @@ pub fn run_builtin(
         "shift" => Some(ExecResult::Value(builtin_shift(args, vars))),
         "read" => Some(ExecResult::Value(builtin_read(args, vars))),
         "local" => Some(ExecResult::Value(builtin_local(args, vars))),
-        "test" | "[" => Some(ExecResult::Value(builtin_test(args))),
+        "test" | "[" => Some(ExecResult::Value(builtin_test(args, vars))),
         "hash" => Some(ExecResult::Value(builtin_hash(args))),
         "type" => Some(ExecResult::Value(builtin_type(args, &*aliases, &*funcs))),
         "umask" => Some(ExecResult::Value(builtin_umask(args))),
@@ -515,11 +515,27 @@ fn builtin_set(args: &[String], vars: &mut ShellVars) -> i32 {
                     };
                     if let Some(c) = set_option_char(opt_name) {
                         vars.set_opt(c, enable);
+                        if c == 'n' {
+                            vars.noexec = enable;
+                            if enable {
+                                // bash stops executing the entire command
+                                // string once noexec takes effect, so a later
+                                // `set +n` in the same input is never reached.
+                                vars.noexec_stop = true;
+                            } else {
+                                vars.noexec_stop = false;
+                            }
+                        }
                     }
                     break;
                 } else {
                     match c {
                         'e' => vars.set_opt('e', enable),
+                        'n' => {
+                            vars.set_opt('n', enable);
+                            vars.noexec = enable;
+                            vars.noexec_stop = enable;
+                        }
                         'u' => vars.set_opt('u', enable),
                         'x' => vars.set_opt('x', enable),
                         'f' => vars.set_opt('f', enable),
@@ -555,6 +571,32 @@ fn builtin_shift(args: &[String], vars: &mut ShellVars) -> i32 {
     0
 }
 
+fn read_byte_from_fd(fd: i32, byte: &mut [u8; 1]) -> std::io::Result<usize> {
+    let n = unsafe { libc::read(fd, byte.as_mut_ptr() as *mut libc::c_void, 1) };
+    if n < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(n as usize)
+    }
+}
+
+fn read_line_from_fd(fd: i32) -> String {
+    let mut out = String::new();
+    let mut byte = [0u8; 1];
+    loop {
+        match read_byte_from_fd(fd, &mut byte) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                out.push(byte[0] as char);
+                if byte[0] == b'\n' {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
 fn builtin_read(args: &[String], vars: &mut ShellVars) -> i32 {
     let mut names: Vec<String> = Vec::new();
     let mut raw = false;
@@ -563,6 +605,7 @@ fn builtin_read(args: &[String], vars: &mut ShellVars) -> i32 {
     let mut exact_chars = false;
     let mut delimiter: char = '\n';
     let mut array_name: Option<String> = None;
+    let mut fd: i32 = 0;
     let mut i = 1;
 
     while i < args.len() {
@@ -591,6 +634,10 @@ fn builtin_read(args: &[String], vars: &mut ShellVars) -> i32 {
                 i += 1;
                 delimiter = args.get(i).and_then(|s| s.chars().next()).unwrap_or('\0');
             }
+            "-u" => {
+                i += 1;
+                fd = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(0);
+            }
             _ if args[i].starts_with("-p") => {
                 prompt = Some(args[i][2..].to_string());
             }
@@ -603,6 +650,9 @@ fn builtin_read(args: &[String], vars: &mut ShellVars) -> i32 {
             }
             _ if args[i].starts_with("-d") && args[i].len() > 2 => {
                 delimiter = args[i][2..].chars().next().unwrap_or('\0');
+            }
+            _ if args[i].starts_with("-u") && args[i].len() > 2 => {
+                fd = args[i][2..].parse().unwrap_or(0);
             }
             _ if args[i].starts_with("-a") && args[i].len() > 2 => {
                 array_name = Some(args[i][2..].to_string());
@@ -625,9 +675,6 @@ fn builtin_read(args: &[String], vars: &mut ShellVars) -> i32 {
     }
 
     let mut line = String::new();
-    use std::io::Read;
-    let stdin = std::io::stdin();
-    let mut locked = stdin.lock();
     let mut byte = [0u8; 1];
     let limit = if exact_chars { n_chars } else { None };
     let mut count = 0usize;
@@ -636,7 +683,7 @@ fn builtin_read(args: &[String], vars: &mut ShellVars) -> i32 {
         if let Some(max) = limit {
             if count >= max { break; }
         }
-        match locked.read(&mut byte) {
+        match read_byte_from_fd(fd, &mut byte) {
             Ok(0) => break,
             Ok(_) => {
                 got_input = true;
@@ -648,7 +695,6 @@ fn builtin_read(args: &[String], vars: &mut ShellVars) -> i32 {
             Err(_) => return 1,
         }
     }
-    drop(locked);
     if !got_input { return 1; }
 
     if !raw {
@@ -660,10 +706,7 @@ fn builtin_read(args: &[String], vars: &mut ShellVars) -> i32 {
                 if let Some(&next) = chars.peek() {
                     if next == '\n' {
                         chars.next();
-                        let mut line2 = String::new();
-                        if std::io::stdin().read_line(&mut line2).is_ok() {
-                            result.push_str(&line2);
-                        }
+                        result.push_str(&read_line_from_fd(fd));
                         continue;
                     }
                 }
@@ -1052,7 +1095,7 @@ fn builtin_local(args: &[String], vars: &mut ShellVars) -> i32 {
     0
 }
 
-fn builtin_test(args: &[String]) -> i32 {
+fn builtin_test(args: &[String], vars: &ShellVars) -> i32 {
     let test_args: Vec<String> = if args.get(0).map(|s| s == "[").unwrap_or(false) {
         if args.last().map(|s| s == "]").unwrap_or(false) {
             args[1..args.len() - 1].to_vec()
@@ -1066,7 +1109,7 @@ fn builtin_test(args: &[String]) -> i32 {
     if test_args.is_empty() {
         return 1;
     }
-    test_expr(&test_args)
+    test_expr(vars, &test_args)
 }
 
 fn test_find_infix(args: &[String], op: &str) -> Option<usize> {
@@ -1082,26 +1125,26 @@ fn test_find_infix(args: &[String], op: &str) -> Option<usize> {
     None
 }
 
-fn test_expr(args: &[String]) -> i32 {
+fn test_expr(vars: &ShellVars, args: &[String]) -> i32 {
     if args.is_empty() {
         return 1;
     }
 
     if args[0] == "!" {
-        let r = test_expr(&args[1..]);
+        let r = test_expr(vars, &args[1..]);
         return if r == 0 { 1 } else { 0 };
     }
 
     // -o binds more loosely than -a.
     if let Some(i) = test_find_infix(args, "-o") {
-        return if test_expr(&args[..i]) == 0 || test_expr(&args[i + 1..]) == 0 {
+        return if test_expr(vars, &args[..i]) == 0 || test_expr(vars, &args[i + 1..]) == 0 {
             0
         } else {
             1
         };
     }
     if let Some(i) = test_find_infix(args, "-a") {
-        return if test_expr(&args[..i]) == 0 && test_expr(&args[i + 1..]) == 0 {
+        return if test_expr(vars, &args[..i]) == 0 && test_expr(vars, &args[i + 1..]) == 0 {
             0
         } else {
             1
@@ -1121,11 +1164,11 @@ fn test_expr(args: &[String]) -> i32 {
             end += 1;
         }
 
-        let r = test_expr(&args[1..end - 1]);
+        let r = test_expr(vars, &args[1..end - 1]);
 
         if end < args.len() {
             if args[end] == "-a" {
-                return if r == 0 && test_expr(&args[end + 1..]) == 0 {
+                return if r == 0 && test_expr(vars, &args[end + 1..]) == 0 {
                     0
                 } else {
                     1
@@ -1133,7 +1176,7 @@ fn test_expr(args: &[String]) -> i32 {
             }
 
             if args[end] == "-o" {
-                return if r == 0 || test_expr(&args[end + 1..]) == 0 {
+                return if r == 0 || test_expr(vars, &args[end + 1..]) == 0 {
                     0
                 } else {
                     1
@@ -1160,6 +1203,17 @@ fn test_expr(args: &[String]) -> i32 {
         match args[0].as_str() {
             "-z" => return if a.is_empty() { 0 } else { 1 },
             "-n" => return if a.is_empty() { 1 } else { 0 },
+            "-o" => {
+                return match set_option_char(a) {
+                    Some(c) if c == 'n' => {
+                        if vars.noexec { 0 } else { 1 }
+                    }
+                    Some(c) => {
+                        if vars.opts.get(&c).copied().unwrap_or(false) { 0 } else { 1 }
+                    }
+                    None => 2,
+                }
+            }
             "-e" => {
                 return if std::path::Path::new(a).exists() {
                     0
@@ -1423,7 +1477,7 @@ fn test_expr(args: &[String]) -> i32 {
 
     if args.len() >= 3 {
         if args[1] == "-a" {
-            return if test_expr(&args[0..1]) == 0 && test_expr(&args[2..]) == 0 {
+            return if test_expr(vars, &args[0..1]) == 0 && test_expr(vars, &args[2..]) == 0 {
                 0
             } else {
                 1
@@ -1431,7 +1485,7 @@ fn test_expr(args: &[String]) -> i32 {
         }
 
         if args[1] == "-o" {
-            return if test_expr(&args[0..1]) == 0 || test_expr(&args[2..]) == 0 {
+            return if test_expr(vars, &args[0..1]) == 0 || test_expr(vars, &args[2..]) == 0 {
                 0
             } else {
                 1
@@ -2081,6 +2135,34 @@ fn echo_unescape_bytes(input: &[u8], out: &mut Vec<u8>) -> bool {
     false
 }
 
+/// Bash's `printf '%(FORMAT)T'` converts an epoch value (or -1 for "now")
+/// using strftime(3).
+fn printf_format_time(format: &str, epoch: i64) -> String {
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let value = epoch as libc::time_t;
+    unsafe {
+        libc::localtime_r(&value as *const libc::time_t, &mut tm as *mut libc::tm);
+    }
+    let Ok(cformat) = std::ffi::CString::new(format) else {
+        return String::new();
+    };
+    let mut buf = [0i8; 512];
+    let n = unsafe {
+        libc::strftime(
+            buf.as_mut_ptr(),
+            buf.len(),
+            cformat.as_ptr(),
+            &tm as *const libc::tm,
+        )
+    };
+    if n == 0 {
+        String::new()
+    } else {
+        String::from_utf8_lossy(&buf[..n].iter().map(|b| *b as u8).collect::<Vec<_>>())
+            .into_owned()
+    }
+}
+
 fn builtin_printf(args: &[String], vars: &mut ShellVars) -> i32 {
     let mut idx = 1usize;
     let mut target: Option<String> = None;
@@ -2181,6 +2263,34 @@ fn builtin_printf(args: &[String], vars: &mut ShellVars) -> i32 {
                 }
 
                 match chars.next() {
+                    Some('(') => {
+                        let mut timefmt = String::new();
+                        let mut closed = false;
+                        while let Some(ch) = chars.next() {
+                            if ch == ')' {
+                                closed = true;
+                                break;
+                            }
+                            timefmt.push(ch);
+                        }
+                        if !closed || chars.next() != Some('T') {
+                            output.push_str("%(");
+                            output.push_str(&timefmt);
+                            continue;
+                        }
+                        let mut epoch = fmt_args
+                            .get(arg_idx)
+                            .map(|s| printf_parse_int(Some(s)))
+                            .unwrap_or_else(|| unsafe { libc::time(std::ptr::null_mut()) } as i64);
+                        if epoch == -1 {
+                            epoch = unsafe { libc::time(std::ptr::null_mut()) } as i64;
+                        }
+                        let formatted = printf_format_time(&timefmt, epoch);
+                        output.push_str(&format_printf_string(
+                            &formatted, &flags, width, precision,
+                        ));
+                        arg_idx += 1;
+                    }
                     Some('s') => {
                         let val = fmt_args.get(arg_idx).map(|s| s.as_str()).unwrap_or("");
                         output.push_str(&format_printf_string(val, &flags, width, precision));
@@ -2403,7 +2513,7 @@ fn printf_parse_float(arg: Option<&str>) -> f64 {
 }
 
 /// Interpret the backslash escapes accepted by printf's %b conversion.
-fn printf_interpret_escapes(s: &str) -> String {
+pub(crate) fn printf_interpret_escapes(s: &str) -> String {
     let mut out = String::new();
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
@@ -2420,13 +2530,15 @@ fn printf_interpret_escapes(s: &str) -> String {
             Some('b') => out.push('\x08'),
             Some('f') => out.push('\x0c'),
             Some('v') => out.push('\x0b'),
-            Some('0') => {
-                let mut val: u32 = 0;
-                let mut count = 0;
+            Some(d @ '0'..='7') => {
+                // Bash printf %b accepts one to three octal digits, with or
+                // without a leading zero (`\101` -> `A`).
+                let mut val: u32 = d as u32 - '0' as u32;
+                let mut count = 1;
                 while count < 3 {
-                    if let Some(&d) = chars.peek() {
-                        if ('0'..='7').contains(&d) {
-                            val = val * 8 + (d as u32 - '0' as u32);
+                    if let Some(&next) = chars.peek() {
+                        if ('0'..='7').contains(&next) {
+                            val = val * 8 + (next as u32 - '0' as u32);
                             chars.next();
                             count += 1;
                         } else { break; }
@@ -3059,6 +3171,9 @@ fn declare_repr(name: &str, vars: &ShellVars) -> String {
     if vars.has_attr(name, 'u') {
         attrs.push('u');
     }
+    if vars.has_attr(name, 'c') {
+        attrs.push('c');
+    }
     if vars.namerefs.contains_key(name) {
         attrs.push('n');
     }
@@ -3070,11 +3185,10 @@ fn declare_repr(name: &str, vars: &ShellVars) -> String {
     }
 
     let value = if let Some(map) = vars.get_assoc(name) {
-        let mut keys: Vec<&String> = map.keys().collect();
-        keys.sort();
+        let keys = ShellVars::assoc_keys_ordered(map);
         let parts: Vec<String> = keys
             .iter()
-            .map(|k| format!("[{}]={}", k, declare_quote(&map[*k])))
+            .map(|k| format!("[{}]={}", k, declare_quote(&map[k])))
             .collect();
         format!("({} )", parts.join(" "))
     } else if let Some(values) = vars.get_array(name) {
@@ -3144,10 +3258,7 @@ fn builtin_declare(args: &[String], vars: &mut ShellVars) -> i32 {
         for name in &args[i..] {
             for c in &remove_attrs {
                 match c {
-                    'x' => {
-                        vars.exported.remove(name);
-                        env::remove_var(name);
-                    }
+                    'x' => vars.unexport(name),
                     'r' => {
                         // Bash cannot remove readonly; keep the attribute.
                     }
@@ -3188,7 +3299,9 @@ fn builtin_declare(args: &[String], vars: &mut ShellVars) -> i32 {
             }
             for c in &attrs {
                 match c {
-                    'a' | 'A' | 'i' | 'l' | 'u' | 'n' | 'r' | 'x' => vars.add_attr(&name, *c),
+                    'a' | 'A' | 'c' | 'i' | 'l' | 'u' | 'n' | 'r' | 'x' => {
+                        vars.add_attr(&name, *c)
+                    }
                     _ => {}
                 }
             }
@@ -3200,6 +3313,9 @@ fn builtin_declare(args: &[String], vars: &mut ShellVars) -> i32 {
             }
             if attrs.contains(&'l') {
                 value = value.to_lowercase();
+            }
+            if attrs.contains(&'c') {
+                value = crate::sfsh::vars::capitalize_value(&value);
             }
             if attrs.contains(&'a') || attrs.contains(&'A') {
                 if attrs.contains(&'A') {

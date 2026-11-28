@@ -1313,6 +1313,7 @@ fn parse_shell_cli(args: &[String]) -> ShellCli {
                             "xtrace" | "x" => cli.opts.push(('x', true)),
                             "noglob" | "f" => cli.opts.push(('f', true)),
                             "pipefail" | "p" => cli.opts.push(('p', true)),
+                            "noexec" | "n" => cli.opts.push(('n', true)),
                             "errtrace" | "E" => cli.opts.push(('E', true)),
                             _ => {}
                         }
@@ -1325,10 +1326,10 @@ fn parse_shell_cli(args: &[String]) -> ShellCli {
                     'l' => {
                         cli.login = true;
                     }
-                    'e' | 'u' | 'x' | 'f' | 'p' | 'E' => {
+                    'e' | 'u' | 'x' | 'f' | 'p' | 'E' | 'n' => {
                         cli.opts.push((chars[j], true));
                     }
-                    'i' | 'n' | 'v' | 'b' | 'm' | 'h' | '?' => {}
+                    'i' | 'v' | 'b' | 'm' | 'h' | '?' => {}
                     _ => {}
                 }
 
@@ -1446,6 +1447,11 @@ pub fn sfsh_main() -> Result<(), ReadlineError> {
 
     for (c, on) in cli.opts {
         vars.set_opt(c, on);
+    }
+    if vars.opts.get(&'n').copied().unwrap_or(false) {
+        // `sfsh -n ...` parses the input but executes none of it.
+        vars.noexec = true;
+        vars.noexec_stop = true;
     }
 
     let home = env::var("HOME").unwrap_or_default();
@@ -1721,6 +1727,11 @@ pub fn sfsh_main() -> Result<(), ReadlineError> {
                 if let Some(helper) = rl.helper_mut() {
                     *helper.heredoc_delimiter.borrow_mut() = None;
                 }
+                // Interactive bash starts each new command with a clean
+                // noexec state, so `set +n` on a later line is not needed to
+                // resume execution.
+                vars.noexec = false;
+                vars.noexec_stop = false;
                 let code = execute_script(
                     &processed,
                     &mut vars,
