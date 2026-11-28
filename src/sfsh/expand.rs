@@ -1090,6 +1090,56 @@ fn expand_part(
                     return;
                 }
 
+                if index == "@" {
+                    if let Some(o) = op {
+                        if matches!(
+                            o,
+                            ParamOp::Replace(..)
+                                | ParamOp::ReplacePrefix(..)
+                                | ParamOp::ReplaceSuffix(..)
+                                | ParamOp::RemSF(..)
+                                | ParamOp::RemLF(..)
+                                | ParamOp::RemSB(..)
+                                | ParamOp::RemLB(..)
+                                | ParamOp::UpperFirst
+                                | ParamOp::UpperAll
+                                | ParamOp::LowerFirst
+                                | ParamOp::LowerAll
+                                | ParamOp::Transform(_)
+                        ) {
+                            let mapped: Vec<String> = vars
+                                .array_values(base)
+                                .iter()
+                                .map(|v| match o {
+                                    ParamOp::Replace(p, r, all) => {
+                                        replace_pattern(v, p, r, *all, false, false)
+                                    }
+                                    ParamOp::ReplacePrefix(p, r) => {
+                                        replace_pattern(v, p, r, false, true, false)
+                                    }
+                                    ParamOp::ReplaceSuffix(p, r) => {
+                                        replace_pattern(v, p, r, false, false, true)
+                                    }
+                                    ParamOp::RemSF(p) => remove_prefix(v, p, false),
+                                    ParamOp::RemLF(p) => remove_prefix(v, p, true),
+                                    ParamOp::RemSB(p) => remove_suffix(v, p, false),
+                                    ParamOp::RemLB(p) => remove_suffix(v, p, true),
+                                    ParamOp::UpperFirst => case_transform(v, true, false),
+                                    ParamOp::UpperAll => case_transform(v, true, true),
+                                    ParamOp::LowerFirst => case_transform(v, false, false),
+                                    ParamOp::LowerAll => case_transform(v, false, true),
+                                    ParamOp::Transform(k) => {
+                                        transform_parameter(v, *k, name, vars)
+                                    }
+                                    _ => v.clone(),
+                                })
+                                .collect();
+                            out.push_str(&mapped.join(" "));
+                            return;
+                        }
+                    }
+                }
+
                 if index == "@" || index == "*" {
                     let mut arr = vars.array_values(base);
 

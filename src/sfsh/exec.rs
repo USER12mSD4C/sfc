@@ -1308,8 +1308,31 @@ fn execute_pipeline(
 
     let mut pgid: Option<Pid> = None;
     let mut children = Vec::new();
+    let mut inline_status: Option<i32> = None;
+    let lastpipe = vars.shopt("lastpipe") && !is_interactive() && !background;
 
     for (i, cmd) in cmds.iter().enumerate() {
+        if lastpipe && i == cmds.len() - 1 {
+            let saved = unsafe { libc::dup(0) };
+            unsafe {
+                libc::dup2(pipe_fds[i - 1].0, 0);
+                for (r, w) in &pipe_fds {
+                    libc::close(*r);
+                    libc::close(*w);
+                }
+            }
+            let result = execute_command(cmd, vars, aliases, funcs, jobs, shell_pgid, false, None);
+            let st = match result {
+                ExecResult::Value(v) | ExecResult::Return(v) | ExecResult::Exit(v) => v,
+                _ => 0,
+            };
+            unsafe {
+                libc::dup2(saved, 0);
+                libc::close(saved);
+            }
+            inline_status = Some(st);
+            continue;
+        }
         match unsafe { fork() } {
             Ok(ForkResult::Child) => {
                 if i > 0 {
@@ -1541,6 +1564,12 @@ fn execute_pipeline(
         }
     }
 
+    if let Some(st) = inline_status {
+        statuses.push(st.to_string());
+        if !pipefail || st != 0 {
+            last_status = st;
+        }
+    }
     vars.set_array("PIPESTATUS", statuses);
     if shell_pgid > 0 && is_interactive() {
         unsafe {
@@ -1655,7 +1684,13 @@ fn apply_redirects(
             }
             Redirect::Out(fd, word) => {
                 let path = expand_word(word, vars, aliases, funcs).join(" ");
-                match open_out_path(&path) {
+                let noclobber = vars.opts.get(&'C').copied().unwrap_or(false);
+                let opened = if noclobber {
+                    OpenOptions::new().write(true).create_new(true).open(&path)
+                } else {
+                    open_out_path(&path)
+                };
+                match opened {
                     Ok(f) => {
                         let raw = f.into_raw_fd();
                         let target = fd.unwrap_or(1) as RawFd;
