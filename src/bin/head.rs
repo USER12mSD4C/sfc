@@ -12,6 +12,7 @@ Print the first 10 lines of each FILE to standard output.\n\
   -c, --bytes=[-]NUM   print the first NUM bytes; with leading '-', print all but the last NUM bytes\n\
   -n, --lines=[-]NUM   print the first NUM lines; with leading '-', print all but the last NUM lines\n\
   -q, --quiet, --silent   never print headers giving file names\n\
+  -z, --zero-terminated   line delimiter is NUL, not newline\n\
   -v, --verbose        always print headers giving file names\n\
       --help     display this help and exit\n\
       --version  output version information and exit";
@@ -22,6 +23,7 @@ struct Options {
     exclude_end: bool,
     quiet: bool,
     verbose: bool,
+    zero: bool,
     files: Vec<PathBuf>,
 }
 
@@ -45,6 +47,7 @@ fn parse_args() -> Result<Options, String> {
         exclude_end: false,
         quiet: false,
         verbose: false,
+        zero: false,
         files: Vec::new(),
     };
     let mut args = env::args().skip(1);
@@ -81,6 +84,10 @@ fn parse_args() -> Result<Options, String> {
                 opts.verbose = true;
                 continue;
             }
+            if arg == "-z" || arg == "--zero-terminated" {
+                opts.zero = true;
+                continue;
+            }
             if arg.starts_with("-n") {
                 let val = if arg.len() > 2 {
                     arg[2..].to_string()
@@ -109,6 +116,7 @@ fn parse_args() -> Result<Options, String> {
                 match c {
                     'q' => opts.quiet = true,
                     'v' => opts.verbose = true,
+                    'z' => opts.zero = true,
                     _ => return Err(format!("invalid option -- '{}'", c)),
                 }
             }
@@ -119,11 +127,16 @@ fn parse_args() -> Result<Options, String> {
     Ok(opts)
 }
 
-fn head_lines<R: BufRead, W: Write>(r: &mut R, w: &mut W, count: usize) -> io::Result<()> {
+fn head_lines<R: BufRead, W: Write>(
+    r: &mut R,
+    w: &mut W,
+    count: usize,
+    delim: u8,
+) -> io::Result<()> {
     let mut line = Vec::with_capacity(128);
     for _ in 0..count {
         line.clear();
-        let n = r.read_until(b'\n', &mut line)?;
+        let n = r.read_until(delim, &mut line)?;
         if n == 0 {
             break;
         }
@@ -151,11 +164,12 @@ fn head_lines_exclude_end<R: BufRead, W: Write>(
     r: &mut R,
     w: &mut W,
     count: usize,
+    delim: u8,
 ) -> io::Result<()> {
     let mut lines: Vec<Vec<u8>> = Vec::new();
     loop {
         let mut line = Vec::new();
-        if r.read_until(b'\n', &mut line)? == 0 {
+        if r.read_until(delim, &mut line)? == 0 {
             break;
         }
         lines.push(line);
@@ -184,10 +198,11 @@ fn head_file_lines<W: Write>(
     w: &mut W,
     count: usize,
     exclude_end: bool,
+    delim: u8,
 ) -> io::Result<()> {
     if !exclude_end {
         let mut r = BufReader::new(file);
-        return head_lines(&mut r, w, count);
+        return head_lines(&mut r, w, count, delim);
     }
     let size = file.metadata()?.len();
     if count == 0 {
@@ -211,7 +226,7 @@ fn head_file_lines<W: Write>(
         file.read_exact(&mut buf[..read_size])?;
 
         for i in (0..read_size).rev() {
-            if buf[i] == b'\n' {
+            if buf[i] == delim {
                 if newlines_found > 0 || (pos as usize + i) < (size as usize - 1) {
                     newlines_found += 1;
                     if newlines_found == count {
@@ -282,6 +297,7 @@ fn main() -> ExitCode {
     };
     let multiple = files.len() > 1;
     let mut headers_printed = 0usize;
+    let delim = if opts.zero { 0 } else { b'\n' };
 
     for path in files.iter() {
         let name = if path == &PathBuf::from("-") {
@@ -317,9 +333,9 @@ fn main() -> ExitCode {
             let mut r = stdin.lock();
             if opts.lines {
                 if opts.exclude_end {
-                    head_lines_exclude_end(&mut r, &mut w, opts.count)
+                    head_lines_exclude_end(&mut r, &mut w, opts.count, delim)
                 } else {
-                    head_lines(&mut r, &mut w, opts.count)
+                    head_lines(&mut r, &mut w, opts.count, delim)
                 }
             } else if opts.exclude_end {
                 head_bytes_exclude_end(&mut r, &mut w, opts.count)
@@ -329,7 +345,7 @@ fn main() -> ExitCode {
         } else {
             let mut f = opened.unwrap();
             if opts.lines {
-                head_file_lines(&mut f, &mut w, opts.count, opts.exclude_end)
+                head_file_lines(&mut f, &mut w, opts.count, opts.exclude_end, delim)
             } else {
                 head_file_bytes(&mut f, &mut w, opts.count, opts.exclude_end)
             }

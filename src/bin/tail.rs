@@ -14,6 +14,7 @@ Print the last 10 lines of each FILE to standard output.\n\
   -n, --lines=[+]NUM   output the last NUM lines; or use -n +NUM to output starting with line NUM\n\
   -q, --quiet, --silent   never output headers giving file names\n\
   -v, --verbose        always output headers giving file names\n\
+  -z, --zero-terminated   line delimiter is NUL, not newline\n\
       --help     display this help and exit\n\
       --version  output version information and exit";
 
@@ -23,6 +24,7 @@ struct Options {
     from_start: bool,
     quiet: bool,
     verbose: bool,
+    zero: bool,
     files: Vec<PathBuf>,
 }
 
@@ -46,6 +48,7 @@ fn parse_args() -> Result<Options, String> {
         from_start: false,
         quiet: false,
         verbose: false,
+        zero: false,
         files: Vec::new(),
     };
     let mut args = env::args().skip(1);
@@ -93,6 +96,10 @@ fn parse_args() -> Result<Options, String> {
                 opts.verbose = true;
                 continue;
             }
+            if arg == "-z" || arg == "--zero-terminated" {
+                opts.zero = true;
+                continue;
+            }
             if arg.starts_with("-n") {
                 let val = if arg.len() > 2 {
                     arg[2..].to_string()
@@ -121,6 +128,7 @@ fn parse_args() -> Result<Options, String> {
                 match c {
                     'q' => opts.quiet = true,
                     'v' => opts.verbose = true,
+                    'z' => opts.zero = true,
                     _ => return Err(format!("invalid option -- '{}'", c)),
                 }
             }
@@ -136,6 +144,7 @@ fn tail_lines_stdin<R: Read, W: Write>(
     w: &mut W,
     count: usize,
     from_start: bool,
+    delim: u8,
 ) -> io::Result<()> {
     if from_start {
         let mut line = Vec::new();
@@ -143,7 +152,7 @@ fn tail_lines_stdin<R: Read, W: Write>(
         let mut skipped = 0;
         while skipped + 1 < count {
             line.clear();
-            let n = r.read_until(b'\n', &mut line)?;
+            let n = r.read_until(delim, &mut line)?;
             if n == 0 {
                 break;
             }
@@ -158,7 +167,7 @@ fn tail_lines_stdin<R: Read, W: Write>(
         let mut line = Vec::new();
         loop {
             line.clear();
-            let n = r.read_until(b'\n', &mut line)?;
+            let n = r.read_until(delim, &mut line)?;
             if n == 0 {
                 break;
             }
@@ -224,6 +233,7 @@ fn tail_file_lines<W: Write>(
     w: &mut W,
     count: usize,
     from_start: bool,
+    delim: u8,
 ) -> io::Result<()> {
     if from_start {
         let mut skipped = 0;
@@ -231,7 +241,7 @@ fn tail_file_lines<W: Write>(
         let mut r = BufReader::new(file);
         while skipped + 1 < count {
             line.clear();
-            let n = r.read_until(b'\n', &mut line)?;
+            let n = r.read_until(delim, &mut line)?;
             if n == 0 {
                 break;
             }
@@ -262,7 +272,7 @@ fn tail_file_lines<W: Write>(
             file.read_exact(&mut buf[..read_size])?;
 
             for i in (0..read_size).rev() {
-                if buf[i] == b'\n' {
+                if buf[i] == delim {
                     if newlines_found > 0 || (pos as usize + i) < (size as usize - 1) {
                         newlines_found += 1;
                         if newlines_found == count {
@@ -331,6 +341,7 @@ fn main() -> ExitCode {
     };
     let multiple = files.len() > 1;
     let mut headers_printed = 0usize;
+    let delim = if opts.zero { 0 } else { b'\n' };
 
     for path in files.iter() {
         let name = if path == &PathBuf::from("-") {
@@ -364,14 +375,14 @@ fn main() -> ExitCode {
             let stdin = io::stdin();
             let mut r = stdin.lock();
             if opts.lines {
-                tail_lines_stdin(&mut r, &mut w, opts.count, opts.from_start)
+                tail_lines_stdin(&mut r, &mut w, opts.count, opts.from_start, delim)
             } else {
                 tail_bytes_stdin(&mut r, &mut w, opts.count, opts.from_start)
             }
         } else {
             let mut f = opened.unwrap();
             if opts.lines {
-                tail_file_lines(&mut f, &mut w, opts.count, opts.from_start)
+                tail_file_lines(&mut f, &mut w, opts.count, opts.from_start, delim)
             } else {
                 tail_file_bytes(&mut f, &mut w, opts.count, opts.from_start)
             }

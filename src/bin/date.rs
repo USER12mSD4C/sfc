@@ -1,7 +1,7 @@
 use std::env;
 use std::ffi::{CStr, CString};
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, BufRead, Write};
 use std::time::UNIX_EPOCH;
 
 const VERSION: &str = "date (sfc coreutils) 1.6.0";
@@ -29,6 +29,7 @@ struct DateTime {
 struct Config {
     format: Option<String>,
     date: Option<String>,
+    file: Option<String>,
     reference: Option<String>,
     utc: bool,
 }
@@ -381,6 +382,22 @@ fn reference_time(path: &str) -> io::Result<DateTime> {
     })
 }
 
+fn date_lines(path: &str) -> io::Result<Vec<String>> {
+    let mut lines = Vec::new();
+    if path == "-" {
+        let stdin = io::stdin();
+        for line in stdin.lock().lines() {
+            lines.push(line?);
+        }
+    } else {
+        let file = fs::File::open(path)?;
+        for line in io::BufReader::new(file).lines() {
+            lines.push(line?);
+        }
+    }
+    Ok(lines)
+}
+
 fn offset_string(tm: &libc::tm, colons: usize) -> String {
     let off = tm.tm_gmtoff as i64;
     let sign = if off < 0 { '-' } else { '+' };
@@ -503,6 +520,7 @@ fn main() -> io::Result<()> {
     let mut cfg = Config {
         format: None,
         date: None,
+        file: None,
         reference: None,
         utc: false,
     };
@@ -532,6 +550,14 @@ fn main() -> io::Result<()> {
             cfg.date = Some(args[i].clone());
         } else if let Some(value) = arg.strip_prefix("--date=") {
             cfg.date = Some(value.to_string());
+        } else if arg == "-f" || arg == "--file" {
+            i += 1;
+            if i >= args.len() {
+                usage_error("option requires an argument -- 'f'");
+            }
+            cfg.file = Some(args[i].clone());
+        } else if let Some(value) = arg.strip_prefix("--file=") {
+            cfg.file = Some(value.to_string());
         } else if arg == "-r" || arg == "--reference" {
             i += 1;
             if i >= args.len() {
@@ -561,6 +587,10 @@ fn main() -> io::Result<()> {
         i += 1;
     }
 
+    if cfg.file.is_some() && (cfg.date.is_some() || cfg.reference.is_some()) {
+        usage_error("the options to specify dates for printing are mutually exclusive");
+    }
+
     let format = if let Some(fmt) = cfg.format {
         fmt
     } else if rfc_email {
@@ -585,6 +615,24 @@ fn main() -> io::Result<()> {
         DEFAULT_FORMAT.to_string()
     };
 
+    let mut stdout = io::stdout().lock();
+    if let Some(path) = &cfg.file {
+        let lines = match date_lines(path) {
+            Ok(lines) => lines,
+            Err(e) => fail(&format!("failed to get date from '{}': {}", path, e)),
+        };
+        for line in &lines {
+            let dt = match parse_date(line, cfg.utc) {
+                Some(dt) => dt,
+                None => fail(&format!("invalid date '{}'", line)),
+            };
+            let output = format_time(&format, dt, cfg.utc)?;
+            stdout.write_all(&output)?;
+            stdout.write_all(b"\n")?;
+        }
+        return Ok(());
+    }
+
     let dt = if let Some(path) = &cfg.reference {
         match reference_time(path) {
             Ok(dt) => dt,
@@ -600,7 +648,6 @@ fn main() -> io::Result<()> {
     };
 
     let output = format_time(&format, dt, cfg.utc)?;
-    let mut stdout = io::stdout().lock();
     stdout.write_all(&output)?;
     stdout.write_all(b"\n")?;
     Ok(())

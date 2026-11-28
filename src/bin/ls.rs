@@ -70,6 +70,8 @@ struct Options {
     quote: bool,
     literal: bool,
     escape: bool,
+    quoting_style: Option<NameStyle>,
+    group_dirs: bool,
     ignore: Vec<String>,
     commas: bool,
     across: bool,
@@ -142,6 +144,19 @@ impl Colors {
     }
 }
 
+fn parse_quoting_style(value: &str) -> Result<NameStyle, String> {
+    match value {
+        "literal" | "locale" => Ok(NameStyle::Literal),
+        "shell" | "shell-escape" => Ok(NameStyle::Shell),
+        "shell-always" | "shell-escape-always" => Ok(NameStyle::ShellAlways),
+        "c" | "clocale" => Ok(NameStyle::Quote),
+        "escape" => Ok(NameStyle::Escape),
+        _ => Err(format!(
+            "invalid argument '{value}' for '--quoting-style'"
+        )),
+    }
+}
+
 fn parse_args() -> Result<Options, String> {
     let mut opts = Options {
         all: false,
@@ -161,6 +176,8 @@ fn parse_args() -> Result<Options, String> {
         quote: false,
         literal: false,
         escape: false,
+        quoting_style: None,
+        group_dirs: false,
         ignore: Vec::new(),
         commas: false,
         across: false,
@@ -250,7 +267,30 @@ fn parse_args() -> Result<Options, String> {
                     opts.escape = false;
                     continue;
                 }
+                "--full-time" => {
+                    opts.long = true;
+                    opts.columns = false;
+                    opts.one_line = false;
+                    opts.time_style = Some("full-iso".to_string());
+                    continue;
+                }
+                "--group-directories-first" => {
+                    opts.group_dirs = true;
+                    continue;
+                }
                 _ => {}
+            }
+
+            if arg == "--quoting-style" {
+                let value = args
+                    .next()
+                    .ok_or("option requires an argument -- '--quoting-style'")?;
+                opts.quoting_style = Some(parse_quoting_style(&value)?);
+                continue;
+            }
+            if let Some(value) = arg.strip_prefix("--quoting-style=") {
+                opts.quoting_style = Some(parse_quoting_style(value)?);
+                continue;
             }
 
             if let Some(rest) = arg.strip_prefix("--color") {
@@ -463,6 +503,13 @@ fn collate_key(name: &str) -> String {
     name.chars().filter(|c| c.is_alphanumeric()).collect()
 }
 
+/// GNU ls treats symlinks pointing at directories as directories for the
+/// purpose of `--group-directories-first`.
+fn is_directory_entry(e: &Entry) -> bool {
+    e.file_type.is_dir()
+        || (e.file_type.is_symlink() && fs::metadata(&e.path).is_ok_and(|m| m.is_dir()))
+}
+
 fn version_key(name: &str) -> Vec<(bool, String, u64)> {
     let mut key = Vec::new();
     let mut digits = String::new();
@@ -652,6 +699,11 @@ fn collect_entries(path: &Path, opts: &Options) -> io::Result<Vec<Entry>> {
         }),
         SortBy::None => {}
     }
+    if opts.group_dirs {
+        // `sort_by` is stable, so entries keep their previous relative order
+        // inside each group.
+        entries.sort_by(|a, b| is_directory_entry(b).cmp(&is_directory_entry(a)));
+    }
     if opts.reverse {
         entries.reverse();
     }
@@ -759,6 +811,8 @@ enum NameStyle {
     Literal,
     Escape,
     Quote,
+    Shell,
+    ShellAlways,
 }
 
 /// GNU ls uses a multibyte locale when one is selected via the environment,
@@ -839,6 +893,29 @@ fn escape_name(bytes: &[u8], style: NameStyle) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Render a file name in GNU's `shell` / `shell-always` quoting style.
+fn shell_name(bytes: &[u8], always: bool) -> String {
+    fn shell_safe(b: u8) -> bool {
+        b.is_ascii_alphanumeric() || matches!(b, b'@' | b'%' | b'_' | b'+' | b'=' | b':' | b',' | b'.' | b'/' | b'-')
+    }
+    let needs_quotes =
+        always || bytes.is_empty() || bytes.iter().any(|&b| !shell_safe(b));
+    if !needs_quotes {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    let mut out = Vec::with_capacity(bytes.len() + 2);
+    out.push(b'\'');
+    for &b in bytes {
+        if b == b'\'' {
+            out.extend_from_slice(b"'\\''");
+        } else {
+            out.push(b);
+        }
+    }
+    out.push(b'\'');
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 struct FormattedName {
     text: String,
     visible_len: usize,
@@ -846,15 +923,17 @@ struct FormattedName {
 
 fn format_name(e: &Entry, opts: &Options) -> FormattedName {
     let mut text = String::new();
-    let style = if opts.quote {
+    let style = opts.quoting_style.unwrap_or(if opts.quote {
         NameStyle::Quote
     } else if opts.escape {
         NameStyle::Escape
     } else {
         NameStyle::Literal
-    };
+    });
     let display = match style {
         NameStyle::Literal => e.name.clone(),
+        NameStyle::Shell => shell_name(&e.name_bytes, false),
+        NameStyle::ShellAlways => shell_name(&e.name_bytes, true),
         _ => escape_name(&e.name_bytes, style),
     };
     let mut visible_len = display.len();
@@ -1223,6 +1302,13 @@ fn format_time(mtime: i64, nsec: i64, style: Option<&str>) -> String {
                 format!("{} ", strftime_time(mtime, "%Y-%m-%d"))
             } else {
                 strftime_time(mtime, "%m-%d %H:%M")
+            }
+        }
+        Some("posix") | Some("locale") => {
+            if is_old {
+                strftime_time(mtime, "%b %e  %Y")
+            } else {
+                strftime_time(mtime, "%b %e %H:%M")
             }
         }
         Some(custom) if custom.starts_with('+') => strftime_time(mtime, &custom[1..]),
