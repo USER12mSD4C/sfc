@@ -940,12 +940,17 @@ fn expand_part(
             if let Some((base, index)) = parse_array_subscript(name) {
                 if matches!(op, Some(ParamOp::Len)) {
                     if index == "@" || index == "*" {
-                        out.push_str(&vars.get_array_len(base).to_string());
+                        let len = if base == "FUNCNAME" {
+                            vars.func_names.len()
+                        } else {
+                            vars.get_array_len(base)
+                        };
+                        out.push_str(&len.to_string());
                     } else {
                         let elem = if let Some(v) = vars.get_assoc_elem(base, index) {
                             v
                         } else {
-                            let idx = array_index(index, vars);
+                            let idx = array_index(index, vars, base);
                             vars.get_array_elem(base, idx).unwrap_or_default()
                         };
                         out.push_str(&elem.chars().count().to_string());
@@ -987,7 +992,7 @@ fn expand_part(
                     return;
                 }
 
-                let idx = array_index(index, vars);
+                let idx = array_index(index, vars, base);
                 let mut val = if let Some(v) = vars.get_assoc_elem(base, index) {
                     v
                 } else {
@@ -1188,7 +1193,7 @@ fn expand_part(
             let val_opt = match clean_name {
                 "BASH_SOURCE" => vars.get("0"),
                 "BASH_LINENO" => Some("1".to_string()),
-                "FUNCNAME" => Some("main".to_string()),
+                "FUNCNAME" => vars.get("FUNCNAME"),
                 "EUID" => Some(unsafe { libc::geteuid() }.to_string()),
                 "UID" => Some(unsafe { libc::getuid() }.to_string()),
                 "SECONDS" => Some("0".to_string()),
@@ -1364,16 +1369,21 @@ fn parse_array_subscript(name: &str) -> Option<(&str, &str)> {
     Some((&name[..start], &name[start + 1..name.len() - 1]))
 }
 
-fn array_index(index: &str, vars: &mut ShellVars) -> usize {
+fn array_index(index: &str, vars: &mut ShellVars, base: &str) -> usize {
     if index == "@" || index == "*" {
         return 0;
     }
 
-    if let Ok(n) = index.parse::<usize>() {
-        return n;
+    let parsed = index
+        .parse::<i64>()
+        .ok()
+        .or_else(|| eval_arith(index, vars).parse::<i64>().ok())
+        .unwrap_or(0);
+    if parsed < 0 {
+        let len = vars.get_array_len(base) as i64;
+        return (len + parsed).max(0) as usize;
     }
-
-    eval_arith(index, vars).parse().unwrap_or(0)
+    parsed as usize
 }
 
 fn remove_prefix(val: &str, pat: &str, longest: bool) -> String {

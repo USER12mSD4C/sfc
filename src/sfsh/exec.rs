@@ -228,7 +228,7 @@ fn save_fds(redirs: &[Redirect]) -> Vec<SavedFd> {
         let mut to_save: Vec<RawFd> = Vec::new();
         match redir {
             Redirect::HereString(_) => to_save.push(0),
-            Redirect::OutErr(_) => {
+            Redirect::OutErr(_) | Redirect::OutErrAppend(_) => {
                 to_save.push(1);
                 to_save.push(2);
             }
@@ -916,6 +916,7 @@ fn execute_builtin_or_func(
         let func = funcs.get(first).cloned().unwrap();
         vars.push_local();
         vars.func_depth += 1;
+        vars.func_names.push(first.to_string());
         let old_pos = vars.positional.clone();
         vars.set_positional(args[1..].to_vec());
         let result = execute_command(&func, vars, aliases, funcs, jobs, shell_pgid, false, None);
@@ -929,6 +930,7 @@ fn execute_builtin_or_func(
             shell_pgid,
         );
         vars.func_depth -= 1;
+        vars.func_names.pop();
         vars.set_positional(old_pos);
         vars.pop_local();
         match result {
@@ -1362,6 +1364,7 @@ fn execute_pipeline(
                             let func = funcs.get(&first).cloned().unwrap();
                             vars.push_local();
                             vars.func_depth += 1;
+                            vars.func_names.push(first.to_string());
                             vars.set_positional(expanded[1..].to_vec());
                             let r = execute_command(
                                 &func, vars, aliases, funcs, jobs, shell_pgid, false, None,
@@ -1376,6 +1379,7 @@ fn execute_pipeline(
                                 shell_pgid,
                             );
                             vars.func_depth -= 1;
+                            vars.func_names.pop();
                             vars.pop_local();
                             r
                         } else {
@@ -1527,6 +1531,9 @@ fn execute_list(
     for (cmd, op) in list {
         let bg = op.as_deref() == Some("&");
         if run_current {
+            // Bash exempts a negated command from errexit even when `! true`
+            // produces a non-zero status.
+            let is_negated = matches!(cmd, AstCommand::Not(_));
             let is_left_of_conditional = matches!(op.as_deref(), Some("&&") | Some("||"));
             let old_suppress = vars.suppress_err;
             if is_left_of_conditional {
@@ -1547,6 +1554,7 @@ fn execute_list(
                 && last != 0
                 && !bg
                 && !conditional
+                && !is_negated
                 && !vars.suppress_err
             {
                 return ExecResult::Exit(last);
@@ -1790,6 +1798,27 @@ fn apply_redirects(
             Redirect::OutErr(word) => {
                 let path = expand_word(word, vars, aliases, funcs).join(" ");
                 match open_out_path(&path) {
+                    Ok(f) => {
+                        let raw = f.into_raw_fd();
+                        let r1 = unsafe { libc::dup2(raw, 1) };
+                        let r2 = unsafe { libc::dup2(raw, 2) };
+                        unsafe {
+                            libc::close(raw);
+                        }
+                        if r1 < 0 || r2 < 0 {
+                            eprintln!("sfsh: dup2: {}", std::io::Error::last_os_error());
+                            return false;
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("sfsh: {}: {}", path, e);
+                        return false;
+                    }
+                }
+            }
+            Redirect::OutErrAppend(word) => {
+                let path = expand_word(word, vars, aliases, funcs).join(" ");
+                match OpenOptions::new().create(true).append(true).open(&path) {
                     Ok(f) => {
                         let raw = f.into_raw_fd();
                         let r1 = unsafe { libc::dup2(raw, 1) };

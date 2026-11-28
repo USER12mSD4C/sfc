@@ -180,13 +180,13 @@ pub fn lex(input: &str) -> Vec<Token> {
 fn is_redir_op(s: &str) -> bool {
     matches!(
         s,
-        "<<<" | "<" | ">" | ">|" | ">>" | "<<-" | "<<" | "<&" | ">&" | "<>" | "&>"
+        "<<<" | "<" | ">" | ">|" | ">>" | "<<-" | "<<" | "<&" | ">&" | "<>" | "&>" | "&>>"
     )
 }
 
-const OPS: [&str; 24] = [
-    "&&", "||", ";;&", ";;", ";&", "<<<", "<<-", ">>", "<<", "<&", ">&", "<>", "&>", "|&", "&",
-    "|", ";", "(", ")", "<", ">|", ">", "=~", "!~",
+const OPS: [&str; 25] = [
+    "&&", "||", ";;&", ";;", ";&", "<<<", "<<-", ">>", "<<", "<&", ">&", "<>", "&>>", "&>",
+    "|&", "&", "|", ";", "(", ")", "<", ">|", ">", "=~", "!~",
 ];
 
 fn match_op(input: &str) -> Option<&'static str> {
@@ -553,7 +553,9 @@ pub fn parse_word(s: &str) -> Word {
     let mut cs = Scanner::new(s);
 
     while let Some(c) = cs.peek() {
-        if c == '\'' {
+        if c == '$' && cs.as_str().as_bytes().get(1) == Some(&b'\'') {
+            parts.push(read_ansi_c_quote(&mut cs));
+        } else if c == '\'' {
             parts.push(read_squote(&mut cs));
         } else if c == '"' {
             parts.push(read_dquote(&mut cs));
@@ -586,7 +588,9 @@ pub fn parse_word_cond(s: &str) -> Word {
     let mut cs = Scanner::new(s);
 
     while let Some(c) = cs.peek() {
-        if c == '\'' {
+        if c == '$' && cs.as_str().as_bytes().get(1) == Some(&b'\'') {
+            parts.push(read_ansi_c_quote(&mut cs));
+        } else if c == '\'' {
             parts.push(read_squote(&mut cs));
         } else if c == '"' {
             parts.push(read_dquote(&mut cs));
@@ -697,6 +701,88 @@ fn read_squote(cs: &mut Scanner<'_>) -> WordPart {
         cs.next();
     }
     WordPart::SQuote(s)
+}
+
+/// `$'...'` ANSI-C quoting: decode backslash escapes at lex time.
+fn read_ansi_c_quote(cs: &mut Scanner<'_>) -> WordPart {
+    cs.next(); // $
+    cs.next(); // '
+    let mut out = String::new();
+    while let Some(c) = cs.next() {
+        if c == '\'' {
+            break;
+        }
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        let Some(x) = cs.next() else { break };
+        match x {
+            'a' => out.push('\x07'),
+            'b' => out.push('\x08'),
+            'e' | 'E' => out.push('\x1b'),
+            'f' => out.push('\x0c'),
+            'n' => out.push('\n'),
+            'r' => out.push('\r'),
+            't' => out.push('\t'),
+            'v' => out.push('\x0b'),
+            '\\' | '\'' | '"' => out.push(x),
+            '\n' => {}
+            '0'..='7' => {
+                let mut digits = String::from(x);
+                while digits.len() < 3 {
+                    match cs.peek() {
+                        Some(d @ '0'..='7') => {
+                            digits.push(d);
+                            cs.next();
+                        }
+                        _ => break,
+                    }
+                }
+                if let Ok(byte) = u8::from_str_radix(&digits, 8) {
+                    out.push(byte as char);
+                }
+            }
+            'x' => {
+                let mut digits = String::new();
+                while digits.len() < 2 {
+                    match cs.peek().and_then(|d| d.to_digit(16)) {
+                        Some(d) => {
+                            digits.push(char::from_digit(d, 16).unwrap());
+                            cs.next();
+                        }
+                        None => break,
+                    }
+                }
+                if let Ok(byte) = u8::from_str_radix(&digits, 16) {
+                    out.push(byte as char);
+                }
+            }
+            'u' | 'U' => {
+                let count = if x == 'u' { 4 } else { 8 };
+                let mut digits = String::new();
+                for _ in 0..count {
+                    match cs.peek().and_then(|d| d.to_digit(16)) {
+                        Some(d) => {
+                            digits.push(char::from_digit(d, 16).unwrap());
+                            cs.next();
+                        }
+                        None => break,
+                    }
+                }
+                if let Ok(value) = u32::from_str_radix(&digits, 16) {
+                    if let Some(ch) = char::from_u32(value) {
+                        out.push(ch);
+                    }
+                }
+            }
+            other => {
+                out.push('\\');
+                out.push(other);
+            }
+        }
+    }
+    WordPart::SQuote(out)
 }
 
 fn read_dquote(cs: &mut Scanner<'_>) -> WordPart {

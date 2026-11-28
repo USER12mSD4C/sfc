@@ -23,6 +23,8 @@ pub struct ShellVars {
     pub local_stack: Vec<HashMap<String, String>>,
     /// Number of function calls on the stack; `local` is only valid inside one.
     pub func_depth: usize,
+    /// Active function names, innermost last (bash `$FUNCNAME`).
+    pub func_names: Vec<String>,
     pub argv0: String,
     pub dir_stack: Vec<String>,
 }
@@ -60,6 +62,7 @@ impl ShellVars {
             readonly: HashSet::new(),
             local_stack: Vec::new(),
             func_depth: 0,
+            func_names: Vec::new(),
             argv0: std::env::args()
                 .next()
                 .unwrap_or_else(|| "sfsh".to_string()),
@@ -113,10 +116,16 @@ impl ShellVars {
                 match base {
                     "BASH_SOURCE" => Some(self.get("0").unwrap_or_else(|| "sfsh".to_string())),
                     "BASH_LINENO" => Some("1".to_string()),
-                    "FUNCNAME" => Some("main".to_string()),
+                    "FUNCNAME" => {
+                        let idx: usize = name[name.find('[').unwrap() + 1..name.len() - 1]
+                            .parse()
+                            .unwrap_or(0);
+                        self.func_names.iter().rev().nth(idx).cloned()
+                    }
                     _ => None,
                 }
             }
+            "FUNCNAME" => self.func_names.last().cloned(),
             "BASH_VERSION" => Some("5.2.37(1)-release".to_string()),
             "BASH" => Some("/bin/bash".to_string()),
             "BASHOPTS" => Some(self.shopt_option_string()),

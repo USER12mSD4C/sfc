@@ -686,46 +686,50 @@ fn builtin_mapfile(args: &[String], vars: &mut ShellVars) -> i32 {
 
     while i < args.len() {
         let arg = args[i].as_str();
-        match arg {
-            "-t" => strip_trailing_delim = true,
-            "-d" => {
-                i += 1;
-                if let Some(value) = args.get(i).and_then(|s| s.as_bytes().first()) {
-                    delim = *value;
-                }
+        if arg == "--" {
+            i += 1;
+            if i < args.len() {
+                name = args[i].clone();
             }
-            "-n" => {
-                i += 1;
-                max = args.get(i).and_then(|s| s.parse().ok());
-            }
-            "-O" => {
-                i += 1;
-                origin = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(0);
-            }
-            "-s" => {
-                i += 1;
-                skip = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(0);
-            }
-            "-u" => {
-                i += 1;
-            }
-            "--" => {
-                i += 1;
-                if i < args.len() {
-                    name = args[i].clone();
-                }
-                break;
-            }
-            _ if arg.starts_with('-') && arg.len() > 1 => {
-                eprintln!("mapfile: invalid option: {}", arg);
-                return 2;
-            }
-            _ => {
-                name = arg.to_string();
-                break;
-            }
+            break;
         }
-        i += 1;
+        if arg.starts_with('-') && arg.len() > 1 {
+            let mut chars = arg[1..].chars().peekable();
+            while let Some(c) = chars.next() {
+                match c {
+                    't' => strip_trailing_delim = true,
+                    'd' | 'n' | 'O' | 's' | 'u' => {
+                        let rest: String = chars.collect();
+                        let value = if rest.is_empty() {
+                            i += 1;
+                            args.get(i).cloned().unwrap_or_default()
+                        } else {
+                            rest
+                        };
+                        match c {
+                            'd' => {
+                                if let Some(byte) = value.as_bytes().first() {
+                                    delim = *byte;
+                                }
+                            }
+                            'n' => max = value.parse().ok(),
+                            'O' => origin = value.parse().unwrap_or(0),
+                            's' => skip = value.parse().unwrap_or(0),
+                            _ => {}
+                        }
+                        break;
+                    }
+                    _ => {
+                        eprintln!("mapfile: invalid option: -{}", c);
+                        return 2;
+                    }
+                }
+            }
+            i += 1;
+            continue;
+        }
+        name = arg.to_string();
+        break;
     }
 
     let mut lines = Vec::new();
@@ -903,18 +907,64 @@ fn builtin_local(args: &[String], vars: &mut ShellVars) -> i32 {
         eprintln!("sfsh: local: can only be used in a function");
         return 1;
     }
-    for arg in &args[1..] {
-        if let Some((k, v)) = arg.split_once('=') {
-            if v.starts_with('(') && v.ends_with(')') {
-                let inner = &v[1..v.len() - 1];
-                let elems: Vec<String> = inner.split_whitespace().map(|s| s.to_string()).collect();
-                vars.local_set(k, "");
-                vars.set_array(k, elems);
+    let mut i = 1usize;
+    let mut attrs = String::new();
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--" {
+            i += 1;
+            break;
+        }
+        if arg.starts_with('-') && arg.len() > 1 {
+            attrs.extend(arg[1..].chars());
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    for arg in &args[i..] {
+        let (name, value) = match arg.split_once('=') {
+            Some((k, v)) => (k.to_string(), v.to_string()),
+            None => (arg.clone(), String::new()),
+        };
+        if attrs.contains('n') {
+            vars.local_set(&name, "");
+            vars.namerefs.insert(name, value);
+            continue;
+        }
+        for c in attrs.chars() {
+            vars.add_attr(&name, c);
+        }
+        if (attrs.contains('a') || attrs.contains('A'))
+            && value.starts_with('(')
+            && value.ends_with(')')
+        {
+            let inner = &value[1..value.len() - 1];
+            let elems: Vec<String> = inner.split_whitespace().map(str::to_string).collect();
+            vars.local_set(&name, "");
+            if attrs.contains('A') {
+                let map = vars.assoc.entry(name.clone()).or_default();
+                for elem in elems {
+                    if let Some(rest) = elem.strip_prefix('[') {
+                        if let Some((key, val)) = rest.split_once("]=") {
+                            map.insert(key.to_string(), val.trim_matches('"').to_string());
+                        }
+                    }
+                }
             } else {
-                vars.local_set(k, v);
+                vars.set_array(&name, elems);
             }
         } else {
-            vars.local_set(arg, "");
+            let value = if attrs.contains('i') {
+                crate::sfsh::expand::eval_arith(&value, vars)
+            } else if attrs.contains('u') {
+                value.to_uppercase()
+            } else if attrs.contains('l') {
+                value.to_lowercase()
+            } else {
+                value
+            };
+            vars.local_set(&name, &value);
         }
     }
     0
@@ -1317,36 +1367,58 @@ fn builtin_type(
 ) -> i32 {
     let mut rc = 0;
     let all = args[1..].iter().any(|a| a == "-a");
+    let terse = args[1..].iter().any(|a| a == "-t");
 
-    for arg in args[1..].iter().filter(|a| a.as_str() != "-a" && !a.starts_with('-')) {
+    for arg in args[1..]
+        .iter()
+        .filter(|a| a.as_str() != "-a" && a.as_str() != "-t" && !a.starts_with('-'))
+    {
         let mut found = false;
         if let Some(alias) = aliases.get(arg) {
-            println!("{} is an alias for {}", arg, alias);
+            if terse {
+                println!("alias");
+            } else {
+                println!("{} is an alias for {}", arg, alias);
+            }
             found = true;
             if !all {
                 continue;
             }
         }
         if funcs.contains_key(arg) {
-            println!("{} is a shell function", arg);
+            if terse {
+                println!("function");
+            } else {
+                println!("{} is a shell function", arg);
+            }
             found = true;
             if !all {
                 continue;
             }
         }
         if is_shell_builtin(arg) {
-            println!("{} is a shell builtin", arg);
+            if terse {
+                println!("builtin");
+            } else {
+                println!("{} is a shell builtin", arg);
+            }
             found = true;
             if !all {
                 continue;
             }
         }
         if let Ok(path) = which(arg) {
-            println!("{} is {}", arg, path);
+            if terse {
+                println!("file");
+            } else {
+                println!("{} is {}", arg, path);
+            }
             found = true;
         }
         if !found {
-            eprintln!("type: {}: not found", arg);
+            if !terse {
+                eprintln!("type: {}: not found", arg);
+            }
             rc = 1;
         }
     }
