@@ -1,8 +1,11 @@
+use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::env;
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::rc::Rc;
 
 struct Options {
     delimiters: Vec<Vec<u8>>, // each delimiter is a byte sequence (for \n etc)
@@ -106,6 +109,44 @@ fn read_record<R: BufRead>(r: &mut R, delim: u8, buf: &mut Vec<u8>) -> io::Resul
     r.read_until(delim, buf)
 }
 
+/// All `-` operands share one stdin stream, so `paste - -` consumes
+/// consecutive records from it rather than reopening stdin per operand.
+struct SharedLines {
+    lines: Rc<RefCell<VecDeque<Vec<u8>>>>,
+    current: Vec<u8>,
+}
+
+impl Read for SharedLines {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.current.is_empty() {
+            match self.lines.borrow_mut().pop_front() {
+                Some(line) => self.current = line,
+                None => return Ok(0),
+            }
+        }
+        let n = buf.len().min(self.current.len());
+        buf[..n].copy_from_slice(&self.current[..n]);
+        self.current.drain(..n);
+        Ok(n)
+    }
+}
+
+impl BufRead for SharedLines {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        if self.current.is_empty() {
+            match self.lines.borrow_mut().pop_front() {
+                Some(line) => self.current = line,
+                None => return Ok(&[]),
+            }
+        }
+        Ok(&self.current)
+    }
+
+    fn consume(&mut self, amt: usize) {
+        self.current.drain(..amt);
+    }
+}
+
 fn main() -> ExitCode {
     let opts = match parse_args() {
         Ok(o) => o,
@@ -113,6 +154,33 @@ fn main() -> ExitCode {
     };
 
     let line_delim: u8 = if opts.zero_terminated { 0 } else { b'\n' };
+    let shared_stdin = if opts.files.iter().any(|p| p.as_os_str() == "-") {
+        let mut data = Vec::new();
+        if let Err(e) = io::stdin().read_to_end(&mut data) {
+            eprintln!("paste: {}", e);
+            return ExitCode::from(1);
+        }
+        let mut records = VecDeque::new();
+        let mut start = 0;
+        for i in 0..data.len() {
+            if data[i] == line_delim {
+                records.push_back(data[start..=i].to_vec());
+                start = i + 1;
+            }
+        }
+        if start < data.len() {
+            records.push_back(data[start..].to_vec());
+        }
+        Some(Rc::new(RefCell::new(records)))
+    } else {
+        None
+    };
+    let stdin_reader = || -> Box<dyn BufRead> {
+        match &shared_stdin {
+            Some(lines) => Box::new(SharedLines { lines: Rc::clone(lines), current: Vec::new() }),
+            None => Box::new(BufReader::new(io::empty())),
+        }
+    };
     let stdout = io::stdout();
     let mut out = io::BufWriter::new(stdout.lock());
     let mut had_error = false;
@@ -120,7 +188,7 @@ fn main() -> ExitCode {
     if opts.serial {
         for path in &opts.files {
             let mut reader: Box<dyn BufRead> = if path.as_os_str() == "-" {
-                Box::new(BufReader::new(io::stdin()))
+                stdin_reader()
             } else {
                 match File::open(path) {
                     Ok(f) => Box::new(BufReader::new(f)),
@@ -151,7 +219,7 @@ fn main() -> ExitCode {
         let mut readers: Vec<Box<dyn BufRead>> = Vec::new();
         for path in &opts.files {
             let r: Box<dyn BufRead> = if path.as_os_str() == "-" {
-                Box::new(BufReader::new(io::stdin()))
+                stdin_reader()
             } else {
                 match File::open(path) {
                     Ok(f) => Box::new(BufReader::new(f)),
