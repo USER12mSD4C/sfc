@@ -3,25 +3,46 @@ use crate::sfsh::exec::execute_script_capture;
 use crate::sfsh::vars::ShellVars;
 use std::collections::HashMap;
 
-fn resolve_offset(off: &str, len: usize) -> usize {
-    let off = off.trim();
-    if let Some(neg) = off.strip_prefix('-') {
-        let n: usize = neg.trim().parse().unwrap_or(0);
-        len.saturating_sub(n)
+/// Evaluate the arithmetic expression stored in a `${var:offset:length}`
+/// operator. Offsets may contain parameter references such as `$n`.
+fn eval_num_expr(
+    text: &str,
+    vars: &mut ShellVars,
+    aliases: &HashMap<String, String>,
+    funcs: &HashMap<String, Command>,
+) -> i64 {
+    let expanded = expand_param_word(text, vars, aliases, funcs);
+    eval_arith(&expanded, vars).trim().parse::<i64>().unwrap_or(0)
+}
+
+fn offset_from_expr(
+    text: &str,
+    len: usize,
+    vars: &mut ShellVars,
+    aliases: &HashMap<String, String>,
+    funcs: &HashMap<String, Command>,
+) -> usize {
+    let n = eval_num_expr(text, vars, aliases, funcs);
+    if n < 0 {
+        len.saturating_sub(n.unsigned_abs() as usize)
     } else {
-        off.trim_start_matches('+').parse().unwrap_or(0)
+        n as usize
     }
 }
 
-// Bash treats a negative length in ${var:off:len} as "stop that many chars
-// before the end".
-fn resolve_length(len: &str, start: usize, total: usize) -> usize {
-    let len = len.trim();
-    if let Some(neg) = len.strip_prefix('-') {
-        let n: usize = neg.trim().parse().unwrap_or(0);
-        total.saturating_sub(n).saturating_sub(start)
+fn length_from_expr(
+    text: &str,
+    start: usize,
+    total: usize,
+    vars: &mut ShellVars,
+    aliases: &HashMap<String, String>,
+    funcs: &HashMap<String, Command>,
+) -> usize {
+    let n = eval_num_expr(text, vars, aliases, funcs);
+    if n < 0 {
+        total.saturating_sub(n.unsigned_abs() as usize).saturating_sub(start)
     } else {
-        len.trim_start_matches('+').parse().unwrap_or(0)
+        n as usize
     }
 }
 
@@ -31,6 +52,29 @@ fn shell_quote_value(s: &str) -> String {
 
 fn double_quote_value(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"").replace('$', "\\$").replace('`', "\\`"))
+}
+
+/// Resolve the target of `${!name}`; an array target expands to element 0.
+fn indirect_value(name: &str, vars: &ShellVars) -> String {
+    if let Some(value) = vars.get(name) {
+        return value;
+    }
+    if let Some(values) = vars.get_array(name) {
+        return values
+            .iter()
+            .find(|v| v.as_str() != crate::sfsh::vars::ARRAY_UNSET)
+            .cloned()
+            .unwrap_or_default();
+    }
+    if let Some(map) = vars.get_assoc(name) {
+        if let Some(value) = map.get("0") {
+            return value.clone();
+        }
+        let mut keys: Vec<&String> = map.keys().collect();
+        keys.sort();
+        return keys.first().and_then(|k| map.get(*k)).cloned().unwrap_or_default();
+    }
+    String::new()
 }
 
 /// `${a[@]@A}` rebuilds the complete array assignment, unlike `${a@A}` which
@@ -998,12 +1042,20 @@ fn expand_param_word(
     aliases: &HashMap<String, String>,
     funcs: &HashMap<String, Command>,
 ) -> String {
+    use crate::sfsh::lexer::Token;
     let mut out = String::new();
     for tok in crate::sfsh::lexer::lex(text) {
-        if let crate::sfsh::lexer::Token::Word(w) = tok {
-            for part in &w.0 {
-                expand_part(part, vars, &mut out, aliases, funcs);
+        match tok {
+            Token::Word(w) => {
+                for part in &w.0 {
+                    expand_part(part, vars, &mut out, aliases, funcs);
+                }
             }
+            Token::Op(s) => out.push_str(&s),
+            Token::IoNumber(n) => out.push_str(&n.to_string()),
+            Token::HereBody(s) => out.push_str(&s),
+            Token::Newline => out.push('\n'),
+            Token::Eof => {}
         }
     }
     out
@@ -1136,13 +1188,19 @@ fn expand_part(
                                 .iter()
                                 .map(|v| match o {
                                     ParamOp::Replace(p, r, all) => {
-                                        replace_pattern(v, p, r, *all, false, false)
+                                        let p = expand_param_word(p, vars, aliases, funcs);
+                                        let r = expand_param_word(r, vars, aliases, funcs);
+                                        replace_pattern(v, &p, &r, *all, false, false)
                                     }
                                     ParamOp::ReplacePrefix(p, r) => {
-                                        replace_pattern(v, p, r, false, true, false)
+                                        let p = expand_param_word(p, vars, aliases, funcs);
+                                        let r = expand_param_word(r, vars, aliases, funcs);
+                                        replace_pattern(v, &p, &r, false, true, false)
                                     }
                                     ParamOp::ReplaceSuffix(p, r) => {
-                                        replace_pattern(v, p, r, false, false, true)
+                                        let p = expand_param_word(p, vars, aliases, funcs);
+                                        let r = expand_param_word(r, vars, aliases, funcs);
+                                        replace_pattern(v, &p, &r, false, false, true)
                                     }
                                     ParamOp::RemSF(p) => remove_prefix(v, p, false),
                                     ParamOp::RemLF(p) => remove_prefix(v, p, true),
@@ -1170,12 +1228,13 @@ fn expand_part(
                     if let Some(o) = op {
                         match o {
                             ParamOp::Off(off) => {
-                                let start = resolve_offset(off, arr.len());
+                                let start = offset_from_expr(off, arr.len(), vars, aliases, funcs);
                                 arr = arr.into_iter().skip(start).collect();
                             }
                             ParamOp::OffLen(off, len) => {
-                                let start = resolve_offset(off, arr.len());
-                                let length = resolve_length(len, start, arr.len());
+                                let start = offset_from_expr(off, arr.len(), vars, aliases, funcs);
+                                let length =
+                                    length_from_expr(len, start, arr.len(), vars, aliases, funcs);
                                 arr = arr.into_iter().skip(start).take(length).collect();
                             }
                             _ => {}
@@ -1242,13 +1301,14 @@ fn expand_part(
                             }
                         }
                         ParamOp::Off(off) => {
-                            let start = resolve_offset(off, val.chars().count());
+                            let start = offset_from_expr(off, val.chars().count(), vars, aliases, funcs);
                             val = val.chars().skip(start).collect();
                         }
                         ParamOp::OffLen(off, len) => {
                             let total = val.chars().count();
-                            let start = resolve_offset(off, total);
-                            let length = resolve_length(len, start, total);
+                            let start = offset_from_expr(off, total, vars, aliases, funcs);
+                            let length =
+                                length_from_expr(len, start, total, vars, aliases, funcs);
                             val = val.chars().skip(start).take(length).collect();
                         }
                         ParamOp::RemSF(pat) => {
@@ -1264,13 +1324,19 @@ fn expand_part(
                             val = remove_suffix(&val, pat, true);
                         }
                         ParamOp::Replace(pat, rep, all) => {
-                            val = replace_pattern(&val, pat, rep, *all, false, false);
+                            let pat = expand_param_word(pat, vars, aliases, funcs);
+                            let rep = expand_param_word(rep, vars, aliases, funcs);
+                            val = replace_pattern(&val, &pat, &rep, *all, false, false);
                         }
                         ParamOp::ReplacePrefix(pat, rep) => {
-                            val = replace_pattern(&val, pat, rep, false, true, false);
+                            let pat = expand_param_word(pat, vars, aliases, funcs);
+                            let rep = expand_param_word(rep, vars, aliases, funcs);
+                            val = replace_pattern(&val, &pat, &rep, false, true, false);
                         }
                         ParamOp::ReplaceSuffix(pat, rep) => {
-                            val = replace_pattern(&val, pat, rep, false, false, true);
+                            let pat = expand_param_word(pat, vars, aliases, funcs);
+                            let rep = expand_param_word(rep, vars, aliases, funcs);
+                            val = replace_pattern(&val, &pat, &rep, false, false, true);
                         }
                         ParamOp::UpperFirst => {
                             val = case_transform(&val, true, false);
@@ -1285,7 +1351,7 @@ fn expand_part(
                             val = case_transform(&val, false, true);
                         }
                         ParamOp::Indirect => {
-                            val = vars.get(&val).unwrap_or_default();
+                            val = indirect_value(&val, vars);
                         }
                         ParamOp::PrefixNames(_) => {
                             val = prefix_names(name, vars);
@@ -1309,11 +1375,30 @@ fn expand_part(
                 let vals: Vec<String> = vars.positional.clone();
                 if let Some(ref o) = op {
                     match o {
+                        ParamOp::Def(def, _) | ParamOp::Assign(def, _) if vals.is_empty() => {
+                            let value = expand_param_word(def, vars, aliases, funcs);
+                            if matches!(o, ParamOp::Assign(..)) {
+                                vars.set_positional(vec![value.clone()]);
+                            }
+                            out.push_str(&value);
+                            return;
+                        }
+                        ParamOp::Err(msg, _) if vals.is_empty() => {
+                            let msg = expand_param_word(msg, vars, aliases, funcs);
+                            eprintln!("sfsh: @: {}", msg);
+                            vars.nounset_error = true;
+                            return;
+                        }
+                        ParamOp::Alt(alt, _) if !vals.is_empty() => {
+                            out.push_str(&expand_param_word(alt, vars, aliases, funcs));
+                            return;
+                        }
                         ParamOp::Off(off) => {
-                            let start: usize = if let Some(n) = off.trim().strip_prefix('-') {
-                                vals.len().saturating_sub(n.trim().parse().unwrap_or(0)) + 1
+                            let n = eval_num_expr(off, vars, aliases, funcs);
+                            let start: usize = if n < 0 {
+                                (vals.len() as i64 + n + 1).max(0) as usize
                             } else {
-                                off.trim().trim_start_matches('+').parse().unwrap_or(0)
+                                n as usize
                             };
                             let sliced = if start > 0 && start <= vals.len() {
                                 vals[start - 1..].to_vec()
@@ -1336,12 +1421,20 @@ fn expand_part(
                             return;
                         }
                         ParamOp::OffLen(off, len) => {
-                            let start: usize = if let Some(n) = off.trim().strip_prefix('-') {
-                                vals.len().saturating_sub(n.trim().parse().unwrap_or(0)) + 1
+                            let n = eval_num_expr(off, vars, aliases, funcs);
+                            let start: usize = if n < 0 {
+                                (vals.len() as i64 + n + 1).max(0) as usize
                             } else {
-                                off.trim().trim_start_matches('+').parse().unwrap_or(0)
+                                n as usize
                             };
-                            let length = resolve_length(len, start.saturating_sub(1), vals.len());
+                            let length = length_from_expr(
+                                len,
+                                start.saturating_sub(1),
+                                vals.len(),
+                                vars,
+                                aliases,
+                                funcs,
+                            );
                             let sliced = if start > 0 && start <= vals.len() {
                                 vals[start - 1..]
                                     .iter()
@@ -1455,14 +1548,14 @@ fn expand_part(
                     }
                     ParamOp::Off(off) => {
                         let v = vars.get(name).unwrap_or_default();
-                        let start = resolve_offset(off, v.chars().count());
+                        let start = offset_from_expr(off, v.chars().count(), vars, aliases, funcs);
                         val = v.chars().skip(start).collect();
                     }
                     ParamOp::OffLen(off, len) => {
                         let v = vars.get(name).unwrap_or_default();
                         let total = v.chars().count();
-                        let start = resolve_offset(off, total);
-                        let length = resolve_length(len, start, total);
+                        let start = offset_from_expr(off, total, vars, aliases, funcs);
+                        let length = length_from_expr(len, start, total, vars, aliases, funcs);
                         val = v.chars().skip(start).take(length).collect();
                     }
                     ParamOp::RemSF(pat) => {
@@ -1482,13 +1575,19 @@ fn expand_part(
                         val = remove_suffix(&v, pat, true);
                     }
                     ParamOp::Replace(pat, rep, all) => {
-                        val = replace_pattern(&val, pat, rep, *all, false, false);
+                        let pat = expand_param_word(pat, vars, aliases, funcs);
+                        let rep = expand_param_word(rep, vars, aliases, funcs);
+                        val = replace_pattern(&val, &pat, &rep, *all, false, false);
                     }
                     ParamOp::ReplacePrefix(pat, rep) => {
-                        val = replace_pattern(&val, pat, rep, false, true, false);
+                        let pat = expand_param_word(pat, vars, aliases, funcs);
+                        let rep = expand_param_word(rep, vars, aliases, funcs);
+                        val = replace_pattern(&val, &pat, &rep, false, true, false);
                     }
                     ParamOp::ReplaceSuffix(pat, rep) => {
-                        val = replace_pattern(&val, pat, rep, false, false, true);
+                        let pat = expand_param_word(pat, vars, aliases, funcs);
+                        let rep = expand_param_word(rep, vars, aliases, funcs);
+                        val = replace_pattern(&val, &pat, &rep, false, false, true);
                     }
                     ParamOp::UpperFirst => {
                         val = case_transform(&val, true, false);
@@ -1503,7 +1602,7 @@ fn expand_part(
                         val = case_transform(&val, false, true);
                     }
                     ParamOp::Indirect => {
-                        val = vars.get(&val).unwrap_or_default();
+                        val = indirect_value(&val, vars);
                     }
                     ParamOp::PrefixNames(_) => {
                         val = prefix_names(name, vars);
@@ -2647,16 +2746,32 @@ impl<'a> ArithParser<'a> {
 }
 
 pub fn eval_arith(expr: &str, vars: &mut ShellVars) -> String {
-    match tokenize_arith(expr) {
-        Ok(tokens) => {
-            let mut parser = ArithParser::new(tokens, vars);
-            match parser.parse() {
-                Ok(val) => val.to_string(),
-                Err(_) => "0".to_string(),
-            }
-        }
-        Err(_) => "0".to_string(),
+    if expr.trim().is_empty() {
+        return "0".to_string();
     }
+
+    let tokens = match tokenize_arith(expr) {
+        Ok(tokens) => tokens,
+        Err(_) => return arith_syntax_error(expr, vars),
+    };
+    let mut parser = ArithParser::new(tokens, vars);
+    match parser.parse() {
+        Ok(val) => val.to_string(),
+        Err(_) => arith_syntax_error(expr, vars),
+    }
+}
+
+fn arith_syntax_error(expr: &str, vars: &mut ShellVars) -> String {
+    // Array element references are not yet parsed by the arithmetic evaluator;
+    // keep the legacy non-fatal behaviour for those expressions.
+    if expr.contains('[') {
+        return String::new();
+    }
+    if !vars.arith_error {
+        eprintln!("sfsh: {}: arithmetic syntax error", expr);
+        vars.arith_error = true;
+    }
+    String::new()
 }
 
 pub fn read_cmd_substitution(

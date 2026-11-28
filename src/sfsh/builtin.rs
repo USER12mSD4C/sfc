@@ -4,7 +4,7 @@ use crate::sfsh::job::JobTable;
 use crate::sfsh::vars::ShellVars;
 use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
 use nix::unistd::Pid;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -31,6 +31,17 @@ fn shell_quote(s: &str) -> String {
     out
 }
 
+fn disabled_builtins() -> &'static Mutex<HashSet<String>> {
+    static DISABLED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    DISABLED.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// `enable -n` can turn a builtin off so that a command of the same name is
+/// looked up in PATH instead.
+pub fn is_builtin_enabled(name: &str) -> bool {
+    !disabled_builtins().lock().unwrap().contains(name)
+}
+
 pub fn run_builtin(
     name: &str,
     args: &[String],
@@ -40,6 +51,9 @@ pub fn run_builtin(
     jobs: &mut JobTable,
     shell_pgid: i32,
 ) -> Option<ExecResult> {
+    if !is_builtin_enabled(name) {
+        return None;
+    }
     match name {
         "cd" => Some(ExecResult::Value(builtin_cd(args, vars))),
         "exit" => Some(builtin_exit(args)),
@@ -60,6 +74,7 @@ pub fn run_builtin(
         "local" => Some(ExecResult::Value(builtin_local(args, vars))),
         "test" | "[" => Some(ExecResult::Value(builtin_test(args, vars))),
         "hash" => Some(ExecResult::Value(builtin_hash(args))),
+        "enable" => Some(ExecResult::Value(builtin_enable(args))),
         "type" => Some(ExecResult::Value(builtin_type(args, &*aliases, &*funcs))),
         "umask" => Some(ExecResult::Value(builtin_umask(args))),
         "trap" => Some(ExecResult::Value(builtin_trap(args))),
@@ -100,11 +115,11 @@ pub fn run_builtin(
                 run_builtin(&args[1], &args[1..], vars, aliases, funcs, jobs, shell_pgid)
             }
         }
-        "readonly" => Some(ExecResult::Value(builtin_readonly(args, vars))),
+        "readonly" => Some(ExecResult::Value(builtin_readonly(args, vars, funcs))),
         "times" => Some(ExecResult::Value(builtin_times())),
         "getopts" => Some(ExecResult::Value(builtin_getopts(args, vars))),
         "getopt" => Some(ExecResult::Value(builtin_getopt(args))),
-        "declare" | "typeset" => Some(ExecResult::Value(builtin_declare(args, vars))),
+        "declare" | "typeset" => Some(ExecResult::Value(builtin_declare(args, vars, funcs))),
         "shopt" => Some(ExecResult::Value(builtin_shopt(args, vars))),
         "mapfile" | "readarray" => Some(ExecResult::Value(builtin_mapfile(
             args, vars, aliases, funcs, jobs, shell_pgid,
@@ -226,6 +241,7 @@ fn builtin_unset(
 ) -> i32 {
     let mut unset_funcs = false;
     let mut unset_vars = true;
+    let mut unset_nameref = false;
     let mut targets: Vec<&str> = Vec::new();
     let mut opts_end = false;
 
@@ -246,6 +262,12 @@ fn builtin_unset(
             "-v" => {
                 unset_vars = true;
                 unset_funcs = false;
+                unset_nameref = false;
+            }
+            "-n" => {
+                unset_nameref = true;
+                unset_vars = false;
+                unset_funcs = false;
             }
             _ if arg.starts_with('-') && arg.len() > 1 => {
                 eprintln!("unset: invalid option: {}", arg);
@@ -258,6 +280,16 @@ fn builtin_unset(
     }
 
     for t in targets {
+        if unset_nameref {
+            if vars.namerefs.remove(t).is_none() {
+                eprintln!("unset: {}: not a nameref", t);
+                return 1;
+            }
+            if let Some(attrs) = vars.var_attrs.get_mut(t) {
+                attrs.retain(|c| c != 'n');
+            }
+        }
+
         if unset_vars {
             if let Some(base) = t
                 .strip_suffix(']')
@@ -286,7 +318,14 @@ fn builtin_unset(
 }
 
 fn builtin_alias(args: &[String], aliases: &mut HashMap<String, String>) -> i32 {
-    if args.len() == 1 {
+    let mut print_all = args.len() == 1;
+    let mut i = 1;
+    if args.get(1).map(|s| s.as_str()) == Some("-p") {
+        print_all = true;
+        i = 2;
+    }
+
+    if print_all && i >= args.len() {
         let mut keys: Vec<&String> = aliases.keys().collect();
         keys.sort();
 
@@ -301,7 +340,6 @@ fn builtin_alias(args: &[String], aliases: &mut HashMap<String, String>) -> i32 
 
     let mut rc = 0;
 
-    let mut i = 1;
     while i < args.len() {
         let arg = &args[i];
 
@@ -385,11 +423,54 @@ fn builtin_eval(
 }
 
 fn builtin_exec(args: &[String]) -> i32 {
-    if args.len() < 2 {
-        return 0;
-    }
     use std::os::unix::process::CommandExt;
-    let err = std::process::Command::new(&args[1]).args(&args[2..]).exec();
+
+    let mut i = 1usize;
+    let mut argv0: Option<&str> = None;
+    let mut login = false;
+
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            i += 1;
+            break;
+        }
+        match arg {
+            "-a" | "-c" => {
+                let value = match args.get(i + 1) {
+                    Some(v) => v.as_str(),
+                    None => {
+                        eprintln!("exec: {}: option requires an argument", arg);
+                        return 2;
+                    }
+                };
+                if arg == "-a" {
+                    argv0 = Some(value);
+                }
+                i += 2;
+            }
+            "-l" => {
+                login = true;
+                i += 1;
+            }
+            _ if arg.starts_with('-') && arg.len() > 1 => {
+                eprintln!("exec: invalid option: {}", arg);
+                return 2;
+            }
+            _ => break,
+        }
+    }
+
+    let Some(cmd) = args.get(i) else {
+        let _ = login;
+        return 0;
+    };
+    let mut command = std::process::Command::new(cmd);
+    command.args(&args[i + 1..]);
+    if let Some(name) = argv0 {
+        command.arg0(name);
+    }
+    let err = command.exec();
     eprintln!("exec: {}", err);
     1
 }
@@ -780,6 +861,7 @@ fn builtin_mapfile(
     let mut name = "MAPFILE".to_string();
     let mut callback: Option<String> = None;
     let mut quantum = 1usize;
+    let mut input_fd: i32 = 0;
     let mut i = 1usize;
 
     while i < args.len() {
@@ -815,6 +897,7 @@ fn builtin_mapfile(
                             's' => skip = value.parse().unwrap_or(0),
                             'C' => callback = Some(value),
                             'c' => quantum = value.parse().unwrap_or(1).max(1),
+                            'u' => input_fd = value.parse().unwrap_or(0),
                             _ => {}
                         }
                         break;
@@ -833,12 +916,20 @@ fn builtin_mapfile(
     }
 
     let mut lines = Vec::new();
-    let stdin = std::io::stdin();
-    let mut lock = stdin.lock();
+    // Duplicate the descriptor so closing the reader leaves the shell's fd open
+    // (bash's `mapfile -u` does not consume the descriptor).
+    let dup_fd = unsafe { libc::dup(input_fd) };
+    if dup_fd < 0 {
+        eprintln!("mapfile: {}: invalid file descriptor", input_fd);
+        return 1;
+    }
+    let mut reader = std::io::BufReader::new(unsafe {
+        <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(dup_fd)
+    });
     let mut skipped = 0usize;
     loop {
         let mut buf = Vec::new();
-        let read = match std::io::BufRead::read_until(&mut lock, delim, &mut buf) {
+        let read = match std::io::BufRead::read_until(&mut reader, delim, &mut buf) {
             Ok(n) => n,
             Err(_) => break,
         };
@@ -861,19 +952,23 @@ fn builtin_mapfile(
             break;
         }
     }
-    drop(lock);
+    drop(reader);
 
     for (offset, line) in lines.into_iter().enumerate() {
+        vars.set_array_elem(&name, origin + offset, &line);
         if let Some(ref cb) = callback {
-            // With a callback bash invokes the function instead of storing
-            // lines in the array.
-            if offset % quantum == 0 {
+            // Bash invokes the callback after every `quantum` lines, with the
+            // index and text of the last line read in that group.
+            if (offset + 1) % quantum == 0 {
                 if let Some(func) = funcs.get(cb).cloned() {
                     let old_pos = vars.positional.clone();
                     vars.push_local();
                     vars.func_depth += 1;
                     vars.func_names.push(cb.clone());
-                    vars.set_positional(vec![(origin + offset).to_string(), line.clone()]);
+                    vars.set_positional(vec![
+                        (origin + offset).to_string(),
+                        line.clone(),
+                    ]);
                     let _ = execute_command(
                         &func, vars, aliases, funcs, jobs, shell_pgid, false, None,
                     );
@@ -883,9 +978,7 @@ fn builtin_mapfile(
                     vars.pop_local();
                 }
             }
-            continue;
         }
-        vars.set_array_elem(&name, origin + offset, &line);
     }
     if name != "MAPFILE" {
         if vars.get_array(&name).is_some() {
@@ -1034,6 +1127,7 @@ fn builtin_local(args: &[String], vars: &mut ShellVars) -> i32 {
     }
     let mut i = 1usize;
     let mut attrs = String::new();
+    let mut print = false;
     while i < args.len() {
         let arg = &args[i];
         if arg == "--" {
@@ -1041,12 +1135,36 @@ fn builtin_local(args: &[String], vars: &mut ShellVars) -> i32 {
             break;
         }
         if arg.starts_with('-') && arg.len() > 1 {
-            attrs.extend(arg[1..].chars());
+            if arg == "-p" {
+                print = true;
+            } else {
+                attrs.extend(arg[1..].chars());
+            }
             i += 1;
             continue;
         }
         break;
     }
+
+    if print {
+        let frame = vars.local_stack.last().cloned().unwrap_or_default();
+        let names: Vec<String> = if i < args.len() {
+            args[i..].to_vec()
+        } else {
+            let mut keys: Vec<String> = frame.keys().cloned().collect();
+            keys.sort();
+            keys
+        };
+        for name in names {
+            if !frame.contains_key(&name) {
+                eprintln!("sfsh: local: {}: not a local variable", name);
+                return 1;
+            }
+            println!("{}", declare_repr(&name, vars));
+        }
+        return 0;
+    }
+
     for arg in &args[i..] {
         let (name, value) = match arg.split_once('=') {
             Some((k, v)) => (k.to_string(), v.to_string()),
@@ -1582,6 +1700,7 @@ fn is_shell_builtin(name: &str) -> bool {
             | "test"
             | "["
             | "hash"
+            | "enable"
             | "type"
             | "umask"
             | "trap"
@@ -1691,6 +1810,18 @@ pub fn trap_signal_name(sig: i32) -> String {
         .unwrap_or_else(|| sig.to_string())
 }
 
+/// Signal names in `trap -p` output are printed with the SIG prefix, while
+/// pseudo-signals such as ERR keep their plain names.
+fn trap_display_name(key: &str) -> String {
+    match key {
+        "EXIT" | "ERR" | "DEBUG" | "RETURN" | "0" => key.to_string(),
+        _ => parse_signal_spec(key)
+            .and_then(signal_name)
+            .map(|name| format!("SIG{}", name))
+            .unwrap_or_else(|| key.to_string()),
+    }
+}
+
 fn builtin_trap(args: &[String]) -> i32 {
     if args.get(1).map(|s| s.as_str()) == Some("-p") {
         let t = traps().lock().unwrap();
@@ -1698,12 +1829,16 @@ fn builtin_trap(args: &[String]) -> i32 {
             let mut keys: Vec<&String> = t.keys().collect();
             keys.sort();
             for sig in keys {
-                println!("trap -- '{}' {}", t.get(sig).unwrap(), sig);
+                println!(
+                    "trap -- '{}' {}",
+                    t.get(sig).unwrap(),
+                    trap_display_name(sig)
+                );
             }
         } else {
             for sig in &args[2..] {
                 if let Some(cmd) = t.get(sig) {
-                    println!("trap -- '{}' {}", cmd, sig);
+                    println!("trap -- '{}' {}", cmd, trap_display_name(sig));
                 }
             }
         }
@@ -1714,7 +1849,11 @@ fn builtin_trap(args: &[String]) -> i32 {
         let mut keys: Vec<&String> = t.keys().collect();
         keys.sort();
         for sig in keys {
-            println!("trap -- '{}' {}", t.get(sig).unwrap(), sig);
+            println!(
+                "trap -- '{}' {}",
+                t.get(sig).unwrap(),
+                trap_display_name(sig)
+            );
         }
         return 0;
     }
@@ -2890,11 +3029,30 @@ fn builtin_command(
     }
 }
 
-fn builtin_readonly(args: &[String], vars: &mut ShellVars) -> i32 {
+fn builtin_readonly(
+    args: &[String],
+    vars: &mut ShellVars,
+    funcs: &HashMap<String, AstCommand>,
+) -> i32 {
+    if args.iter().any(|a| a == "-f") {
+        let mut rc = 0;
+        for arg in &args[1..] {
+            if arg == "-f" || arg == "-p" {
+                continue;
+            }
+            if !funcs.contains_key(arg) {
+                eprintln!("readonly: {}: not a function", arg);
+                rc = 1;
+            } else {
+                vars.readonly_funcs.insert(arg.clone());
+            }
+        }
+        return rc;
+    }
     if args.iter().any(|a| a == "-a" || a == "-A") {
         let mut decl = vec!["declare".to_string(), "-r".to_string()];
         decl.extend(args.iter().skip(1).cloned());
-        return builtin_declare(&decl, vars);
+        return builtin_declare(&decl, vars, funcs);
     }
     if args.len() == 1 || args.iter().any(|a| a == "-p") {
         let mut names: Vec<&String> = vars.readonly.iter().collect();
@@ -2928,6 +3086,68 @@ fn builtin_readonly(args: &[String], vars: &mut ShellVars) -> i32 {
         }
     }
 
+    rc
+}
+
+fn builtin_names() -> Vec<&'static str> {
+    const EXTRA: &[&str] = &[
+        "alias", "bg", "bind", "break", "builtin", "cd", "caller", "command", "compgen",
+        "complete", "continue", "declare", "dirs", "disown", "echo", "enable", "eval",
+        "exec", "exit", "export", "false", "fg", "getopts", "hash", "help", "jobs", "kill",
+        "let", "local", "popd", "printf", "pushd", "pwd", "read", "readonly", "return",
+        "set", "shift", "shopt", "source", "test", "times", "trap", "true", "type",
+        "typeset", "ulimit", "umask", "unalias", "unset", "wait",
+    ];
+    let mut names: Vec<&'static str> = EXTRA.to_vec();
+    names.sort_unstable();
+    names.dedup();
+    names
+}
+
+fn builtin_enable(args: &[String]) -> i32 {
+    let mut disable = false;
+    let mut all = false;
+    let mut names: Vec<&str> = Vec::new();
+    for arg in &args[1..] {
+        match arg.as_str() {
+            "-n" => disable = true,
+            "-a" | "-p" => all = true,
+            "--" => {}
+            _ if arg.starts_with('-') && arg.len() > 1 => {
+                eprintln!("enable: invalid option: {}", arg);
+                return 2;
+            }
+            _ => names.push(arg),
+        }
+    }
+
+    if names.is_empty() {
+        for name in builtin_names() {
+            let off = disabled_builtins().lock().unwrap().contains(name);
+            if all || !off {
+                if off {
+                    println!("enable -n {}", name);
+                } else {
+                    println!("enable {}", name);
+                }
+            }
+        }
+        return 0;
+    }
+
+    let mut rc = 0;
+    for name in names {
+        if !is_shell_builtin(name) {
+            eprintln!("enable: {}: not a shell builtin", name);
+            rc = 1;
+            continue;
+        }
+        if disable {
+            disabled_builtins().lock().unwrap().insert(name.to_string());
+        } else {
+            disabled_builtins().lock().unwrap().remove(name);
+        }
+    }
     rc
 }
 
@@ -3216,10 +3436,155 @@ fn declare_repr(name: &str, vars: &ShellVars) -> String {
     }
 }
 
-fn builtin_declare(args: &[String], vars: &mut ShellVars) -> i32 {
+fn format_word(w: &crate::sfsh::ast::Word) -> String {
+    use crate::sfsh::ast::WordPart;
+    let mut out = String::new();
+    for part in &w.0 {
+        match part {
+            WordPart::Lit(s) | WordPart::SQuote(s) => out.push_str(s),
+            WordPart::DQuote(parts) => {
+                out.push('"');
+                for p in parts {
+                    out.push_str(&format_word(&crate::sfsh::ast::Word(vec![p.clone()])));
+                }
+                out.push('"');
+            }
+            WordPart::Tilde(s) => {
+                out.push('~');
+                out.push_str(s);
+            }
+            WordPart::Param(name, _) => {
+                out.push('$');
+                if name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                    out.push_str(name);
+                } else {
+                    out.push('{');
+                    out.push_str(name);
+                    out.push('}');
+                }
+            }
+            WordPart::Cmd(cmd) => {
+                out.push_str("$(");
+                out.push_str(cmd);
+                out.push(')');
+            }
+            WordPart::Arith(expr) => {
+                out.push_str("$((");
+                out.push_str(expr);
+                out.push_str("))");
+            }
+            WordPart::ProcSubIn(cmd) => {
+                out.push_str("<(");
+                out.push_str(cmd);
+                out.push(')');
+            }
+            WordPart::ProcSubOut(cmd) => {
+                out.push_str(">(");
+                out.push_str(cmd);
+                out.push(')');
+            }
+        }
+    }
+    out
+}
+
+/// Render a function definition in roughly the form used by `declare -f`.
+/// The AST does not keep the original source text, so this is a best-effort
+/// pretty printer rather than a byte-for-byte copy of the input.
+fn format_function(name: &str, body: &AstCommand) -> String {
+    use crate::sfsh::ast::Command;
+    let body = match body {
+        Command::Brace(inner) => inner.as_ref(),
+        other => other,
+    };
+    let inner = format_command_source(body, 1);
+    format!("{} () \n{{ \n{}\n}}", name, inner)
+}
+
+fn format_command_source(cmd: &AstCommand, depth: usize) -> String {
+    use crate::sfsh::ast::{Assignment, Command};
+    let pad = "    ".repeat(depth);
+    match cmd {
+        Command::Empty => String::new(),
+        Command::Simple(assignments, words, _redirs) => {
+            let mut parts: Vec<String> = assignments
+                .iter()
+                .map(|a| match a {
+                    Assignment::Scalar(n, w) => format!("{}={}", n, format_word(w)),
+                    Assignment::ScalarAppend(n, w) => format!("{}+={}", n, format_word(w)),
+                    Assignment::Array(n, ws) => format!(
+                        "{}=({})",
+                        n,
+                        ws.iter()
+                            .map(format_word)
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    ),
+                    Assignment::ArrayAppend(n, ws) => format!(
+                        "{}+=({})",
+                        n,
+                        ws.iter()
+                            .map(format_word)
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    ),
+                })
+                .collect();
+            parts.extend(words.iter().map(format_word));
+            format!("{}{}", pad, parts.join(" "))
+        }
+        Command::List(items) => {
+            let mut out = String::new();
+            for (i, (c, op)) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push('\n');
+                }
+                out.push_str(&format_command_source(c, depth));
+                match op.as_deref() {
+                    Some(op @ ("&&" | "||" | "&")) => {
+                        out.push(' ');
+                        out.push_str(op);
+                    }
+                    _ => {}
+                }
+            }
+            out
+        }
+        Command::Brace(body) => format!(
+            "{}{{\n{}\n{}}}",
+            pad,
+            format_command_source(body, depth + 1),
+            pad
+        ),
+        Command::Function(n, body) => format!("{}{}", pad, format_function(n, body)),
+        Command::Subshell(body) => format!(
+            "{}(\n{}\n{})",
+            pad,
+            format_command_source(body, depth + 1),
+            pad
+        ),
+        Command::Pipeline(cmds) => {
+            let parts: Vec<String> = cmds
+                .iter()
+                .map(|c| format_command_source(c, 0))
+                .collect();
+            format!("{}{}", pad, parts.join(" | "))
+        }
+        Command::Cond(_) => format!("{}[[ ... ]]", pad),
+        Command::If(..) | Command::For(..) | Command::Select(..) | Command::CFor(..)
+        | Command::While(..) | Command::Until(..) | Command::Case(..) | Command::Coproc(..)
+        | Command::Redirect(..) | Command::Not(_) => {
+            format!("{}# compound command", pad)
+        }
+    }
+}
+
+fn builtin_declare(args: &[String], vars: &mut ShellVars, funcs: &HashMap<String, AstCommand>) -> i32 {
     let mut i = 1usize;
     let mut enabled = true;
     let mut print = false;
+    let mut list_funcs = false;
+    let mut print_funcs = false;
     let mut attrs: Vec<char> = Vec::new();
     let mut remove_attrs: Vec<char> = Vec::new();
 
@@ -3234,6 +3599,8 @@ fn builtin_declare(args: &[String], vars: &mut ShellVars) -> i32 {
             for c in flags.chars() {
                 match c {
                     'p' => print = true,
+                    'F' => list_funcs = true,
+                    'f' => print_funcs = true,
                     'g' => {}
                     other => {
                         if !attrs.contains(&other) {
@@ -3252,6 +3619,34 @@ fn builtin_declare(args: &[String], vars: &mut ShellVars) -> i32 {
             continue;
         }
         break;
+    }
+
+    if list_funcs || print_funcs {
+        let explicit = i < args.len();
+        let names: Vec<String> = if explicit {
+            args[i..].to_vec()
+        } else {
+            let mut keys: Vec<String> = funcs.keys().cloned().collect();
+            keys.sort();
+            keys
+        };
+        let mut rc = 0;
+        for name in names {
+            let Some(body) = funcs.get(&name) else {
+                eprintln!("declare: {}: not a function", name);
+                rc = 1;
+                continue;
+            };
+            if print_funcs && !list_funcs {
+                println!("{}", format_function(&name, body));
+            } else if explicit {
+                println!("{}", name);
+            } else {
+                let ro = if vars.readonly_funcs.contains(&name) { "r" } else { "" };
+                println!("declare -f{} {}", ro, name);
+            }
+        }
+        return rc;
     }
 
     if !enabled {
