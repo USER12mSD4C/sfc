@@ -36,6 +36,8 @@ struct Options {
     verbose: bool,
     target_dir: Option<PathBuf>,
     no_target_dir: bool,
+    backup: bool,
+    backup_suffix: String,
     sources: Vec<PathBuf>,
 }
 
@@ -48,6 +50,8 @@ fn parse_args() -> Result<Options, String> {
         verbose: false,
         target_dir: None,
         no_target_dir: false,
+        backup: false,
+        backup_suffix: "~".to_string(),
         sources: Vec::new(),
     };
 
@@ -84,6 +88,27 @@ fn parse_args() -> Result<Options, String> {
                 ));
                 continue;
             }
+            if arg == "--backup" || arg.starts_with("--backup=") {
+                opts.backup = true;
+                if let Some(value) = arg.strip_prefix("--backup=") {
+                    if !value.is_empty() {
+                        opts.backup_suffix = value.to_string();
+                    }
+                }
+                continue;
+            }
+            if let Some(value) = arg.strip_prefix("--suffix=") {
+                opts.backup_suffix = value.to_string();
+                continue;
+            }
+            if arg.starts_with("-S") && arg.len() > 2 {
+                opts.backup_suffix = arg[2..].to_string();
+                continue;
+            }
+            if arg == "-S" {
+                opts.backup_suffix = args.next().ok_or("-S requires argument")?;
+                continue;
+            }
 
             for c in arg.chars().skip(1) {
                 match c {
@@ -103,6 +128,7 @@ fn parse_args() -> Result<Options, String> {
                         opts.interactive = false;
                     }
                     'u' => opts.update = true,
+                    'b' => opts.backup = true,
                     'v' => opts.verbose = true,
                     'T' => opts.no_target_dir = true,
                     _ => return Err(format!("invalid option -- '{}'", c)),
@@ -117,6 +143,23 @@ fn parse_args() -> Result<Options, String> {
         return Err("missing file operand".into());
     }
     Ok(opts)
+}
+
+fn backup_dest(dest: &Path, opts: &Options) -> io::Result<()> {
+    if !opts.backup || fs::symlink_metadata(dest).is_err() {
+        return Ok(());
+    }
+    let mut backup = dest.as_os_str().to_os_string();
+    backup.push(&opts.backup_suffix);
+    let backup = PathBuf::from(backup);
+    if fs::symlink_metadata(&backup).is_ok() {
+        let _ = if backup.is_dir() {
+            fs::remove_dir_all(&backup)
+        } else {
+            fs::remove_file(&backup)
+        };
+    }
+    fs::rename(dest, backup)
 }
 
 fn renameat2_noreplace(src: &Path, dest: &Path) -> io::Result<()> {
@@ -209,6 +252,18 @@ fn main() -> ExitCode {
             dest.clone()
         };
 
+        if let (Ok(sm), Ok(dm)) = (fs::symlink_metadata(src), fs::symlink_metadata(&final_dest)) {
+            if sm.dev() == dm.dev() && sm.ino() == dm.ino() {
+                eprintln!(
+                    "mv: '{}' and '{}' are the same file",
+                    src.display(),
+                    final_dest.display()
+                );
+                had_error = true;
+                continue;
+            }
+        }
+
         if let Ok(dest_meta) = fs::symlink_metadata(&final_dest) {
             if opts.no_clobber {
                 continue;
@@ -228,6 +283,16 @@ fn main() -> ExitCode {
                     continue;
                 }
             }
+        }
+
+        if let Err(e) = backup_dest(&final_dest, &opts) {
+            eprintln!(
+                "mv: cannot back up '{}': {}",
+                final_dest.display(),
+                e
+            );
+            had_error = true;
+            continue;
         }
 
         let res = if opts.no_clobber {
