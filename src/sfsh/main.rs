@@ -1,6 +1,6 @@
 use crate::sfsh::ast::Command as AstCommand;
 use crate::sfsh::builtin::run_builtin;
-use crate::sfsh::exec::{execute_script, shell_exit, ExecResult};
+use crate::sfsh::exec::{execute_script, run_exit_trap_once, shell_exit, ExecResult};
 use crate::sfsh::job::JobTable;
 use crate::sfsh::signal::{drain_signal_pipe, setup_signals};
 use crate::sfsh::vars::ShellVars;
@@ -20,6 +20,18 @@ static SIGHUP_RECEIVED: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn handle_sighup(_sig: libc::c_int) {
     SIGHUP_RECEIVED.store(true, Ordering::SeqCst);
+}
+
+fn exit_shell(
+    code: i32,
+    vars: &mut ShellVars,
+    aliases: &mut HashMap<String, String>,
+    funcs: &mut HashMap<String, AstCommand>,
+    jobs: &mut JobTable,
+    shell_pgid: i32,
+) -> ! {
+    run_exit_trap_once(vars, aliases, funcs, jobs, shell_pgid);
+    shell_exit(code)
 }
 
 struct SFHelper {
@@ -1375,7 +1387,14 @@ pub fn sfsh_main() -> Result<(), ReadlineError> {
                 ExecResult::Value(v) | ExecResult::Return(v) | ExecResult::Exit(v) => v,
                 _ => 0,
             };
-            shell_exit(code);
+            exit_shell(
+                code,
+                &mut vars,
+                &mut aliases,
+                &mut funcs,
+                &mut jobs,
+                shell_pgid,
+            );
         }
         _ => {}
     }
@@ -1438,7 +1457,14 @@ pub fn sfsh_main() -> Result<(), ReadlineError> {
             shell_pgid,
         );
 
-        shell_exit(code);
+        exit_shell(
+            code,
+            &mut vars,
+            &mut aliases,
+            &mut funcs,
+            &mut jobs,
+            shell_pgid,
+        );
     }
 
     if let Some(script) = cli.script {
@@ -1468,7 +1494,14 @@ pub fn sfsh_main() -> Result<(), ReadlineError> {
             shell_pgid,
         );
 
-        shell_exit(code);
+        exit_shell(
+            code,
+            &mut vars,
+            &mut aliases,
+            &mut funcs,
+            &mut jobs,
+            shell_pgid,
+        );
     }
 
     if cli.use_stdin {
@@ -1487,7 +1520,14 @@ pub fn sfsh_main() -> Result<(), ReadlineError> {
             shell_pgid,
         );
 
-        shell_exit(code);
+        exit_shell(
+            code,
+            &mut vars,
+            &mut aliases,
+            &mut funcs,
+            &mut jobs,
+            shell_pgid,
+        );
     }
 
     let is_interactive = std::io::stdin().is_terminal();
@@ -1505,7 +1545,14 @@ pub fn sfsh_main() -> Result<(), ReadlineError> {
             shell_pgid,
         );
 
-        shell_exit(code);
+        exit_shell(
+            code,
+            &mut vars,
+            &mut aliases,
+            &mut funcs,
+            &mut jobs,
+            shell_pgid,
+        );
     }
 
     if let Some(ref rcfile) = cli.rcfile {
@@ -1632,6 +1679,8 @@ pub fn sfsh_main() -> Result<(), ReadlineError> {
             }
         }
     }
+
+    run_exit_trap_once(&mut vars, &mut aliases, &mut funcs, &mut jobs, shell_pgid);
 
     for (_, job) in &jobs.jobs {
         unsafe {

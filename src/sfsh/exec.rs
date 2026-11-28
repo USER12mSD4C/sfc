@@ -12,6 +12,7 @@ use std::fs::{File, OpenOptions};
 use std::io::Read;
 use std::os::unix::io::{FromRawFd, IntoRawFd, RawFd};
 use std::os::unix::process::CommandExt;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExecResult {
@@ -125,6 +126,24 @@ pub fn shell_exit(code: i32) -> ! {
     std::process::exit(code);
 }
 
+static EXIT_TRAP_DONE: AtomicBool = AtomicBool::new(false);
+
+/// Run an EXIT trap once per shell process (forked children get their own flag).
+pub fn run_exit_trap_once(
+    vars: &mut ShellVars,
+    aliases: &mut HashMap<String, String>,
+    funcs: &mut HashMap<String, AstCommand>,
+    jobs: &mut JobTable,
+    shell_pgid: i32,
+) {
+    if EXIT_TRAP_DONE.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    if let Some(cmd) = crate::sfsh::builtin::get_trap_command("EXIT") {
+        let _ = execute_script(&cmd, vars, aliases, funcs, jobs, shell_pgid);
+    }
+}
+
 struct SavedFd {
     target: RawFd,
     saved: RawFd,
@@ -203,9 +222,19 @@ pub fn execute_script(
         return 2;
     }
 
-    match execute_command(&ast, vars, aliases, funcs, jobs, shell_pgid, false, None) {
+    let result = execute_command(&ast, vars, aliases, funcs, jobs, shell_pgid, false, None);
+    if vars.nounset_error {
+        vars.nounset_error = false;
+        run_exit_trap_once(vars, aliases, funcs, jobs, shell_pgid);
+        shell_exit(1);
+    }
+
+    match result {
         ExecResult::Value(v) | ExecResult::Return(v) => v,
-        ExecResult::Exit(v) => shell_exit(v),
+        ExecResult::Exit(v) => {
+            run_exit_trap_once(vars, aliases, funcs, jobs, shell_pgid);
+            shell_exit(v)
+        }
         ExecResult::Break => {
             eprintln!("sfsh: break: only meaningful in a loop");
             1
@@ -620,6 +649,9 @@ fn execute_simple_inner(
     for w in words {
         expanded.extend(expand_word(w, vars, aliases, funcs));
     }
+    if vars.nounset_error {
+        return ExecResult::Exit(1);
+    }
 
     if expanded.is_empty() {
         let saved = save_fds(redirs);
@@ -817,7 +849,9 @@ fn execute_simple_inner(
             if background {
                 let cmd_str = args.join(" ");
                 let id = jobs.add(pgid, vec![child], cmd_str);
-                println!("[{}] {}", id, child.as_raw());
+                if is_interactive() {
+                    println!("[{}] {}", id, child.as_raw());
+                }
                 vars.last_bg_pid = child.as_raw() as u32;
                 return ExecResult::Value(0);
             }
@@ -1084,7 +1118,9 @@ fn execute_pipeline(
     let pgid = pgid.unwrap();
     if background {
         let id = jobs.add(pgid, children.clone(), "pipeline".to_string());
-        println!("[{}] {}", id, pgid.as_raw());
+        if is_interactive() {
+            println!("[{}] {}", id, pgid.as_raw());
+        }
         vars.last_bg_pid = pgid.as_raw() as u32;
         return ExecResult::Value(0);
     }
