@@ -1,8 +1,10 @@
 use sfc::regex::{Mode, Regex};
 use std::collections::HashMap;
 use std::env;
+use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -40,7 +42,9 @@ enum Pred {
     Printf(String),
     Fprint(PathBuf, bool),
     Fprintf(PathBuf, String),
+    Fls(PathBuf),
     Ls,
+    Access(u32),
     Exec(Vec<String>),
     Delete,
     Quit,
@@ -65,6 +69,7 @@ fn has_action(e: &Expr) -> bool {
             | Pred::Printf(_)
             | Pred::Fprint(_, _)
             | Pred::Fprintf(_, _)
+            | Pred::Fls(_)
             | Pred::Exec(_)
             | Pred::Delete
             | Pred::Quit
@@ -402,6 +407,9 @@ impl ExprParser {
             }
             "-nouser" => Pred::NoUser,
             "-nogroup" => Pred::NoGroup,
+            "-readable" => Pred::Access(libc::R_OK as u32),
+            "-writable" => Pred::Access(libc::W_OK as u32),
+            "-executable" => Pred::Access(libc::X_OK as u32),
             "-prune" => Pred::Prune,
             "-print" => Pred::Print(false),
             "-print0" => Pred::Print(true),
@@ -444,7 +452,8 @@ impl ExprParser {
             }
             "-noleaf" | "-xdev" | "-mount" | "-follow" | "-nowarn" | "-daystart" => Pred::Noop,
             "-ls" => Pred::Ls,
-            "-fls" | "-ok" | "-okdir" => {
+            "-fls" => Pred::Fls(self.output_file(&flag)),
+            "-ok" | "-okdir" => {
                 let _ = self.need_arg(&flag);
                 Pred::Noop
             }
@@ -1094,6 +1103,96 @@ fn time_age_matches(stamp: Option<(i64, u32)>, now: (i64, u32), minutes: bool, s
     }
 }
 
+/// -readable/-writable/-executable use the effective credentials, just like
+/// GNU find's euidaccess-based checks.  faccessat with AT_EACCESS is the direct
+/// equivalent; the fallback handles platforms without that flag.
+fn access_mode(path: &Path, mode: u32) -> bool {
+    if let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) {
+        let rc = unsafe {
+            libc::faccessat(
+                libc::AT_FDCWD,
+                cpath.as_ptr(),
+                mode as libc::c_int,
+                libc::AT_EACCESS,
+            )
+        };
+        if rc == 0 {
+            return true;
+        }
+        let err = io::Error::last_os_error().raw_os_error();
+        if !matches!(err, Some(libc::ENOSYS) | Some(libc::EINVAL) | Some(libc::EOPNOTSUPP)) {
+            return false;
+        }
+    }
+    access_mode_fallback(path, mode)
+}
+
+fn in_supplementary_groups(gid: u32) -> bool {
+    unsafe {
+        let count = libc::getgroups(0, std::ptr::null_mut());
+        if count <= 0 {
+            return false;
+        }
+        let mut groups = vec![0 as libc::gid_t; count as usize];
+        let n = libc::getgroups(count, groups.as_mut_ptr());
+        groups[..n.max(0) as usize].contains(&gid)
+    }
+}
+
+fn access_mode_fallback(path: &Path, mode: u32) -> bool {
+    let Ok(m) = fs::metadata(path) else { return false };
+    let bits = m.permissions().mode();
+    let want_r = mode & libc::R_OK as u32 != 0;
+    let want_w = mode & libc::W_OK as u32 != 0;
+    let want_x = mode & libc::X_OK as u32 != 0;
+    let euid = unsafe { libc::geteuid() };
+    if euid == 0 {
+        // Root can read and write regardless of the mode bits, but needs at
+        // least one execute bit to execute a file.
+        return !want_x || bits & 0o111 != 0;
+    }
+    let class_bits = if m.uid() == euid {
+        (bits >> 6) & 0o7
+    } else if m.gid() == unsafe { libc::getegid() } || in_supplementary_groups(m.gid()) {
+        (bits >> 3) & 0o7
+    } else {
+        bits & 0o7
+    };
+    (!want_r || class_bits & 0o4 != 0)
+        && (!want_w || class_bits & 0o2 != 0)
+        && (!want_x || class_bits & 0o1 != 0)
+}
+
+fn ls_line(path: &Path, meta: Option<&fs::Metadata>) -> Option<String> {
+    let m = meta?;
+    let secs = stat_time(m, 'm').map(|s| s.0).unwrap_or(0);
+    let user = passwd_name("/etc/passwd", m.uid()).unwrap_or_else(|| m.uid().to_string());
+    let group = passwd_name("/etc/group", m.gid()).unwrap_or_else(|| m.gid().to_string());
+    let link = if m.file_type().is_symlink() {
+        fs::read_link(path)
+            .map(|t| format!(" -> {}", t.to_string_lossy()))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    Some(format!(
+        " {:8} {:6} {} {:3} {:<8} {:<8} {:8} {} {} {}:{} {}{}\n",
+        m.ino(),
+        m.blocks() / 2,
+        mode_string(m),
+        m.nlink(),
+        user,
+        group,
+        m.len(),
+        strftime_field(secs, 'b'),
+        strftime_field(secs, 'e'),
+        strftime_field(secs, 'H'),
+        strftime_field(secs, 'M'),
+        path.to_string_lossy(),
+        link,
+    ))
+}
+
 fn eval_pred(p: &Pred, ctx: &mut Ctx) -> bool {
     let meta = fs::symlink_metadata(&ctx.path).ok();
     match p {
@@ -1207,7 +1306,7 @@ fn eval_pred(p: &Pred, ctx: &mut Ctx) -> bool {
             true
         }
         Pred::Printf(fmt) => {
-            let text = format_printf(fmt, &ctx.path, &ctx.root, meta.as_ref());
+            let text = format_printf(fmt, &ctx.path, &ctx.root, ctx.depth, meta.as_ref());
             let _ = ctx.out.write_all(text.as_bytes());
             true
         }
@@ -1220,44 +1319,27 @@ fn eval_pred(p: &Pred, ctx: &mut Ctx) -> bool {
             true
         }
         Pred::Fprintf(file, fmt) => {
-            let text = format_printf(fmt, &ctx.path, &ctx.root, meta.as_ref());
+            let text = format_printf(fmt, &ctx.path, &ctx.root, ctx.depth, meta.as_ref());
             if let Some(out) = ctx.output_file(file) {
                 let _ = out.write_all(text.as_bytes());
             }
             true
         }
         Pred::Ls => {
-            if let Some(m) = &meta {
-                let secs = stat_time(m, 'm').map(|s| s.0).unwrap_or(0);
-                let user = passwd_name("/etc/passwd", m.uid()).unwrap_or_else(|| m.uid().to_string());
-                let group = passwd_name("/etc/group", m.gid()).unwrap_or_else(|| m.gid().to_string());
-                let link = if m.file_type().is_symlink() {
-                    fs::read_link(&ctx.path)
-                        .map(|t| format!(" -> {}", t.to_string_lossy()))
-                        .unwrap_or_default()
-                } else {
-                    String::new()
-                };
-                let line = format!(
-                    " {:8} {:6} {} {:3} {:<8} {:<8} {:8} {} {} {}:{} {}{}\n",
-                    m.ino(),
-                    m.blocks() / 2,
-                    mode_string(m),
-                    m.nlink(),
-                    user,
-                    group,
-                    m.len(),
-                    strftime_field(secs, 'b'),
-                    strftime_field(secs, 'e'),
-                    strftime_field(secs, 'H'),
-                    strftime_field(secs, 'M'),
-                    ctx.path.to_string_lossy(),
-                    link,
-                );
+            if let Some(line) = ls_line(&ctx.path, meta.as_ref()) {
                 let _ = ctx.out.write_all(line.as_bytes());
             }
             true
         }
+        Pred::Fls(file) => {
+            if let Some(line) = ls_line(&ctx.path, meta.as_ref()) {
+                if let Some(out) = ctx.output_file(file) {
+                    let _ = out.write_all(line.as_bytes());
+                }
+            }
+            true
+        }
+        Pred::Access(mode) => access_mode(&ctx.path, *mode),
         Pred::Exec(parts) => {
             let mut args = Vec::new();
             for part in parts {
@@ -1302,7 +1384,7 @@ fn passwd_id(file: &str, name: &str) -> Option<u32> {
     None
 }
 
-fn format_printf(fmt: &str, path: &Path, root: &Path, meta: Option<&fs::Metadata>) -> String {
+fn format_printf(fmt: &str, path: &Path, root: &Path, depth: i32, meta: Option<&fs::Metadata>) -> String {
     let text = path.to_string_lossy();
     let rel = path
         .strip_prefix(root)
@@ -1400,7 +1482,7 @@ fn format_printf(fmt: &str, path: &Path, root: &Path, meta: Option<&fs::Metadata
                     c => format!("%{spec}{c}"),
                 }
             }
-            'd' => parent.clone(),
+            'd' => depth.to_string(),
             '\n' => "\n".to_string(),
             '\t' => "\t".to_string(),
             '\\' => "\\".to_string(),
@@ -1454,6 +1536,7 @@ fn visit(path: &Path, depth: i32, opts: &Options, ctx: &mut Ctx) {
     if is_dir && !ctx.prune {
         walk_dir(path, depth, opts, ctx);
         ctx.path = path.to_path_buf();
+        ctx.depth = depth;
         ctx.prune = false;
     }
     if opts.depth_first {

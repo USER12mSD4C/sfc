@@ -22,6 +22,8 @@ const HELP: &str = "Usage: sed [OPTION]... {script} [input-file]...\n\
 #[derive(Clone)]
 enum Address {
     Line(usize),
+    /// GNU's `0,/re/` starts the range before the first input line.
+    Zero,
     Last,
     Regex(Regex),
     /// `//`: reuse the most recent regular expression.
@@ -47,6 +49,8 @@ enum Command {
         repl: String,
         global: bool,
         print: bool,
+        /// `s///e`: execute the substituted pattern space as a command.
+        exec: bool,
         nth: usize,
         /// An empty pattern `//` reuses the most recent regular expression.
         reuse_last: bool,
@@ -359,6 +363,10 @@ fn split_script(script: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut start = 0;
     let mut i = 0;
+    // Once the delimiters of an `s`/`y` command have been skipped, flags
+    // (e.g. `e` or `g`) must not be mistaken for the start of another
+    // delimited command and swallow a following `;`.
+    let mut skipped_sy = false;
     while i < bytes.len() {
         match bytes[i] {
             b'\\' => i += 2,
@@ -370,6 +378,7 @@ fn split_script(script: &str) -> Vec<String> {
                     out.push(part.trim().to_string());
                 }
                 start = i + 1;
+                skipped_sy = false;
                 i += 1;
             }
             b'\n' | b';' | b'}' => {
@@ -381,13 +390,17 @@ fn split_script(script: &str) -> Vec<String> {
                     out.push("}".to_string());
                 }
                 start = i + 1;
+                skipped_sy = false;
                 i += 1;
             }
             _ => {
                 let fields = match leading_command(&bytes[start..i]) {
                     // `s/pat/repl/flags` and `y/src/dst/` each have two
                     // more delimiters after the opening one.
-                    Some(b's') | Some(b'y') => 2,
+                    Some(b's') | Some(b'y') if !skipped_sy => {
+                        skipped_sy = true;
+                        2
+                    }
                     // A regex address (including the second half of a
                     // range) has one closing delimiter.
                     None if bytes[i] == b'/' => 1,
@@ -557,6 +570,15 @@ fn parse_instruction(raw: &str, mode: Mode) -> Result<Instruction, String> {
             pos += j;
         }
     }
+    if matches!(start_addr, Some(Address::Line(0))) {
+        // `0` is only valid as the start of a range ending in a regexp: it
+        // denotes a virtual line before the first input line.
+        if matches!(end_addr, Some(Address::Regex(_)) | Some(Address::Reuse)) {
+            start_addr = Some(Address::Zero);
+        } else {
+            return Err("invalid usage of line address 0".to_string());
+        }
+    }
     while bytes.get(pos) == Some(&b';') || bytes.get(pos) == Some(&b' ') {
         pos += 1;
     }
@@ -599,12 +621,14 @@ fn parse_instruction(raw: &str, mode: Mode) -> Result<Instruction, String> {
             let re = Regex::new(pat, mode).map_err(|e| format!("invalid regex: {e}"))?;
             let mut global = false;
             let mut print = false;
+            let mut exec = false;
             let mut nth = 0usize;
             let mut fchars = flags.chars();
             while let Some(f) = fchars.next() {
                 match f {
                     'g' => global = true,
                     'p' => print = true,
+                    'e' => exec = true,
                     'i' | 'I' => {} // handled by mode at compile time in practice
                     '1'..='9' => nth = f as usize - '0' as usize,
                     _ => {}
@@ -615,6 +639,7 @@ fn parse_instruction(raw: &str, mode: Mode) -> Result<Instruction, String> {
                 repl: repl.to_string(),
                 global,
                 print,
+                exec,
                 nth,
                 reuse_last: pat.is_empty(),
             }
@@ -723,6 +748,9 @@ fn address_matches(
 ) -> Result<bool, String> {
     Ok(match addr {
         Address::Line(n) => line == *n,
+        // The virtual line before the first input line is handled explicitly
+        // by the range logic in `run_script`.
+        Address::Zero => false,
         Address::Last => line == last,
         Address::Regex(re) => re.is_match(text),
         Address::Reuse => {
@@ -864,17 +892,25 @@ fn run_script(
                     range_final = end_hit;
                     true
                 } else {
-                    let start_hit = match address_matches(start, state.line, &state.pattern, last, &state.last_re) {
-                        Ok(v) => v,
-                        Err(e) => {
-                            eprintln!("sed: {e}");
-                            state.exit_code = 1;
-                            state.quit = true;
-                            return Ok(());
-                        }
-                    };
+                    let zero_start = matches!(start, Address::Zero);
+                    let start_hit = (zero_start && state.line == 1)
+                        || match address_matches(start, state.line, &state.pattern, last, &state.last_re) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                eprintln!("sed: {e}");
+                                state.exit_code = 1;
+                                state.quit = true;
+                                return Ok(());
+                            }
+                        };
                     if start_hit {
-                        inst.range_start_line = Some(state.line);
+                        // A `0,/re/` range begins before the first line, so
+                        // its end address is tested against that line too.
+                        inst.range_start_line = Some(if zero_start {
+                            state.line.saturating_sub(1)
+                        } else {
+                            state.line
+                        });
                         let end_hit = match range_end_matches(
                             end,
                             state.line,
@@ -917,7 +953,7 @@ fn run_script(
         }
         if run {
             match inst.cmd.clone() {
-                Command::Substitute { re, repl, global, print, nth, reuse_last } => {
+                Command::Substitute { re, repl, global, print, exec, nth, reuse_last } => {
                     let re = if reuse_last {
                         state.last_re.clone().unwrap_or(re)
                     } else {
@@ -961,6 +997,29 @@ fn run_script(
                         result.push_str(&text[from.min(text.len())..]);
                         state.pattern = result;
                         state.substituted = true;
+                        if exec {
+                            // GNU builds the command from the fully
+                            // substituted pattern space, then replaces that
+                            // whole pattern space with the command's stdout
+                            // (minus one trailing newline).
+                            let cmd = state.pattern.clone();
+                            match std::process::Command::new("sfsh").arg("-c").arg(&cmd).output() {
+                                Ok(output) => {
+                                    if !output.stderr.is_empty() {
+                                        io::stderr().write_all(&output.stderr).ok();
+                                    }
+                                    let mut stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+                                    if stdout.ends_with('\n') {
+                                        stdout.pop();
+                                    }
+                                    state.pattern = stdout;
+                                }
+                                Err(e) => {
+                                    eprintln!("sed: {e}");
+                                    state.exit_code = 1;
+                                }
+                            }
+                        }
                         if print {
                             write_line(out, &state.pattern, delim)?;
                         }
