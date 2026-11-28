@@ -10,7 +10,7 @@ rustPlatform.buildRustPackage {
     lockFile = ./Cargo.lock;
   };
 
-  doCheck = false;
+  doCheck = true;
 
   postInstall = ''
     ln -sf ls $out/bin/dir

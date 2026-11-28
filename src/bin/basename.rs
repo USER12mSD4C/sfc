@@ -86,7 +86,7 @@ fn main() -> ExitCode {
             multiple = true;
         } else if let Some(value) = s.strip_prefix("--suffix=") {
             suffix = Some(value.to_string());
-        } else if s == "--suffix" || s == "-s" {
+        } else if s == "--suffix" {
             match take_value("", &args, &mut i) {
                 Some(value) => suffix = Some(value),
                 None => {
@@ -94,9 +94,34 @@ fn main() -> ExitCode {
                     return ExitCode::from(1);
                 }
             }
-        } else if let Some(value) = s.strip_prefix("-s") {
-            if !value.is_empty() {
-                suffix = Some(value.to_string());
+        } else if s.starts_with('-') && !s.starts_with("--") && s.len() > 1 {
+            // Short options may be bundled: -a, -sSUFFIX, -asSUFFIX, -sa.
+            let cluster = &s[1..];
+            let mut chars = cluster.char_indices().peekable();
+            while let Some((idx, flag)) = chars.next() {
+                match flag {
+                    'a' => multiple = true,
+                    's' => {
+                        let attached = &cluster[idx + flag.len_utf8()..];
+                        let value = if attached.is_empty() {
+                            match take_value("", &args, &mut i) {
+                                Some(value) => value,
+                                None => {
+                                    eprintln!("basename: option '-s' requires an argument");
+                                    return ExitCode::from(1);
+                                }
+                            }
+                        } else {
+                            attached.to_string()
+                        };
+                        suffix = Some(value);
+                        break;
+                    }
+                    other => {
+                        eprintln!("basename: invalid option: -{other}");
+                        return ExitCode::from(1);
+                    }
+                }
             }
         } else if s.starts_with('-') && s.len() > 1 {
             eprintln!("basename: invalid option: {s}");

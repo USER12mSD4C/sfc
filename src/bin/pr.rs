@@ -105,19 +105,20 @@ fn format_timestamp() -> String {
 }
 
 fn print_header<W: Write>(out: &mut W, header: &str, page: usize, ts: &str, width: usize) -> io::Result<()> {
-    // GNU-like: 2 blank lines, header line, 2 blank lines (5 lines total header area)
+    // GNU layout: timestamp at left, file name centered, "Page N" at right.
     writeln!(out)?;
     writeln!(out)?;
     let page_str = format!("Page {}", page);
-    // center-ish: "timestamp  header  Page N" - simplify to reasonable layout
-    let mid = format!("{}  {}  {}", ts, header, page_str);
-    if mid.chars().count() <= width {
-        let pad = (width.saturating_sub(mid.chars().count())) / 2;
-        for _ in 0..pad { write!(out, " ")?; }
-        writeln!(out, "{}", mid)?;
-    } else {
-        writeln!(out, "{}", mid)?;
-    }
+    let used = ts.chars().count() + page_str.chars().count();
+    let space = width.saturating_sub(used);
+    let hlen = header.chars().count();
+    let left_pad = space.saturating_sub(hlen) / 2;
+    let right_pad = space.saturating_sub(hlen + left_pad);
+    write!(out, "{}", ts)?;
+    for _ in 0..left_pad { write!(out, " ")?; }
+    write!(out, "{}", header)?;
+    for _ in 0..right_pad { write!(out, " ")?; }
+    writeln!(out, "{}", page_str)?;
     writeln!(out)?;
     writeln!(out)?;
     Ok(())
@@ -165,7 +166,6 @@ fn process_file<R: BufRead, W: Write>(mut reader: R, out: &mut W, opts: &Options
         if line_on_page >= page_len {
             if !opts.omit_header {
                 print_trailer(out, 0, 5)?; // trailer area: 5 blank lines
-                write!(out, "\x0c")?; // form feed
             }
             page += 1;
             line_on_page = 0;
@@ -177,7 +177,6 @@ fn process_file<R: BufRead, W: Write>(mut reader: R, out: &mut W, opts: &Options
         // fill rest of page + trailer
         print_trailer(out, line_on_page, page_len)?;
         print_trailer(out, 0, 5)?;
-        write!(out, "\x0c")?;
     }
 
     Ok(())

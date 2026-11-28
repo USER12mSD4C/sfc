@@ -61,6 +61,27 @@ fn get_uid(name: &OsStr) -> Option<u32> {
     }
 }
 
+fn get_user_gid(name: &OsStr) -> Option<u32> {
+    let c_name = CString::new(name.as_encoded_bytes()).ok()?;
+    unsafe {
+        let mut pwd: libc::passwd = std::mem::zeroed();
+        let mut buf = [0i8; 2048];
+        let mut result: *mut libc::passwd = std::ptr::null_mut();
+        let ret = libc::getpwnam_r(
+            c_name.as_ptr(),
+            &mut pwd,
+            buf.as_mut_ptr(),
+            buf.len(),
+            &mut result,
+        );
+        if ret == 0 && !result.is_null() {
+            Some((*result).pw_gid)
+        } else {
+            None
+        }
+    }
+}
+
 fn get_gid(name: &OsStr) -> Option<u32> {
     if let Some(s) = name.to_str() {
         if let Ok(gid) = s.parse::<u32>() {
@@ -320,7 +341,8 @@ fn main() -> ExitCode {
                     }
                 }
             } else if target_uid.is_some() {
-                target_gid = Some(unsafe { libc::getgid() });
+                // `user:` implies the user's login group, not the caller's.
+                target_gid = get_user_gid(OsStr::new(owner));
             }
         } else {
             match get_uid(spec_os) {

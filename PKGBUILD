@@ -18,6 +18,11 @@ build() {
     cargo build --release --locked --target-dir target
 }
 
+check() {
+    cd "$srcdir/sfc"
+    cargo test --locked --target-dir target
+}
+
 package() {
     cd "$srcdir/sfc"
 

@@ -1,134 +1,360 @@
 use std::env;
-use std::io;
-use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::ffi::OsString;
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+
+const PSEUDO_FS: &[&str] = &[
+    "proc", "sysfs", "devpts", "cgroup", "cgroup2", "mqueue", "debugfs", "tracefs",
+    "fusectl", "selinuxfs", "binfmt_misc", "fuse.portal", "securityfs", "pstore",
+    "bpf", "configfs", "hugetlbfs", "ramfs", "autofs", "nsfs", "overlay",
+];
+
+#[derive(Clone)]
+struct Mount {
+    source: String,
+    fstype: String,
+    point: String,
+}
+
+struct Config {
+    human: bool,
+    inodes: bool,
+    types: bool,
+    megabytes: bool,
+    all: bool,
+    paths: Vec<OsString>,
+}
+
+fn io_message(e: &io::Error) -> String {
+    if let Some(code) = e.raw_os_error() {
+        unsafe {
+            let ptr = libc::strerror(code);
+            if !ptr.is_null() {
+                return std::ffi::CStr::from_ptr(ptr).to_string_lossy().into_owned();
+            }
+        }
+    }
+    e.to_string()
+}
 
 fn format_size(bytes: u64, human: bool) -> String {
     if !human {
-        return format!("{}", bytes / 1024);
+        return bytes.to_string();
     }
-    let mut size = bytes as f64;
-    let units = ["B", "K", "M", "G", "T", "P"];
-    let mut unit_idx = 0;
-    while size >= 1024.0 && unit_idx < units.len() - 1 {
-        size /= 1024.0;
-        unit_idx += 1;
+    let mut value = bytes as f64;
+    let units = ["", "K", "M", "G", "T", "P", "E"];
+    let mut idx = 0;
+    while value >= 1024.0 && idx < units.len() - 1 {
+        value /= 1024.0;
+        idx += 1;
     }
-    if unit_idx == 0 {
-        format!("{}{}", size as u64, units[unit_idx])
+    if idx == 0 {
+        return bytes.to_string();
+    }
+    let scale = if value < 10.0 { 10.0 } else { 1.0 };
+    let rounded = (value * scale).ceil() / scale;
+    if value < 10.0 {
+        format!("{rounded:.1}{}", units[idx])
     } else {
-        let rounded = size.round();
-        if rounded.fract() == 0.0 {
-            format!("{:.0}{}", rounded, units[unit_idx])
-        } else {
-            format!("{:.1}{}", size, units[unit_idx])
-        }
+        format!("{rounded:.0}{}", units[idx])
     }
 }
 
-fn get_mount_info(path: &str) -> (String, String) {
-    let target_dev = match std::fs::metadata(path) {
-        Ok(m) => m.dev(),
-        Err(_) => return (path.to_string(), path.to_string()),
-    };
+fn unescape_mount(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('x') => {
+                let hex: String = chars.by_ref().take(2).collect();
+                if let Ok(v) = u8::from_str_radix(&hex, 16) {
+                    out.push(v as char);
+                }
+            }
+            Some(other) => out.push(other),
+            None => out.push('\\'),
+        }
+    }
+    out
+}
 
-    if let Ok(mountinfo) = std::fs::read_to_string("/proc/self/mountinfo") {
-        let mut best_mount_point = String::new();
-        let mut best_source = String::new();
-        let mut best_len = 0;
-
-        for line in mountinfo.lines() {
+fn read_mounts() -> Vec<Mount> {
+    let mut mounts = Vec::new();
+    if let Ok(text) = fs::read_to_string("/proc/self/mountinfo") {
+        for line in text.lines() {
             let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() >= 10 {
-                let mount_point = parts[4];
-                let source = parts[9];
-
-                // Выбираем только те точки монтирования, которые являются предками запрошенного пути
-                if Path::new(path).starts_with(mount_point) {
-                    if let Ok(m) = std::fs::metadata(mount_point) {
-                        if m.dev() == target_dev && mount_point.len() > best_len {
-                            best_len = mount_point.len();
-                            best_mount_point = mount_point.to_string();
-                            best_source = source.to_string();
-                        }
-                    }
+            if let Some(sep) = parts.iter().position(|p| *p == "-") {
+                if parts.len() > sep + 2 {
+                    mounts.push(Mount {
+                        source: unescape_mount(parts[sep + 2]),
+                        fstype: unescape_mount(parts[sep + 1]),
+                        point: unescape_mount(parts[4]),
+                    });
                 }
             }
         }
-        if !best_mount_point.is_empty() {
-            return (best_source, best_mount_point);
+    }
+    mounts
+}
+
+fn best_mount<'a>(mounts: &'a [Mount], path: &Path) -> Option<&'a Mount> {
+    let mut best: Option<&Mount> = None;
+    for m in mounts {
+        let point = Path::new(&m.point);
+        if path.starts_with(point) {
+            if best.is_none_or(|b| m.point.len() > b.point.len()) {
+                best = Some(m);
+            }
         }
     }
-    (path.to_string(), path.to_string())
+    best
+}
+
+fn statvfs_at(path: &str) -> Result<libc::statvfs, i32> {
+    let c_path = match std::ffi::CString::new(path.as_bytes()) {
+        Ok(c) => c,
+        Err(_) => return Err(libc::EINVAL),
+    };
+    let mut stats: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c_path.as_ptr(), &mut stats) } < 0 {
+        Err(unsafe { *libc::__errno_location() })
+    } else {
+        Ok(stats)
+    }
+}
+
+fn div_ceil(value: u64, divisor: u64) -> u64 {
+    value / divisor + u64::from(value % divisor != 0)
+}
+
+fn percent(used: u64, avail: u64) -> String {
+    if used + avail == 0 {
+        "-".to_string()
+    } else {
+        // GNU rounds the percentage up.
+        format!("{}%", (used * 100 + used + avail - 1) / (used + avail))
+    }
+}
+
+struct Row {
+    source: String,
+    fstype: String,
+    a: String,
+    b: String,
+    c: String,
+    d: String,
+    point: String,
+}
+
+fn make_row(m: &Mount, cfg: &Config, stats: libc::statvfs) -> Row {
+    let block = stats.f_frsize as u64;
+    if cfg.inodes {
+        let total = stats.f_files as u64;
+        let used = total.saturating_sub(stats.f_ffree as u64);
+        let avail = stats.f_favail as u64;
+        Row {
+            source: m.source.clone(),
+            fstype: m.fstype.clone(),
+            a: total.to_string(),
+            b: used.to_string(),
+            c: avail.to_string(),
+            d: percent(used, avail),
+            point: m.point.clone(),
+        }
+    } else {
+        let total_bytes = stats.f_blocks as u64 * block;
+        let free_bytes = stats.f_bfree as u64 * block;
+        let avail_bytes = stats.f_bavail as u64 * block;
+        let used_bytes = total_bytes.saturating_sub(free_bytes);
+        let pct = percent(used_bytes, avail_bytes);
+        if cfg.human && !cfg.megabytes {
+            Row {
+                source: m.source.clone(),
+                fstype: m.fstype.clone(),
+                a: format_size(total_bytes, true),
+                b: format_size(used_bytes, true),
+                c: format_size(avail_bytes, true),
+                d: pct,
+                point: m.point.clone(),
+            }
+        } else {
+            let divisor = if cfg.megabytes { 1024 * 1024 } else { 1024 };
+            Row {
+                source: m.source.clone(),
+                fstype: m.fstype.clone(),
+                a: div_ceil(total_bytes, divisor).to_string(),
+                b: div_ceil(used_bytes, divisor).to_string(),
+                c: div_ceil(avail_bytes, divisor).to_string(),
+                d: pct,
+                point: m.point.clone(),
+            }
+        }
+    }
+}
+
+fn print_rows(rows: &[Row], cfg: &Config) {
+    let headers = if cfg.inodes {
+        vec!["Filesystem", "Inodes", "IUsed", "IFree", "IUse%", "Mounted on"]
+    } else if cfg.megabytes {
+        vec!["Filesystem", "1M-blocks", "Used", "Available", "Use%", "Mounted on"]
+    } else if cfg.human {
+        vec!["Filesystem", "Size", "Used", "Avail", "Use%", "Mounted on"]
+    } else {
+        vec!["Filesystem", "1K-blocks", "Used", "Available", "Use%", "Mounted on"]
+    };
+
+    let mut w_fs = headers[0].len();
+    let mut w_type = 4;
+    let mut w_a = headers[1].len();
+    let mut w_b = headers[2].len();
+    let mut w_c = headers[3].len();
+    let mut w_d = headers[4].len();
+    for r in rows {
+        w_fs = w_fs.max(r.source.len());
+        w_a = w_a.max(r.a.len());
+        w_b = w_b.max(r.b.len());
+        w_c = w_c.max(r.c.len());
+        w_d = w_d.max(r.d.len());
+        if cfg.types {
+            w_type = w_type.max(r.fstype.len());
+        }
+    }
+    // GNU leaves four padding columns after the widest filesystem/type value.
+    let fs_field = w_fs + 4;
+    let human = cfg.human && !cfg.megabytes && !cfg.inodes;
+    if human {
+        // GNU gives the human Size column at least five columns.
+        w_a = w_a.max(5);
+    }
+    let sep1 = if human || (!cfg.inodes && rows.iter().all(|r| r.a == "0")) { 2 } else { 1 };
+
+    let mut line = format!("{:<fs_field$} ", headers[0]);
+    if cfg.types {
+        line.push_str(&format!("{:<w_type$} ", "Type"));
+    }
+    line.push_str(&format!(
+        "{:>w_a$}{:sep1$}{:>w_b$} {:>w_c$} {:>w_d$} {}",
+        headers[1], "", headers[2], headers[3], headers[4], headers[5]
+    ));
+    println!("{line}");
+
+    for r in rows {
+        let mut line = format!("{:<fs_field$} ", r.source);
+        if cfg.types {
+            line.push_str(&format!("{:<w_type$} ", r.fstype));
+        }
+        line.push_str(&format!(
+            "{:>w_a$}{:sep1$}{:>w_b$} {:>w_c$} {:>w_d$} {}",
+            r.a, "", r.b, r.c, r.d, r.point
+        ));
+        println!("{line}");
+    }
 }
 
 fn main() -> ExitCode {
-    let args: Vec<_> = env::args_os().collect();
-    let mut paths = Vec::new();
-    let mut human = false;
-
+    let args: Vec<OsString> = env::args_os().collect();
+    let mut cfg = Config {
+        human: false,
+        inodes: false,
+        types: false,
+        megabytes: false,
+        all: false,
+        paths: Vec::new(),
+    };
+    let mut only_paths = false;
     for arg in args.iter().skip(1) {
-        let s = arg.to_string_lossy();
-        if s.starts_with('-') && s.len() > 1 {
-            for c in s.chars().skip(1) {
+        let s = arg.to_string_lossy().into_owned();
+        if only_paths || !s.starts_with('-') || s == "-" {
+            cfg.paths.push(arg.clone());
+        } else if s == "--" {
+            only_paths = true;
+        } else if s == "--human-readable" {
+            cfg.human = true;
+        } else if s == "--print-type" {
+            cfg.types = true;
+        } else if s == "--inodes" {
+            cfg.inodes = true;
+        } else if s == "--all" {
+            cfg.all = true;
+        } else if s == "--megabytes" {
+            cfg.megabytes = true;
+        } else if s.starts_with("--") {
+            eprintln!("df: unrecognized option '{s}'");
+            return ExitCode::from(1);
+        } else {
+            for c in s[1..].chars() {
                 match c {
-                    'h' => human = true,
-                    'k' | 'm' | 'P' => {}
-                    _ => {
-                        eprintln!("df: invalid option -- '{}'", c);
+                    'h' => cfg.human = true,
+                    'T' => cfg.types = true,
+                    'i' => cfg.inodes = true,
+                    'a' => cfg.all = true,
+                    'm' => cfg.megabytes = true,
+                    'k' | 'P' | 'l' => {}
+                    other => {
+                        eprintln!("df: invalid option -- '{other}'");
                         return ExitCode::from(1);
                     }
                 }
             }
-        } else {
-            paths.push(s.into_owned());
         }
     }
 
-    if paths.is_empty() {
-        paths.push("/".to_string());
-    }
+    let mounts = read_mounts();
+    let mut rows = Vec::new();
+    let mut failed = false;
 
-    println!("Filesystem      Size  Used Avail Use% Mounted on");
-
-    for path in paths {
-        let mut stats = unsafe { std::mem::zeroed::<libc::statvfs>() };
-        let c_path = match std::ffi::CString::new(path.as_bytes()) {
-            Ok(c) => c,
-            Err(_) => {
-                eprintln!("df: invalid path: {}", path);
+    if cfg.paths.is_empty() {
+        for m in &mounts {
+            if !cfg.all && PSEUDO_FS.contains(&m.fstype.as_str()) {
                 continue;
             }
-        };
-
-        if unsafe { libc::statvfs(c_path.as_ptr(), &mut stats) } < 0 {
-            eprintln!("df: {}: {}", path, io::Error::last_os_error());
-            continue;
+            if let Ok(stats) = statvfs_at(&m.point) {
+                rows.push(make_row(m, &cfg, stats));
+            }
         }
-
-        let (filesystem, mount_point) = get_mount_info(&path);
-
-        let block_size = stats.f_frsize as u64;
-        let total = stats.f_blocks as u64 * block_size;
-        let free = stats.f_bfree as u64 * block_size;
-        let avail = stats.f_bavail as u64 * block_size;
-        let used = total.saturating_sub(free);
-        let use_pct = if used + avail > 0 {
-            (used * 100) / (used + avail)
-        } else {
-            0
-        };
-
-        println!(
-            "{:<15} {:>5} {:>4} {:>5} {:>3}% {}",
-            filesystem,
-            format_size(total, human),
-            format_size(used, human),
-            format_size(avail, human),
-            use_pct,
-            mount_point
-        );
+    } else {
+        for path in &cfg.paths {
+            let path = PathBuf::from(path);
+            let absolute = if path.is_absolute() {
+                path.clone()
+            } else {
+                match env::current_dir() {
+                    Ok(cwd) => cwd.join(&path),
+                    Err(_) => path.clone(),
+                }
+            };
+            let m = match best_mount(&mounts, &absolute) {
+                Some(m) => m.clone(),
+                None => {
+                    eprintln!("df: {}: No such file or directory", path.display());
+                    failed = true;
+                    continue;
+                }
+            };
+            match statvfs_at(&path.to_string_lossy()) {
+                Ok(stats) => rows.push(make_row(&m, &cfg, stats)),
+                Err(errno) => {
+                    let e = io::Error::from_raw_os_error(errno);
+                    eprintln!("df: {}: {}", path.display(), io_message(&e));
+                    failed = true;
+                }
+            }
+        }
     }
-    ExitCode::from(0)
+
+    if !rows.is_empty() {
+        print_rows(&rows, &cfg);
+    }
+    let _ = io::stdout().flush();
+    if failed {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    }
 }

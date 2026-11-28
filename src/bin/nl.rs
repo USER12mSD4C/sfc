@@ -208,7 +208,8 @@ fn format_number(n: usize, width: usize, fmt: &NumFormat) -> String {
 fn process<R: BufRead, W: Write>(mut reader: R, out: &mut W, opts: &Options, line_num: &mut usize) -> io::Result<()> {
     let mut line: Vec<u8> = Vec::with_capacity(1024);
     let mut empty_prefix = String::new();
-    for _ in 0..opts.width { empty_prefix.push(' '); }
+    // Number field width plus one (the separator column), without the separator itself.
+    for _ in 0..=opts.width { empty_prefix.push(' '); }
     loop {
         line.clear();
         let n = reader.read_until(b'\n', &mut line)?;
@@ -228,12 +229,14 @@ fn process<R: BufRead, W: Write>(mut reader: R, out: &mut W, opts: &Options, lin
             out.write_all(num.as_bytes())?;
             out.write_all(opts.sep.as_bytes())?;
             out.write_all(content)?;
-            out.write_all(eol)?;
             *line_num += 1;
         } else {
+            // GNU nl emits a blank number field, but no separator.
+            out.write_all(empty_prefix.as_bytes())?;
             out.write_all(content)?;
-            out.write_all(eol)?;
         }
+        // A final line without a newline is terminated by GNU nl.
+        out.write_all(if eol.is_empty() { b"\n" } else { eol })?;
     }
     Ok(())
 }

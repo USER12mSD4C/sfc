@@ -17,6 +17,7 @@ Filter adjacent matching lines from INPUT (or standard input), writing to OUTPUT
   -s, --skip-chars=N    avoid comparing the first N characters\n\
   -u, --unique          only print unique lines\n\
   -w, --check-chars=N   compare no more than N characters in lines\n\
+  -z, --zero-terminated line delimiter is NUL, not newline\n\
       --help     display this help and exit\n\
       --version  output version information and exit";
 
@@ -29,6 +30,7 @@ struct Options {
     skip_fields: usize,
     skip_chars: usize,
     check_chars: usize,
+    zero_terminated: bool,
     input: Option<PathBuf>,
     output: Option<PathBuf>,
 }
@@ -43,54 +45,51 @@ fn parse_args() -> Result<Options, String> {
         skip_fields: 0,
         skip_chars: 0,
         check_chars: 0,
+        zero_terminated: false,
         input: None,
         output: None,
     };
 
     let mut args = env::args().skip(1);
     let mut end_of_opts = false;
-    let mut positional = Vec::new();
+    let mut positional: Vec<PathBuf> = Vec::new();
 
     while let Some(arg) = args.next() {
         if !end_of_opts && arg.starts_with('-') && arg.len() > 1 {
-            if arg == "--" {
-                end_of_opts = true;
+            if arg == "--" { end_of_opts = true; continue; }
+            if arg == "--help" { println!("{}", HELP); std::process::exit(0); }
+            if arg == "--version" { println!("{}", VERSION); std::process::exit(0); }
+            if arg == "--zero-terminated" { opts.zero_terminated = true; continue; }
+            if arg.starts_with("--skip-fields=") {
+                opts.skip_fields = arg["--skip-fields=".len()..].parse().map_err(|_| "invalid number of fields")?;
                 continue;
             }
-            if arg == "--help" {
-                println!("{}", HELP);
-                std::process::exit(0);
+            if arg.starts_with("--skip-chars=") {
+                opts.skip_chars = arg["--skip-chars=".len()..].parse().map_err(|_| "invalid number of characters")?;
+                continue;
             }
-            if arg == "--version" {
-                println!("{}", VERSION);
-                std::process::exit(0);
+            if arg.starts_with("--check-chars=") {
+                opts.check_chars = arg["--check-chars=".len()..].parse().map_err(|_| "invalid number of characters")?;
+                continue;
             }
 
+            let parse_num = |flag: char, val: String| -> Result<usize, String> {
+                val.parse().map_err(|_| format!("invalid number after '{}'", flag))
+            };
+
             if arg.starts_with("-f") {
-                let val = if arg.len() > 2 {
-                    arg[2..].to_string()
-                } else {
-                    args.next().ok_or("-f requires arg")?
-                };
-                opts.skip_fields = val.parse().map_err(|_| "invalid number")?;
+                let val = if arg.len() > 2 { arg[2..].to_string() } else { args.next().ok_or("-f requires arg")? };
+                opts.skip_fields = parse_num('f', val)?;
                 continue;
             }
             if arg.starts_with("-s") {
-                let val = if arg.len() > 2 {
-                    arg[2..].to_string()
-                } else {
-                    args.next().ok_or("-s requires arg")?
-                };
-                opts.skip_chars = val.parse().map_err(|_| "invalid number")?;
+                let val = if arg.len() > 2 { arg[2..].to_string() } else { args.next().ok_or("-s requires arg")? };
+                opts.skip_chars = parse_num('s', val)?;
                 continue;
             }
             if arg.starts_with("-w") {
-                let val = if arg.len() > 2 {
-                    arg[2..].to_string()
-                } else {
-                    args.next().ok_or("-w requires arg")?
-                };
-                opts.check_chars = val.parse().map_err(|_| "invalid number")?;
+                let val = if arg.len() > 2 { arg[2..].to_string() } else { args.next().ok_or("-w requires arg")? };
+                opts.check_chars = parse_num('w', val)?;
                 continue;
             }
 
@@ -101,6 +100,7 @@ fn parse_args() -> Result<Options, String> {
                     'D' => opts.all_repeated = true,
                     'i' => opts.ignore_case = true,
                     'u' => opts.unique_only = true,
+                    'z' => opts.zero_terminated = true,
                     _ => return Err(format!("invalid option -- '{}'", c)),
                 }
             }
@@ -109,15 +109,12 @@ fn parse_args() -> Result<Options, String> {
         }
     }
 
-    if positional.len() > 2 {
-        return Err("extra operand".into());
+    if positional.len() > 2 { return Err("extra operand".into()); }
+    if opts.count && opts.all_repeated {
+        return Err("printing all duplicated lines and repeat counts is meaningless".into());
     }
-    if positional.len() >= 1 {
-        opts.input = Some(positional[0].clone());
-    }
-    if positional.len() == 2 {
-        opts.output = Some(positional[1].clone());
-    }
+    if positional.len() >= 1 { opts.input = Some(positional[0].clone()); }
+    if positional.len() == 2 { opts.output = Some(positional[1].clone()); }
 
     Ok(opts)
 }
@@ -125,27 +122,17 @@ fn parse_args() -> Result<Options, String> {
 fn get_key<'a>(line: &'a [u8], opts: &Options) -> &'a [u8] {
     let mut start = 0;
     let mut fields_skipped = 0;
-
     while fields_skipped < opts.skip_fields && start < line.len() {
-        while start < line.len() && (line[start] == b' ' || line[start] == b'\t') {
-            start += 1;
-        }
-        while start < line.len() && line[start] != b' ' && line[start] != b'\t' {
-            start += 1;
-        }
+        while start < line.len() && (line[start] == b' ' || line[start] == b'\t') { start += 1; }
+        while start < line.len() && line[start] != b' ' && line[start] != b'\t' { start += 1; }
         fields_skipped += 1;
     }
-
-    start += opts.skip_chars;
-    if start > line.len() {
-        start = line.len();
-    }
-
-    let mut end = line.len();
-    if opts.check_chars > 0 && start + opts.check_chars < end {
-        end = start + opts.check_chars;
-    }
-
+    start = (start + opts.skip_chars).min(line.len());
+    let end = if opts.check_chars > 0 {
+        (start + opts.check_chars).min(line.len())
+    } else {
+        line.len()
+    };
     &line[start..end]
 }
 
@@ -153,15 +140,7 @@ fn lines_equal(a: &[u8], b: &[u8], opts: &Options) -> bool {
     let ka = get_key(a, opts);
     let kb = get_key(b, opts);
     if opts.ignore_case {
-        if ka.len() != kb.len() {
-            return false;
-        }
-        for i in 0..ka.len() {
-            if ka[i].to_ascii_lowercase() != kb[i].to_ascii_lowercase() {
-                return false;
-            }
-        }
-        true
+        ka.eq_ignore_ascii_case(kb)
     } else {
         ka == kb
     }
@@ -177,7 +156,7 @@ fn main() -> ExitCode {
     };
 
     let reader: Box<dyn BufRead> = match &opts.input {
-        Some(p) if p != &PathBuf::from("-") => match File::open(p) {
+        Some(p) if p.as_os_str() != "-" => match File::open(p) {
             Ok(f) => Box::new(BufReader::new(f)),
             Err(e) => {
                 eprintln!("uniq: cannot open '{}': {}", p.display(), e);
@@ -186,9 +165,8 @@ fn main() -> ExitCode {
         },
         _ => Box::new(BufReader::new(io::stdin().lock())),
     };
-
     let writer: Box<dyn Write> = match &opts.output {
-        Some(p) if p != &PathBuf::from("-") => match File::create(p) {
+        Some(p) if p.as_os_str() != "-" => match File::create(p) {
             Ok(f) => Box::new(BufWriter::new(f)),
             Err(e) => {
                 eprintln!("uniq: cannot create '{}': {}", p.display(), e);
@@ -200,49 +178,64 @@ fn main() -> ExitCode {
 
     let mut reader = reader;
     let mut writer = writer;
+    let delim = if opts.zero_terminated { b'\0' } else { b'\n' };
 
-    let mut prev_line = Vec::new();
-    let mut current_line = Vec::new();
-    let mut count = 0;
-    let mut is_first = true;
-
+    let mut group: Vec<Vec<u8>> = Vec::new();
+    let mut read_error = false;
     loop {
-        std::mem::swap(&mut prev_line, &mut current_line);
-        current_line.clear();
-        let n = reader.read_until(b'\n', &mut current_line).unwrap_or(0);
-
-        if n == 0 {
-            if !is_first {
-                let should_print = (opts.unique_only && count == 1)
-                    || (opts.repeated && count > 1)
-                    || (!opts.unique_only && !opts.repeated && !opts.all_repeated);
-                if should_print {
-                    if opts.count {
-                        write!(writer, "{:>7} ", count).unwrap();
-                    }
-                    writer.write_all(&prev_line).unwrap();
-                }
+        let mut line = Vec::new();
+        match reader.read_until(delim, &mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e) => {
+                eprintln!("uniq: read error: {}", e);
+                read_error = true;
+                break;
             }
-            break;
         }
-
-        if is_first {
-            count = 1;
-            is_first = false;
-        } else if lines_equal(&prev_line, &current_line, &opts) {
-            count += 1;
+        if group.is_empty() || lines_equal(group.last().unwrap(), &line, &opts) {
+            group.push(line);
         } else {
-            let should_print = (opts.unique_only && count == 1)
-                || (opts.repeated && count > 1)
-                || (!opts.unique_only && !opts.repeated && !opts.all_repeated);
-            if should_print {
-                if opts.count {
-                    write!(writer, "{:>7} ", count).unwrap();
-                }
-                writer.write_all(&prev_line).unwrap();
-            }
-            count = 1;
+            emit_group(&group, &opts, &mut writer);
+            group.clear();
+            group.push(line);
         }
     }
+    if !group.is_empty() {
+        emit_group(&group, &opts, &mut writer);
+    }
+    if read_error { return ExitCode::from(1); }
     ExitCode::from(0)
+}
+
+fn emit_group<W: Write>(group: &[Vec<u8>], opts: &Options, writer: &mut W) {
+    let count = group.len();
+    let duplicate = count > 1;
+    let delim = if opts.zero_terminated { b'\0' } else { b'\n' };
+    let write_line = |writer: &mut W, line: &[u8]| -> io::Result<()> {
+        writer.write_all(line)?;
+        if line.last() != Some(&delim) {
+            writer.write_all(&[delim])?;
+        }
+        Ok(())
+    };
+    if !opts.count && opts.all_repeated {
+        if duplicate {
+            for line in group {
+                let _ = write_line(writer, line);
+            }
+        }
+        return;
+    }
+    let print_rep = if opts.repeated || opts.unique_only {
+        (opts.repeated && duplicate) || (opts.unique_only && !duplicate)
+    } else {
+        true
+    };
+    if print_rep {
+        if opts.count {
+            let _ = write!(writer, "{:>7} ", count);
+        }
+        let _ = write_line(writer, &group[0]);
+    }
 }

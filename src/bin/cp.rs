@@ -46,6 +46,7 @@ struct Options {
     no_clobber: bool,
     verbose: bool,
     dereference: bool,
+    no_dereference: bool,
     preserve_mode: bool,
     preserve_ownership: bool,
     preserve_timestamps: bool,
@@ -65,6 +66,7 @@ fn parse_args() -> Result<Options, String> {
         no_clobber: false,
         verbose: false,
         dereference: false,
+        no_dereference: false,
         preserve_mode: false,
         preserve_ownership: false,
         preserve_timestamps: false,
@@ -141,6 +143,10 @@ fn parse_args() -> Result<Options, String> {
                 };
                 continue;
             }
+            if arg == "--sparse" {
+                opts.sparse = When::Auto;
+                continue;
+            }
             if arg.starts_with("-t") {
                 let dir = if arg.len() > 2 {
                     arg[2..].to_string()
@@ -167,6 +173,7 @@ fn parse_args() -> Result<Options, String> {
                     'a' => {
                         opts.recursive = true;
                         opts.preserve_links = true;
+                        opts.no_dereference = true;
                         opts.dereference = false;
                         opts.preserve_mode = true;
                         opts.preserve_ownership = true;
@@ -174,6 +181,7 @@ fn parse_args() -> Result<Options, String> {
                     }
                     'd' => {
                         opts.preserve_links = true;
+                        opts.no_dereference = true;
                         opts.dereference = false;
                     }
                     'f' => opts.force = true,
@@ -186,8 +194,14 @@ fn parse_args() -> Result<Options, String> {
                     }
                     'r' | 'R' => opts.recursive = true,
                     'v' => opts.verbose = true,
-                    'L' => opts.dereference = true,
-                    'P' => opts.dereference = false,
+                    'L' => {
+                        opts.dereference = true;
+                        opts.no_dereference = false;
+                    }
+                    'P' => {
+                        opts.dereference = false;
+                        opts.no_dereference = true;
+                    }
                     'T' => opts.no_target_dir = true,
                     _ => return Err(format!("invalid option -- '{}'", c)),
                 }
@@ -275,7 +289,10 @@ fn main() -> ExitCode {
             dest.clone()
         };
 
-        let meta = if opts.dereference {
+        // GNU cp -r/-a/-d/-P copy symlinks as symlinks by default; a plain cp
+        // follows a command-line symlink.  -L always follows.
+        let follow = opts.dereference || (!opts.no_dereference && !opts.recursive);
+        let meta = if follow {
             fs::metadata(&effective_src)
         } else {
             fs::symlink_metadata(&effective_src)
@@ -290,7 +307,7 @@ fn main() -> ExitCode {
             }
         };
 
-        let res = if meta.file_type().is_symlink() && !opts.dereference && opts.preserve_links {
+        let res = if meta.file_type().is_symlink() {
             copy_symlink(&effective_src, &final_dest, &opts)
         } else if meta.is_dir() {
             if !opts.recursive {
@@ -486,9 +503,8 @@ fn copy_file(src: &Path, dest: &Path, meta: &fs::Metadata, opts: &Options) -> io
         }
     }
 
-    unsafe {
-        libc::ftruncate(dest_fd, meta.len() as i64);
-    }
+    // Do not truncate here: ftruncate would update the destination mtime and
+    // undo the timestamp preservation above.
 
     if opts.verbose {
         println!("'{}' -> '{}'", src.display(), dest.display());
@@ -512,8 +528,9 @@ fn copy_dir_inner(
 ) -> io::Result<()> {
     let src_meta = fs::symlink_metadata(src)?;
 
+    let created = !dest.is_dir();
     if contents_only {
-        if !dest.is_dir() {
+        if created {
             fs::create_dir_all(dest)?;
         }
     } else {
@@ -527,21 +544,30 @@ fn copy_dir_inner(
                 }
             }
         }
-        fs::create_dir(dest)?;
+        // Reusing an existing destination directory must merge, not fail.
+        fs::create_dir_all(dest)?;
     }
 
     let dest_c = std::ffi::CString::new(dest.as_os_str().as_bytes()).unwrap();
-    unsafe {
-        libc::chmod(dest_c.as_ptr(), src_meta.mode() | 0o700);
+    if created {
+        // Make a new directory writable while its contents are copied.
+        unsafe {
+            libc::chmod(dest_c.as_ptr(), src_meta.mode() | 0o700);
+        }
     }
 
     for entry in fs::read_dir(src)? {
         let entry = entry?;
         let src_path = entry.path();
         let dest_path = dest.join(entry.file_name());
-        let meta = fs::symlink_metadata(&src_path)?;
+        // Recursive copies do not follow symlinks unless -L was given.
+        let meta = if opts.dereference {
+            fs::metadata(&src_path)
+        } else {
+            fs::symlink_metadata(&src_path)
+        }?;
 
-        if meta.file_type().is_symlink() && !opts.dereference && opts.preserve_links {
+        if meta.file_type().is_symlink() {
             copy_symlink(&src_path, &dest_path, opts)?;
         } else if meta.is_dir() {
             copy_dir(&src_path, &dest_path, opts)?;
@@ -550,7 +576,9 @@ fn copy_dir_inner(
         }
     }
 
-    if opts.preserve_mode {
+    if created || opts.preserve_mode {
+        // Restore the source mode after copying (the temporary 0700 was only
+        // to make a read-only source directory writable during the copy).
         unsafe {
             libc::chmod(dest_c.as_ptr(), src_meta.mode());
         }

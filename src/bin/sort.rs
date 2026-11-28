@@ -33,11 +33,12 @@ enum Mode {
 #[derive(Clone)]
 struct KeySpec {
     start_field: usize, // 1-based
-    start_char: usize,  // 1-based, 0 means default (1)
+    start_char: usize,  // 1-based
     end_field: Option<usize>,
-    end_char: Option<usize>, // 0 means end of field
+    end_char: Option<usize>, // None means end of field
     numeric: bool,
     reverse: bool,
+    ignore_blanks: bool,
 }
 
 struct Options {
@@ -49,16 +50,18 @@ struct Options {
     files: Vec<PathBuf>,
     keys: Vec<KeySpec>,
     separator: Option<u8>,
+    ignore_blanks: bool,
 }
 
 fn parse_key(s: &str) -> Result<KeySpec, String> {
-    // Very simplified KEYDEF: F[.C][OPTS][,F[.C][OPTS]] where OPTS includes n,r
+    // KEYDEF: F[.C][OPTS][,F[.C][OPTS]] where OPTS includes n,r,b
     let mut numeric = false;
     let mut reverse = false;
+    let mut ignore_blanks = false;
     let parts: Vec<&str> = s.split(',').collect();
     if parts.is_empty() { return Err("invalid key".to_string()); }
 
-    let parse_part = |p: &str, numeric: &mut bool, reverse: &mut bool| -> Result<(usize, usize), String> {
+    let mut parse_part = |p: &str, numeric: &mut bool, reverse: &mut bool| -> Result<(usize, Option<usize>), String> {
         let mut chars = p.chars().peekable();
         let mut num = String::new();
         while let Some(&c) = chars.peek() {
@@ -66,35 +69,36 @@ fn parse_key(s: &str) -> Result<KeySpec, String> {
         }
         if num.is_empty() { return Err(format!("invalid key: '{}'", s)); }
         let field: usize = num.parse().map_err(|_| format!("invalid key: '{}'", s))?;
-        let mut ch: usize = 1;
+        let mut ch: Option<usize> = None;
         if chars.peek() == Some(&'.') {
             chars.next();
             let mut cnum = String::new();
             while let Some(&c) = chars.peek() { if c.is_ascii_digit() { cnum.push(c); chars.next(); } else { break; } }
             if cnum.is_empty() { return Err(format!("invalid key: '{}'", s)); }
-            ch = cnum.parse().map_err(|_| format!("invalid key: '{}'", s))?;
+            ch = Some(cnum.parse().map_err(|_| format!("invalid key: '{}'", s))?);
         }
-        // opts
         for c in chars {
             match c {
                 'n' => *numeric = true,
                 'r' => *reverse = true,
-                'b' | 'f' | 'd' | 'g' | 'h' | 'M' | 'i' | 'V' => { /* ignore unsupported flags */ }
+                'b' => ignore_blanks = true,
+                'f' | 'd' | 'g' | 'h' | 'M' | 'i' | 'V' => { /* ignore unsupported flags */ }
                 _ => { /* ignore unknown for leniency */ }
             }
         }
-        Ok((field.max(1), ch.max(1)))
+        Ok((field.max(1), ch.map(|c| c.max(1))))
     };
 
-    let (start_field, start_char) = parse_part(parts[0], &mut numeric, &mut reverse)?;
+    let (start_field, start_char_opt) = parse_part(parts[0], &mut numeric, &mut reverse)?;
+    let start_char = start_char_opt.unwrap_or(1);
     let (end_field, end_char) = if parts.len() > 1 {
         let (f, c) = parse_part(parts[1], &mut numeric, &mut reverse)?;
-        (Some(f), Some(c))
+        (Some(f), c)
     } else {
         (None, None)
     };
 
-    Ok(KeySpec { start_field, start_char, end_field, end_char, numeric, reverse })
+    Ok(KeySpec { start_field, start_char, end_field, end_char, numeric, reverse, ignore_blanks })
 }
 
 fn parse_args() -> Result<Options, String> {
@@ -107,6 +111,7 @@ fn parse_args() -> Result<Options, String> {
         files: Vec::new(),
         keys: Vec::new(),
         separator: None,
+        ignore_blanks: false,
     };
     let mut args = env::args().skip(1);
     let mut end_of_opts = false;
@@ -115,6 +120,7 @@ fn parse_args() -> Result<Options, String> {
             if arg == "--" { end_of_opts = true; continue; }
             if arg == "--help" { println!("{}", HELP); std::process::exit(0); }
             if arg == "--version" { println!("{}", VERSION); std::process::exit(0); }
+            if arg == "--ignore-leading-blanks" || arg == "-b" { opts.ignore_blanks = true; continue; }
             if arg == "--numeric-sort" { opts.mode = Mode::Numeric; continue; }
             if arg == "--general-numeric-sort" { opts.mode = Mode::GeneralNumeric; continue; }
             if arg == "--human-numeric-sort" { opts.mode = Mode::Human; continue; }
@@ -169,6 +175,7 @@ fn parse_args() -> Result<Options, String> {
             let mut chars = arg.chars().skip(1).peekable();
             while let Some(c) = chars.next() {
                 match c {
+                    'b' => opts.ignore_blanks = true,
                     'n' => opts.mode = Mode::Numeric,
                     'g' => opts.mode = Mode::GeneralNumeric,
                     'h' => opts.mode = Mode::Human,
@@ -247,9 +254,19 @@ fn field_bounds(line: &[u8], sep: Option<u8>) -> Vec<(usize, usize)> {
         }
         fields.push((start, line.len()));
     } else {
-        // default: fields separated by runs of blanks, leading blanks part of transition
-        let mut i = 0;
+        // Default separator: blanks separate fields, but leading blanks are
+        // significant and belong to field 1 (GNU sort behavior).
         let n = line.len();
+        if n == 0 { return fields; }
+        let mut i = 0;
+        while i < n && (line[i] == b' ' || line[i] == b'\t') { i += 1; }
+        let first_end = if i >= n {
+            n
+        } else {
+            while i < n && line[i] != b' ' && line[i] != b'\t' { i += 1; }
+            i
+        };
+        fields.push((0, first_end));
         while i < n {
             while i < n && (line[i] == b' ' || line[i] == b'\t') { i += 1; }
             if i >= n { break; }
@@ -261,14 +278,24 @@ fn field_bounds(line: &[u8], sep: Option<u8>) -> Vec<(usize, usize)> {
     fields
 }
 
-fn extract_key<'a>(line: &'a [u8], key: &KeySpec, sep: Option<u8>) -> &'a [u8] {
-    let fields = field_bounds(line, sep);
+fn extract_key<'a>(line: &'a [u8], key: &KeySpec, opts: &Options) -> &'a [u8] {
+    let fields = field_bounds(line, opts.separator);
     let nfields = fields.len();
     let sfi = key.start_field.saturating_sub(1);
     if sfi >= nfields { return b""; }
     let (sf_start, sf_end) = fields[sfi];
+    let skip = |start: usize, end: usize| -> usize {
+        if opts.ignore_blanks || key.ignore_blanks {
+            let mut p = start;
+            while p < end && (line[p] == b' ' || line[p] == b'\t') { p += 1; }
+            p
+        } else {
+            start
+        }
+    };
+    let eff_start = skip(sf_start, sf_end);
     let start_char_idx = key.start_char.saturating_sub(1);
-    let s_off = sf_start + start_char_idx.min(sf_end.saturating_sub(sf_start));
+    let s_off = eff_start + start_char_idx.min(sf_end.saturating_sub(eff_start));
 
     let e_off = if let Some(ef) = key.end_field {
         let efi = ef.saturating_sub(1);
@@ -276,16 +303,18 @@ fn extract_key<'a>(line: &'a [u8], key: &KeySpec, sep: Option<u8>) -> &'a [u8] {
             line.len()
         } else {
             let (ef_start, ef_end) = fields[efi];
-            let ec = key.end_char.unwrap_or(0);
-            if ec == 0 {
-                ef_end
-            } else {
-                let ec_idx = ec.saturating_sub(1);
-                (ef_start + (ec_idx + 1).min(ef_end.saturating_sub(ef_start))).min(ef_end)
+            let eff_end_start = skip(ef_start, ef_end);
+            match key.end_char {
+                None => ef_end,
+                Some(ec) => {
+                    let ec_idx = ec.saturating_sub(1);
+                    (eff_end_start + (ec_idx + 1).min(ef_end.saturating_sub(eff_end_start))).min(ef_end)
+                }
             }
         }
     } else {
-        sf_end
+        // -kF with no end extends to the end of the line
+        line.len()
     };
 
     if s_off >= e_off || s_off >= line.len() { b"" } else { &line[s_off..e_off.min(line.len())] }
@@ -299,33 +328,37 @@ fn cmp_mode(a: &[u8], b: &[u8], mode: Mode) -> Ordering {
     }
 }
 
-fn compare_lines(a: &[u8], b: &[u8], opts: &Options) -> Ordering {
-    // strip trailing delimiter for comparison consistency? lines include delim; keep as-is for default, but keys extract from content
-    let a_content = strip_delim(a, opts.zero_terminated);
-    let b_content = strip_delim(b, opts.zero_terminated);
-
+fn primary_cmp(a: &[u8], b: &[u8], opts: &Options) -> Ordering {
     if !opts.keys.is_empty() {
         for key in &opts.keys {
-            let ka = extract_key(a_content, key, opts.separator);
-            let kb = extract_key(b_content, key, opts.separator);
+            let ka = extract_key(a, key, opts);
+            let kb = extract_key(b, key, opts);
             let mode = if key.numeric { Mode::Numeric } else { opts.mode };
             let mut cmp = cmp_mode(ka, kb, mode);
-            if cmp == Ordering::Equal && mode == Mode::Numeric {
-                // stable-ish tie-break? GNU falls through
-            }
             if key.reverse { cmp = cmp.reverse(); }
             if cmp != Ordering::Equal {
                 return if opts.reverse { cmp.reverse() } else { cmp };
             }
         }
-        // fall back to whole line comparison
-        let cmp = cmp_mode(a_content, b_content, opts.mode);
-        return if opts.reverse { cmp.reverse() } else { cmp };
+        Ordering::Equal
+    } else {
+        let mut cmp = cmp_mode(a, b, opts.mode);
+        if opts.reverse { cmp = cmp.reverse(); }
+        cmp
     }
+}
 
-    let mut cmp = cmp_mode(a_content, b_content, opts.mode);
-    if opts.reverse { cmp = cmp.reverse(); }
-    cmp
+fn compare_lines(a: &[u8], b: &[u8], opts: &Options) -> Ordering {
+    let a_content = strip_delim(a, opts.zero_terminated);
+    let b_content = strip_delim(b, opts.zero_terminated);
+    let cmp = primary_cmp(a_content, b_content, opts);
+    if cmp != Ordering::Equal || opts.unique {
+        return cmp;
+    }
+    // GNU's last-resort comparison is a bytewise comparison of whole lines,
+    // and is reversed along with the rest when -r is in effect.
+    let last = a_content.cmp(b_content);
+    if opts.reverse { last.reverse() } else { last }
 }
 
 fn strip_delim(line: &[u8], zero: bool) -> &[u8] {
@@ -337,21 +370,9 @@ fn strip_delim(line: &[u8], zero: bool) -> &[u8] {
 }
 
 fn equal_for_unique(a: &[u8], b: &[u8], opts: &Options) -> bool {
-    compare_lines(a, b, &Options { reverse: false, ..clone_opts_for_cmp(opts) }) == Ordering::Equal
-}
-
-fn clone_opts_for_cmp(opts: &Options) -> Options {
-    // cheap clone for unique comparison ignoring reverse? unique uses comparison as-is in GNU but checks equality
-    Options {
-        mode: opts.mode,
-        reverse: opts.reverse,
-        unique: opts.unique,
-        zero_terminated: opts.zero_terminated,
-        output: opts.output.clone(),
-        files: Vec::new(),
-        keys: opts.keys.clone(),
-        separator: opts.separator,
-    }
+    let a_content = strip_delim(a, opts.zero_terminated);
+    let b_content = strip_delim(b, opts.zero_terminated);
+    primary_cmp(a_content, b_content, opts) == Ordering::Equal
 }
 
 fn main() -> ExitCode {
@@ -395,18 +416,26 @@ fn main() -> ExitCode {
         _ => Box::new(BufWriter::new(io::stdout().lock())),
     };
 
+    let write_line = |writer: &mut Box<dyn Write>, line: &[u8]| -> io::Result<()> {
+        writer.write_all(line)?;
+        if line.last() != Some(&delim) {
+            writer.write_all(&[delim])?;
+        }
+        Ok(())
+    };
+
     if opts.unique {
         let mut prev: Option<Vec<u8>> = None;
         for line in &lines {
             let is_dup = if let Some(ref p) = prev { equal_for_unique(p, line, &opts) } else { false };
             if !is_dup {
-                if let Err(e) = writer.write_all(line) { eprintln!("sort: {}", e); return ExitCode::from(1); }
+                if let Err(e) = write_line(&mut writer, line) { eprintln!("sort: {}", e); return ExitCode::from(1); }
                 prev = Some(line.clone());
             }
         }
     } else {
         for line in &lines {
-            if let Err(e) = writer.write_all(line) { eprintln!("sort: {}", e); return ExitCode::from(1); }
+            if let Err(e) = write_line(&mut writer, line) { eprintln!("sort: {}", e); return ExitCode::from(1); }
         }
     }
 

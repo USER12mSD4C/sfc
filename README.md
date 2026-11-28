@@ -9,7 +9,7 @@ SFC is a complete replacement for GNU Coreutils. It provides the same command-li
 On Gentoo, `scripts/install_gentoo.sh` installs an overlay that shadows
 `sys-apps/coreutils` and `app-shells/bash`. It deliberately leaves
 `sys-process/procps` and `sys-process/psmisc` unmasked because SFC does not
-provide `ps`, `top`, `free`, `kill`, `w`, `vmstat`, `fuser`, or `pstree`.
+provide `ps`, `top`, `free`, `w`, `vmstat`, `fuser`, or `pstree`.
 
 ---
 

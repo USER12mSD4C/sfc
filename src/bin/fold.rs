@@ -62,7 +62,9 @@ fn parse_args() -> Result<Options, String> {
             files.push(PathBuf::from(arg_os));
         }
     }
-    if width == 0 { width = 1; }
+    if width == 0 {
+        return Err("invalid number of columns: '0': Numerical result out of range".to_string());
+    }
     Ok(Options { width, break_spaces, bytes_mode, files })
 }
 

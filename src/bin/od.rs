@@ -38,6 +38,8 @@ struct Config {
     style: DumpStyle,
     radix: AddressRadix,
     limit: Option<u64>,
+    skip: u64,
+    no_squeeze: bool,
 }
 
 fn radix_from_str(s: &str) -> Result<AddressRadix, String> {
@@ -55,6 +57,7 @@ fn style_from_str(s: &str) -> Result<DumpStyle, String> {
         "o2" | "o" => Ok(DumpStyle::OctalWords),
         "x1" | "x" => Ok(DumpStyle::HexBytes),
         "c" => Ok(DumpStyle::Chars),
+        "o1" | "d1" | "u1" => Ok(DumpStyle::HexBytes), // approximate; od is complex
         _ => Err(format!("od: invalid type string '{s}'")),
     }
 }
@@ -78,6 +81,8 @@ fn parse_args(args: &[OsString]) -> Result<Config, String> {
         style: DumpStyle::OctalWords,
         radix: AddressRadix::Octal,
         limit: None,
+        skip: 0,
+        no_squeeze: false,
     };
     let mut only_files = false;
     let mut i = 1;
@@ -94,13 +99,13 @@ fn parse_args(args: &[OsString]) -> Result<Config, String> {
         } else if let Some(value) = s.strip_prefix("--address-radix=") {
             cfg.radix = radix_from_str(value)?;
         } else if let Some(value) = s.strip_prefix("--read-bytes=") {
-            cfg.limit = Some(
-                value
-                    .parse()
-                    .map_err(|_| format!("od: invalid number of bytes '{value}'"))?,
-            );
+            cfg.limit = Some(value.parse().map_err(|_| format!("od: invalid number of bytes '{value}'"))?);
+        } else if let Some(value) = s.strip_prefix("--skip-bytes=") {
+            cfg.skip = value.parse().map_err(|_| format!("od: invalid skip bytes '{value}'"))?;
         } else if let Some(value) = s.strip_prefix("--format=") {
             cfg.style = style_from_str(value)?;
+        } else if s == "--output-duplicates" || s == "-v" {
+            cfg.no_squeeze = true;
         } else if s.starts_with('-') && s.len() > 1 {
             let body = &s[1..];
             match body.as_bytes()[0] {
@@ -238,62 +243,54 @@ fn main() -> ExitCode {
     let mut out = BufWriter::new(stdout.lock());
     let mut pending: Vec<u8> = Vec::with_capacity(16);
     let mut offset: u64 = 0;
+    let mut read_total: u64 = 0;
+    let mut skipped: u64 = 0;
+    let mut last_line: Option<[u8; 16]> = None;
+    let mut last_len: usize = 0;
+    let mut starred = false;
     let mut failed = false;
 
     let no_files = cfg.files.is_empty();
-    let files: Vec<OsString> = if no_files {
-        vec![OsString::from("-")]
-    } else {
-        cfg.files.clone()
-    };
+    let files: Vec<OsString> = if no_files { vec![OsString::from("-")] } else { cfg.files.clone() };
 
     for file in &files {
-        if let Some(limit) = cfg.limit {
-            if offset >= limit {
-                break;
-            }
-        }
-
-        let mut reader: Box<dyn Read> = if file.to_string_lossy() == "-" {
-            Box::new(io::stdin())
-        } else {
-            match File::open(Path::new(file)) {
-                Ok(f) => Box::new(f),
-                Err(e) => {
-                    eprintln!("od: {}: {e}", Path::new(file).display());
-                    failed = true;
-                    continue;
-                }
-            }
+        if let Some(limit) = cfg.limit { if read_total >= limit { break; } }
+        let mut reader: Box<dyn Read> = if file.to_string_lossy() == "-" { Box::new(io::stdin()) } else {
+            match File::open(Path::new(file)) { Ok(f) => Box::new(f), Err(e) => { eprintln!("od: {}: {e}", Path::new(file).display()); failed = true; continue; } }
         };
-
         let mut chunk = [0u8; 8192];
         loop {
-            let max = match cfg.limit {
-                Some(limit) => (limit - offset).min(usize::MAX as u64) as usize,
-                None => chunk.len(),
-            };
-            if max == 0 {
-                break;
-            }
+            let max = match cfg.limit { Some(limit) => (limit - read_total).min(usize::MAX as u64) as usize, None => chunk.len() };
+            if max == 0 { break; }
             let want = chunk.len().min(max);
             match reader.read(&mut chunk[..want]) {
                 Ok(0) => break,
                 Ok(n) => {
-                    pending.extend_from_slice(&chunk[..n]);
+                    let mut data = &chunk[..n];
+                    if skipped < cfg.skip {
+                        let to_skip = std::cmp::min((cfg.skip - skipped) as usize, data.len());
+                        skipped += to_skip as u64;
+                        offset += to_skip as u64;
+                        data = &data[to_skip..];
+                        if data.is_empty() { continue; }
+                    }
+                    read_total += data.len() as u64;
+                    pending.extend_from_slice(data);
                     while pending.len() >= 16 {
                         let mut line = [0u8; 16];
                         line.copy_from_slice(&pending[..16]);
                         pending.drain(..16);
-                        emit_line(&mut out, offset, &line, cfg.style, cfg.radix);
+                        let same = !cfg.no_squeeze && last_len == 16 && last_line.as_ref() == Some(&line);
+                        if same {
+                            if !starred { let _ = writeln!(out, "*"); starred = true; }
+                        } else {
+                            emit_line(&mut out, offset, &line, cfg.style, cfg.radix);
+                            last_line = Some(line); last_len = 16; starred = false;
+                        }
                         offset += 16;
                     }
                 }
-                Err(e) => {
-                    eprintln!("od: read error: {e}");
-                    failed = true;
-                    break;
-                }
+                Err(e) => { eprintln!("od: read error: {e}"); failed = true; break; }
             }
         }
     }

@@ -115,13 +115,6 @@ fn run() -> Result<i32, String> {
         if !opts.no_target_dir {
             dest_is_dir = is_existing_directory(dest, !opts.no_deref);
 
-            if dest_is_dir
-                && opts.symbolic
-                && is_symlink_path(dest)
-                && !has_trailing_slash(dest)
-            {
-                dest_is_dir = false;
-            }
         }
 
         if dest_is_dir {
@@ -321,7 +314,7 @@ fn create_link(source: &Path, dest: &Path, opts: &Options) -> Result<(), String>
     let target_text = make_symlink_target_text(source, dest, opts.relative)
         .map_err(|e| format!("{}: {}", dest.display(), e))?;
 
-    match prepare_destination(dest, opts, &target_text) {
+    match prepare_destination(dest, opts) {
         Ok(Preparation::Skip) => Ok(()),
         Ok(Preparation::Create) => {
             if opts.symbolic {
@@ -338,7 +331,9 @@ fn create_link(source: &Path, dest: &Path, opts: &Options) -> Result<(), String>
                     println!("'{}' -> '{}'", dest.display(), target_text.display());
                 }
             } else {
-                hard_link_with_mode(source, dest, !opts.physical).map_err(|e| {
+                // GNU ln -P (the default) links the symlink itself; only -L
+                // dereferences the source.
+                hard_link_with_mode(source, dest, opts.logical).map_err(|e| {
                     format!(
                         "failed to create hard link '{}' to '{}': {}",
                         dest.display(),
@@ -358,11 +353,7 @@ fn create_link(source: &Path, dest: &Path, opts: &Options) -> Result<(), String>
     }
 }
 
-fn prepare_destination(
-    dest: &Path,
-    opts: &Options,
-    desired_target: &Path,
-) -> io::Result<Preparation> {
+fn prepare_destination(dest: &Path, opts: &Options) -> io::Result<Preparation> {
     let meta = match fs::symlink_metadata(dest) {
         Ok(meta) => meta,
         Err(e) => {
@@ -375,14 +366,6 @@ fn prepare_destination(
     };
 
     if meta.file_type().is_symlink() {
-        if opts.symbolic && !opts.force && !opts.backup && !opts.interactive {
-            if let Ok(current) = fs::read_link(dest) {
-                if current == desired_target {
-                    return Ok(Preparation::Skip);
-                }
-            }
-        }
-
         if opts.interactive && !prompt_yes(&format!("ln: replace '{}'? ", dest.display())) {
             return Ok(Preparation::Skip);
         }
@@ -392,7 +375,7 @@ fn prepare_destination(
             return Ok(Preparation::Create);
         }
 
-        if opts.force || opts.symbolic {
+        if opts.force {
             fs::remove_file(dest)?;
             return Ok(Preparation::Create);
         }
@@ -603,13 +586,3 @@ fn is_existing_directory(path: &Path, follow_symlink_dirs: bool) -> bool {
     }
 }
 
-fn is_symlink_path(path: &Path) -> bool {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => meta.file_type().is_symlink(),
-        Err(_) => false,
-    }
-}
-
-fn has_trailing_slash(path: &Path) -> bool {
-    path.to_string_lossy().ends_with('/')
-}

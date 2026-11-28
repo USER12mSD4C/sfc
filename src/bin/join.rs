@@ -1,50 +1,273 @@
-use std::collections::HashMap;
 use std::env;
 use std::fs::File;
-use std::io::{self, BufRead, BufReader};
-use std::path::Path;
+use std::io::{self, BufRead, BufReader, Write};
+use std::path::PathBuf;
 
-fn main() -> io::Result<()> {
-    let args: Vec<_> = env::args_os().collect();
-    if args.len() < 3 {
-        eprintln!("Usage: join <file1> <file2>");
-        std::process::exit(1);
+const VERSION: &str = "join (sfc coreutils) 0.1.0";
+const HELP: &str = "Usage: join [OPTION]... FILE1 FILE2\n\
+For each pair of input lines with identical join fields, write a line to\n\
+standard output.  The default join field is the first, delimited by blanks.\n\
+\n\
+  -1 FIELD        join on this FIELD of file 1\n\
+  -2 FIELD        join on this FIELD of file 2\n\
+  -t CHAR         use CHAR as input and output field separator\n\
+  -a FILENUM      also print unpairable lines from file FILENUM\n\
+  -v FILENUM      print only unpairable lines from file FILENUM\n\
+  -o FIELDS       output formatted fields (e.g. 0,1.2,2.2)\n\
+  -e STRING       replace missing input fields with STRING\n\
+  -z              line delimiter is NUL, not newline\n\
+      --help      display this help and exit\n\
+      --version   output version information and exit";
+
+#[derive(Clone)]
+enum FieldSpec {
+    Join,
+    File(usize, usize), // (1 or 2, 1-based field)
+}
+
+struct Options {
+    field1: usize,
+    field2: usize,
+    sep: Option<u8>,
+    unpair: [bool; 2],
+    only_unpair: [bool; 2],
+    output_fields: Vec<FieldSpec>,
+    empty: Option<Vec<u8>>,
+    zero: bool,
+    ignore_case: bool,
+    files: Vec<PathBuf>,
+}
+
+fn parse_fields(s: &str) -> Result<Vec<FieldSpec>, String> {
+    let mut specs = Vec::new();
+    for token in s.split(|c| c == ',' || c == ' ' || c == '\t') {
+        if token.is_empty() { continue; }
+        if token == "0" {
+            specs.push(FieldSpec::Join);
+            continue;
+        }
+        let (f, n) = token.split_once('.').ok_or_else(|| format!("invalid field spec '{}'", token))?;
+        let file: usize = f.parse().map_err(|_| format!("invalid field spec '{}'", token))?;
+        let num: usize = n.parse().map_err(|_| format!("invalid field spec '{}'", token))?;
+        if file != 1 && file != 2 { return Err(format!("invalid file number in '{}'", token)); }
+        if num == 0 { return Err(format!("invalid field number in '{}'", token)); }
+        specs.push(FieldSpec::File(file, num));
     }
+    Ok(specs)
+}
 
-    let file1 = BufReader::new(File::open(Path::new(&args[1]))?);
-    let file2 = BufReader::new(File::open(Path::new(&args[2]))?);
-
-    let mut map: HashMap<String, Vec<String>> = HashMap::new();
-
-    for line in file1.lines() {
-        let line = line?;
-        let parts: Vec<String> = line.split_whitespace().map(|s| s.to_string()).collect();
-        if let Some(key) = parts.first() {
-            map.insert(key.clone(), parts[1..].to_vec());
+fn parse_args() -> Result<Options, String> {
+    let mut opts = Options {
+        field1: 1,
+        field2: 1,
+        sep: None,
+        unpair: [false; 2],
+        only_unpair: [false; 2],
+        output_fields: Vec::new(),
+        empty: None,
+        zero: false,
+        ignore_case: false,
+        files: Vec::new(),
+    };
+    let mut args = env::args_os().skip(1);
+    let mut end_of_opts = false;
+    while let Some(arg_os) = args.next() {
+        let arg = arg_os.to_string_lossy().to_string();
+        if !end_of_opts && arg.starts_with('-') && arg.len() > 1 {
+            match arg.as_str() {
+                "--" => { end_of_opts = true; continue; }
+                "--help" => { println!("{}", HELP); std::process::exit(0); }
+                "--version" => { println!("{}", VERSION); std::process::exit(0); }
+                "--zero-terminated" => { opts.zero = true; continue; }
+                "--ignore-case" => { opts.ignore_case = true; continue; }
+                "--nocheck-order" => { continue; }
+                "--check-order" => { continue; }
+                _ => {}
+            }
+            if arg.starts_with("--") { return Err(format!("unrecognized option '{}'", arg)); }
+            let mut chars = arg.chars().skip(1).peekable();
+            while let Some(c) = chars.next() {
+                match c {
+                    '1' | '2' | 'a' | 'v' | 't' | 'o' | 'e' => {
+                        let rest: String = chars.collect();
+                        let val = if rest.is_empty() { args.next().ok_or_else(|| format!("option requires an argument -- '{}'", c))?.to_string_lossy().to_string() } else { rest };
+                        match c {
+                            '1' => opts.field1 = val.parse().map_err(|_| "invalid field number for -1")?,
+                            '2' => opts.field2 = val.parse().map_err(|_| "invalid field number for -2")?,
+                            'a' => {
+                                let n: usize = val.parse().map_err(|_| "invalid file number for -a")?;
+                                if n == 1 || n == 2 { opts.unpair[n - 1] = true; }
+                                else { return Err("invalid file number for -a".to_string()); }
+                            }
+                            'v' => {
+                                let n: usize = val.parse().map_err(|_| "invalid file number for -v")?;
+                                if n == 1 || n == 2 { opts.only_unpair[n - 1] = true; }
+                                else { return Err("invalid file number for -v".to_string()); }
+                            }
+                            't' => {
+                                if val.is_empty() { return Err("invalid separator character".to_string()); }
+                                opts.sep = val.as_bytes().first().copied();
+                            }
+                            'o' => opts.output_fields.extend(parse_fields(&val)?),
+                            'e' => opts.empty = Some(val.into_bytes()),
+                            _ => unreachable!(),
+                        }
+                        break;
+                    }
+                    'z' => opts.zero = true,
+                    'i' => opts.ignore_case = true,
+                    _ => return Err(format!("invalid option -- '{}'", c)),
+                }
+            }
+        } else {
+            opts.files.push(PathBuf::from(arg_os));
         }
     }
+    if opts.files.len() != 2 { return Err("extra operand or missing operand".to_string()); }
+    Ok(opts)
+}
 
-    let stdout = io::stdout();
-    let mut out = io::BufWriter::new(stdout.lock());
-    use io::Write;
+fn read_lines(path: &PathBuf, delim: u8) -> io::Result<Vec<Vec<u8>>> {
+    let mut reader: Box<dyn BufRead> = if path.as_os_str() == "-" {
+        Box::new(BufReader::new(io::stdin().lock()))
+    } else {
+        Box::new(BufReader::new(File::open(path)?))
+    };
+    let mut lines = Vec::new();
+    loop {
+        let mut line = Vec::new();
+        let n = reader.read_until(delim, &mut line)?;
+        if n == 0 { break; }
+        if line.last() == Some(&delim) { line.pop(); }
+        lines.push(line);
+    }
+    Ok(lines)
+}
 
-    for line in file2.lines() {
-        let line = line?;
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        if let Some(&key) = parts.first() {
-            if let Some(val1) = map.get(key) {
-                // GNU default join: output is join field, then remaining fields of file1, then file2
-                // separated by space. If a side has no remaining fields, no extra space.
-                write!(out, "{}", key)?;
-                for f in val1 {
-                    write!(out, " {}", f)?;
+fn split_fields<'a>(line: &'a [u8], sep: Option<u8>) -> Vec<&'a [u8]> {
+    match sep {
+        Some(s) => line.split(|&b| b == s).collect(),
+        None => line.split(|b| b.is_ascii_whitespace()).filter(|s| !s.is_empty()).collect(),
+    }
+}
+
+fn key<'a>(fields: &[&'a [u8]], n: usize) -> &'a [u8] {
+    fields.get(n - 1).copied().unwrap_or(b"")
+}
+
+fn cmp_keys(a: &[u8], b: &[u8], ignore_case: bool) -> std::cmp::Ordering {
+    if ignore_case { a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()) } else { a.cmp(b) }
+}
+
+fn write_pair<W: Write>(
+    out: &mut W,
+    key: &[u8],
+    f1: &[&[u8]],
+    f2: &[&[u8]],
+    opts: &Options,
+    sep: &[u8],
+) -> io::Result<()> {
+    let empty: &[u8] = opts.empty.as_deref().unwrap_or(b"");
+    let mut first = true;
+    let emit = |out: &mut W, val: &[u8], first: &mut bool| -> io::Result<()> {
+        if !*first { out.write_all(sep)?; }
+        *first = false;
+        let v = if val.is_empty() { empty } else { val };
+        out.write_all(v)
+    };
+    if opts.output_fields.is_empty() {
+        emit(out, key, &mut first)?;
+        let rest1 = if opts.field1 <= f1.len() { opts.field1 } else { 0 };
+        let rest2 = if opts.field2 <= f2.len() { opts.field2 } else { 0 };
+        for &f in f1.iter().skip(rest1) { emit(out, f, &mut first)?; }
+        for &f in f2.iter().skip(rest2) { emit(out, f, &mut first)?; }
+    } else {
+        for spec in &opts.output_fields {
+            let val = match spec {
+                FieldSpec::Join => key,
+                FieldSpec::File(1, n) => f1.get(n - 1).copied().unwrap_or(b""),
+                FieldSpec::File(2, n) => f2.get(n - 1).copied().unwrap_or(b""),
+                FieldSpec::File(_, _) => b"",
+            };
+            emit(out, val, &mut first)?;
+        }
+    }
+    out.write_all(if opts.zero { b"\0" } else { b"\n" })
+}
+
+fn main() {
+    let opts = match parse_args() {
+        Ok(o) => o,
+        Err(e) => { eprintln!("join: {}", e); std::process::exit(1); }
+    };
+    let delim = if opts.zero { b'\0' } else { b'\n' };
+    let sep = match opts.sep {
+        Some(s) => vec![s],
+        None => vec![b' '],
+    };
+    let lines1 = match read_lines(&opts.files[0], delim) {
+        Ok(v) => v,
+        Err(e) => { eprintln!("join: cannot open '{}': {}", opts.files[0].display(), e); std::process::exit(1); }
+    };
+    let lines2 = match read_lines(&opts.files[1], delim) {
+        Ok(v) => v,
+        Err(e) => { eprintln!("join: cannot open '{}': {}", opts.files[1].display(), e); std::process::exit(1); }
+    };
+    let fields1: Vec<Vec<&[u8]>> = lines1.iter().map(|l| split_fields(l, opts.sep)).collect();
+    let fields2: Vec<Vec<&[u8]>> = lines2.iter().map(|l| split_fields(l, opts.sep)).collect();
+
+    let out = io::stdout();
+    let mut out = io::BufWriter::new(out.lock());
+    let mut i = 0usize;
+    let mut j = 0usize;
+    while i < fields1.len() && j < fields2.len() {
+        let k1 = key(&fields1[i], opts.field1);
+        let k2 = key(&fields2[j], opts.field2);
+        match cmp_keys(k1, k2, opts.ignore_case) {
+            std::cmp::Ordering::Less => {
+                if opts.unpair[0] || opts.only_unpair[0] {
+                    let empty: Vec<&[u8]> = Vec::new();
+                    let _ = write_pair(&mut out, k1, &fields1[i], &empty, &opts, &sep);
                 }
-                for f in &parts[1..] {
-                    write!(out, " {}", f)?;
+                i += 1;
+            }
+            std::cmp::Ordering::Greater => {
+                if opts.unpair[1] || opts.only_unpair[1] {
+                    let empty: Vec<&[u8]> = Vec::new();
+                    let _ = write_pair(&mut out, k2, &empty, &fields2[j], &opts, &sep);
                 }
-                writeln!(out)?;
+                j += 1;
+            }
+            std::cmp::Ordering::Equal => {
+                let mut end1 = i + 1;
+                while end1 < fields1.len() && cmp_keys(key(&fields1[end1], opts.field1), k1, opts.ignore_case) == std::cmp::Ordering::Equal { end1 += 1; }
+                let mut end2 = j + 1;
+                while end2 < fields2.len() && cmp_keys(key(&fields2[end2], opts.field2), k2, opts.ignore_case) == std::cmp::Ordering::Equal { end2 += 1; }
+                if !opts.only_unpair[0] && !opts.only_unpair[1] {
+                    for a in &fields1[i..end1] {
+                        for b in &fields2[j..end2] {
+                            let _ = write_pair(&mut out, k1, a, b, &opts, &sep);
+                        }
+                    }
+                }
+                i = end1;
+                j = end2;
             }
         }
     }
-    Ok(())
+    while i < fields1.len() {
+        if opts.unpair[0] || opts.only_unpair[0] {
+            let empty: Vec<&[u8]> = Vec::new();
+            let _ = write_pair(&mut out, key(&fields1[i], opts.field1), &fields1[i], &empty, &opts, &sep);
+        }
+        i += 1;
+    }
+    while j < fields2.len() {
+        if opts.unpair[1] || opts.only_unpair[1] {
+            let empty: Vec<&[u8]> = Vec::new();
+            let _ = write_pair(&mut out, key(&fields2[j], opts.field2), &empty, &fields2[j], &opts, &sep);
+        }
+        j += 1;
+    }
+    let _ = out.flush();
 }
