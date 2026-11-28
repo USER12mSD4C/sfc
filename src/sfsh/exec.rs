@@ -188,14 +188,16 @@ pub fn execute_script(
     let ast = parser.parse();
 
     if let Some(err) = parser.error() {
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open("/tmp/sfsh-parse-error.log")
-        {
-            use std::io::Write;
-            let _ = writeln!(f, "ERROR {}", err);
-            let _ = writeln!(f, "INPUT {}", input);
+        if std::env::var_os("SFSH_DEBUG").is_some() {
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open("/tmp/sfsh-parse-error.log")
+            {
+                use std::io::Write;
+                let _ = writeln!(f, "ERROR {}", err);
+                let _ = writeln!(f, "INPUT {}", input);
+            }
         }
         eprintln!("sfsh: syntax error: {}", err);
         return 2;

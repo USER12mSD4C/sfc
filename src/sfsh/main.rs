@@ -6,7 +6,7 @@ use crate::sfsh::signal::{drain_signal_pipe, setup_signals};
 use crate::sfsh::vars::ShellVars;
 use rustyline::completion::FilenameCompleter;
 use rustyline::error::ReadlineError;
-use rustyline::highlight::{Highlighter, MatchingBracketHighlighter};
+use rustyline::highlight::Highlighter;
 use rustyline::{CompletionType, Config, Editor, Helper};
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -24,10 +24,10 @@ extern "C" fn handle_sighup(_sig: libc::c_int) {
 
 struct SFHelper {
     completer: FilenameCompleter,
-    highlighter: MatchingBracketHighlighter,
     commands: Vec<String>,
     aliases: HashMap<String, String>,
     heredoc_delimiter: std::cell::RefCell<Option<String>>,
+    last_highlight: std::cell::RefCell<Option<(String, Option<(usize, usize)>)>>,
 }
 
 impl rustyline::completion::Completer for SFHelper {
@@ -123,7 +123,7 @@ impl rustyline::hint::Hinter for SFHelper {
                 if cmd.starts_with(current_word) && cmd != current_word {
                     let hint_str = cmd[current_word.len()..].to_string();
                     return Some(CommandHint {
-                        display: format!("\x1b[38;2;90;90;90m{}\x1b[0m", hint_str),
+                        display: format!("{}{}{}", gray_fg(), hint_str, reset_code()),
                         completion: hint_str,
                     });
                 }
@@ -136,38 +136,35 @@ impl rustyline::hint::Hinter for SFHelper {
 }
 
 impl Highlighter for SFHelper {
-    fn highlight<'l>(&self, line: &'l str, _pos: usize) -> Cow<'l, str> {
+    fn highlight<'l>(&self, line: &'l str, pos: usize) -> Cow<'l, str> {
         if self.heredoc_delimiter.borrow().is_some() {
             return Cow::Borrowed(line);
         }
 
-        let trimmed = line.trim_start();
-        let leading = &line[..line.len() - trimmed.len()];
-
-        if trimmed.starts_with('#') {
-            let color = gray_fg();
-            return Cow::Owned(format!("{}{}{}{}", leading, color, trimmed, reset_code()));
+        let palette = Palette::current();
+        if palette.reset.is_empty() {
+            *self.last_highlight.borrow_mut() = Some((line.to_string(), None));
+            return Cow::Borrowed(line);
         }
 
-        let mut parts = trimmed.split_whitespace();
-        if let Some(first) = parts.next() {
-            let valid = is_valid_cmd(first, &self.aliases, &self.commands);
-            let color = if valid { green_bold() } else { red_bold() };
-            let rest = &trimmed[first.len()..];
-            Cow::Owned(format!(
-                "{}{}{}{}{}",
-                leading,
-                color,
-                first,
-                reset_code(),
-                rest
-            ))
-        } else {
-            self.highlighter.highlight(line, _pos)
-        }
+        let bracket = matching_bracket(line, pos);
+        let painted = paint_line(line, &palette, &self.aliases, &self.commands, bracket);
+        *self.last_highlight.borrow_mut() = Some((line.to_string(), bracket));
+        Cow::Owned(painted)
     }
-    fn highlight_char(&self, _line: &str, _pos: usize, _forced: bool) -> bool {
-        true
+
+    fn highlight_char(&self, line: &str, pos: usize, forced: bool) -> bool {
+        if forced {
+            return true;
+        }
+        if Palette::current().reset.is_empty() {
+            return false;
+        }
+        let bracket = matching_bracket(line, pos);
+        match self.last_highlight.borrow().as_ref() {
+            Some((last, last_bracket)) => last != line || *last_bracket != bracket,
+            None => true,
+        }
     }
 }
 
@@ -232,74 +229,497 @@ fn color_level() -> ColorLevel {
     *COLOR_LEVEL.get_or_init(detect_color_level)
 }
 
+/// All SGR sequences used by the shell. Built once per highlight instead of
+/// allocating a `String` for every color lookup on every keystroke.
+#[derive(Clone, Copy)]
+struct Palette {
+    green: &'static str,
+    green_bold: &'static str,
+    red: &'static str,
+    red_bold: &'static str,
+    purple: &'static str,
+    blue: &'static str,
+    gray: &'static str,
+    bracket: &'static str,
+    reset: &'static str,
+}
+
+impl Palette {
+    fn none() -> Self {
+        Self {
+            green: "",
+            green_bold: "",
+            red: "",
+            red_bold: "",
+            purple: "",
+            blue: "",
+            gray: "",
+            bracket: "",
+            reset: "",
+        }
+    }
+
+    fn basic() -> Self {
+        Self {
+            green: "\x1b[32m",
+            green_bold: "\x1b[1;32m",
+            red: "\x1b[31m",
+            red_bold: "\x1b[1;31m",
+            purple: "\x1b[35m",
+            blue: "\x1b[34m",
+            gray: "\x1b[90m",
+            bracket: "\x1b[1;4;34m",
+            reset: "\x1b[0m",
+        }
+    }
+
+    fn ansi256() -> Self {
+        Self {
+            green: "\x1b[38;5;114m",
+            green_bold: "\x1b[1;38;5;114m",
+            red: "\x1b[38;5;167m",
+            red_bold: "\x1b[1;38;5;167m",
+            purple: "\x1b[38;5;183m",
+            blue: "\x1b[38;5;117m",
+            gray: "\x1b[38;5;245m",
+            bracket: "\x1b[1;4;38;5;117m",
+            reset: "\x1b[0m",
+        }
+    }
+
+    fn truecolor() -> Self {
+        Self {
+            green: "\x1b[38;2;166;227;161m",
+            green_bold: "\x1b[1;38;2;166;227;161m",
+            red: "\x1b[38;2;243;139;168m",
+            red_bold: "\x1b[1;38;2;243;139;168m",
+            purple: "\x1b[38;2;203;166;247m",
+            blue: "\x1b[38;2;137;180;250m",
+            gray: "\x1b[38;2;90;90;90m",
+            bracket: "\x1b[1;4;38;2;137;180;250m",
+            reset: "\x1b[0m",
+        }
+    }
+
+    fn current() -> Self {
+        match color_level() {
+            ColorLevel::None => Self::none(),
+            ColorLevel::Basic => Self::basic(),
+            ColorLevel::Ansi256 => Self::ansi256(),
+            ColorLevel::True => Self::truecolor(),
+        }
+    }
+}
+
 fn reset_code() -> &'static str {
-    match color_level() {
-        ColorLevel::None => "",
-        _ => "\x1b[0m",
+    Palette::current().reset
+}
+
+fn green_fg() -> &'static str {
+    Palette::current().green
+}
+
+fn red_fg() -> &'static str {
+    Palette::current().red
+}
+
+fn purple_fg() -> &'static str {
+    Palette::current().purple
+}
+
+fn blue_fg() -> &'static str {
+    Palette::current().blue
+}
+
+fn gray_fg() -> &'static str {
+    Palette::current().gray
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum SpanKind {
+    Plain,
+    Comment,
+    Command,
+    BadCommand,
+    Assignment,
+    Variable,
+    Operator,
+    Flag,
+}
+
+fn is_op_char(c: char) -> bool {
+    matches!(c, '|' | '&' | ';' | '<' | '>' | '(' | ')' | '{' | '}')
+}
+
+fn bracket_pair(byte: u8) -> Option<(u8, u8)> {
+    match byte {
+        b'(' | b')' => Some((b'(', b')')),
+        b'[' | b']' => Some((b'[', b']')),
+        b'{' | b'}' => Some((b'{', b'}')),
+        _ => None,
     }
 }
 
-fn green_fg() -> String {
-    match color_level() {
-        ColorLevel::None => String::new(),
-        ColorLevel::Basic => "\x1b[32m".to_string(),
-        ColorLevel::Ansi256 => "\x1b[38;5;114m".to_string(),
-        ColorLevel::True => "\x1b[38;2;166;227;161m".to_string(),
+fn is_assignment_word(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if bytes.is_empty() || !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_') {
+        return false;
+    }
+    let mut i = 1;
+    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+        i += 1;
+    }
+    if bytes.get(i) == Some(&b'+') {
+        i += 1;
+    }
+    bytes.get(i) == Some(&b'=')
+}
+
+/// Consume a `$VAR`, `${...}` or `$(...)` span starting at `start`.
+fn consume_variable(line: &str, start: usize) -> usize {
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut i = start + 1;
+    if i >= len {
+        return i;
+    }
+    match bytes[i] {
+        b'(' | b'{' => {
+            let (open, close) = if bytes[i] == b'(' {
+                (b'(', b')')
+            } else {
+                (b'{', b'}')
+            };
+            let mut depth = 1usize;
+            i += 1;
+            while i < len {
+                match bytes[i] {
+                    b if b == open => depth += 1,
+                    b if b == close => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return i + 1;
+                        }
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            i
+        }
+        _ => {
+            let c = line[i..].chars().next().unwrap();
+            if matches!(c, '?' | '$' | '!' | '#' | '-' | '@' | '*') || c.is_ascii_digit() {
+                i + c.len_utf8()
+            } else {
+                while i < len {
+                    let c = line[i..].chars().next().unwrap();
+                    if !c.is_alphanumeric() && c != '_' {
+                        break;
+                    }
+                    i += c.len_utf8();
+                }
+                i
+            }
+        }
     }
 }
 
-fn green_bold() -> String {
-    match color_level() {
-        ColorLevel::None => String::new(),
-        ColorLevel::Basic => "\x1b[1;32m".to_string(),
-        ColorLevel::Ansi256 => "\x1b[1;38;5;114m".to_string(),
-        ColorLevel::True => "\x1b[1;38;2;166;227;161m".to_string(),
+fn tokenize_line(
+    line: &str,
+    aliases: &HashMap<String, String>,
+    commands: &[String],
+) -> Vec<(usize, usize, SpanKind)> {
+    let mut spans = Vec::new();
+    let len = line.len();
+    let mut i = 0usize;
+    let mut at_command = true;
+    let mut word_start = true;
+
+    while i < len {
+        let c = line[i..].chars().next().unwrap();
+        let clen = c.len_utf8();
+
+        if c.is_whitespace() {
+            spans.push((i, i + clen, SpanKind::Plain));
+            i += clen;
+            word_start = true;
+            continue;
+        }
+        if c == '\\' {
+            let mut end = i + clen;
+            if end < len {
+                end += line[end..].chars().next().unwrap().len_utf8();
+            }
+            spans.push((i, end, SpanKind::Plain));
+            i = end;
+            word_start = false;
+            continue;
+        }
+        if c == '#' && word_start {
+            spans.push((i, len, SpanKind::Comment));
+            break;
+        }
+        if c == '\'' {
+            let start = i;
+            i += clen;
+            while i < len {
+                let d = line[i..].chars().next().unwrap();
+                i += d.len_utf8();
+                if d == '\'' {
+                    break;
+                }
+            }
+            spans.push((start, i, SpanKind::Plain));
+            word_start = false;
+            continue;
+        }
+        if c == '"' {
+            spans.push((i, i + clen, SpanKind::Plain));
+            i += clen;
+            while i < len {
+                let d = line[i..].chars().next().unwrap();
+                if d == '"' {
+                    spans.push((i, i + d.len_utf8(), SpanKind::Plain));
+                    i += d.len_utf8();
+                    break;
+                }
+                let start = i;
+                if d == '$' {
+                    i = consume_variable(line, i);
+                    spans.push((start, i, SpanKind::Variable));
+                    continue;
+                }
+                if d == '\\' {
+                    i += d.len_utf8();
+                    if i < len {
+                        i += line[i..].chars().next().unwrap().len_utf8();
+                    }
+                } else {
+                    i += d.len_utf8();
+                    while i < len {
+                        let e = line[i..].chars().next().unwrap();
+                        if matches!(e, '"' | '$' | '\\') {
+                            break;
+                        }
+                        i += e.len_utf8();
+                    }
+                }
+                spans.push((start, i, SpanKind::Plain));
+            }
+            word_start = false;
+            continue;
+        }
+        if c == '$' {
+            let start = i;
+            i = consume_variable(line, i);
+            spans.push((start, i, SpanKind::Variable));
+            word_start = false;
+            continue;
+        }
+        if is_op_char(c) {
+            let start = i;
+            while i < len {
+                let d = line[i..].chars().next().unwrap();
+                if !is_op_char(d) {
+                    break;
+                }
+                i += d.len_utf8();
+                // Keep brackets as individual chars so the cursor match works.
+                if bracket_pair(d as u8).is_some() && d.is_ascii() {
+                    break;
+                }
+            }
+            spans.push((start, i, SpanKind::Operator));
+            word_start = true;
+            continue;
+        }
+
+        let start = i;
+        while i < len {
+            let d = line[i..].chars().next().unwrap();
+            if d.is_whitespace() || is_op_char(d) || matches!(d, '\'' | '"' | '$' | '\\') {
+                break;
+            }
+            i += d.len_utf8();
+        }
+        let text = &line[start..i];
+        let kind = if at_command {
+            if is_assignment_word(text) {
+                SpanKind::Assignment
+            } else {
+                if !matches!(
+                    text,
+                    "sudo" | "doas" | "nohup" | "stdbuf" | "env" | "command" | "time"
+                ) {
+                    at_command = false;
+                }
+                if is_valid_cmd(text, aliases, commands) {
+                    SpanKind::Command
+                } else {
+                    SpanKind::BadCommand
+                }
+            }
+        } else if text.starts_with('-') && text.len() > 1 {
+            SpanKind::Flag
+        } else if is_assignment_word(text) {
+            SpanKind::Assignment
+        } else {
+            SpanKind::Plain
+        };
+        spans.push((start, i, kind));
+        word_start = false;
+    }
+
+    spans
+}
+
+fn matching_bracket(line: &str, pos: usize) -> Option<(usize, usize)> {
+    let bytes = line.as_bytes();
+    let idx = if pos < bytes.len() && bracket_pair(bytes[pos]).is_some() {
+        pos
+    } else if pos > 0 && bracket_pair(bytes[pos - 1]).is_some() {
+        pos - 1
+    } else {
+        return None;
+    };
+    let (open, close) = bracket_pair(bytes[idx])?;
+    let mut stack: Vec<usize> = Vec::new();
+    let mut in_s = false;
+    let mut in_d = false;
+    let mut escaped = false;
+
+    if bytes[idx] == open {
+        for i in idx..bytes.len() {
+            let b = bytes[i];
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if b == b'\\' && !in_s {
+                escaped = true;
+                continue;
+            }
+            if b == b'\'' && !in_d {
+                in_s = !in_s;
+                continue;
+            }
+            if b == b'"' && !in_s {
+                in_d = !in_d;
+                continue;
+            }
+            if in_s || in_d {
+                continue;
+            }
+            if b == open {
+                stack.push(i);
+            } else if b == close {
+                if let Some(o) = stack.pop() {
+                    if o == idx {
+                        return Some((idx, i));
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
+        None
+    } else {
+        for i in 0..=idx {
+            let b = bytes[i];
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if b == b'\\' && !in_s {
+                escaped = true;
+                continue;
+            }
+            if b == b'\'' && !in_d {
+                in_s = !in_s;
+                continue;
+            }
+            if b == b'"' && !in_s {
+                in_d = !in_d;
+                continue;
+            }
+            if in_s || in_d {
+                continue;
+            }
+            if b == open {
+                stack.push(i);
+            } else if b == close {
+                stack.pop();
+            }
+        }
+        stack.last().copied().map(|o| (o, idx))
     }
 }
 
-fn red_fg() -> String {
-    match color_level() {
-        ColorLevel::None => String::new(),
-        ColorLevel::Basic => "\x1b[31m".to_string(),
-        ColorLevel::Ansi256 => "\x1b[38;5;167m".to_string(),
-        ColorLevel::True => "\x1b[38;2;243;139;168m".to_string(),
+fn emit_span(out: &mut String, text: &str, color: &str, palette: &Palette) {
+    if text.is_empty() {
+        return;
+    }
+    if color.is_empty() {
+        out.push_str(text);
+    } else {
+        out.push_str(color);
+        out.push_str(text);
+        out.push_str(palette.reset);
     }
 }
 
-fn red_bold() -> String {
-    match color_level() {
-        ColorLevel::None => String::new(),
-        ColorLevel::Basic => "\x1b[1;31m".to_string(),
-        ColorLevel::Ansi256 => "\x1b[1;38;5;167m".to_string(),
-        ColorLevel::True => "\x1b[1;38;2;243;139;168m".to_string(),
+fn push_span(
+    out: &mut String,
+    text: &str,
+    base: usize,
+    color: &'static str,
+    palette: &Palette,
+    bracket: Option<(usize, usize)>,
+) {
+    let Some((a, b)) = bracket else {
+        emit_span(out, text, color, palette);
+        return;
+    };
+
+    let mut seg_start = 0usize;
+    for (rel, ch) in text.char_indices() {
+        let abs = base + rel;
+        if abs != a && abs != b {
+            continue;
+        }
+        emit_span(out, &text[seg_start..rel], color, palette);
+        out.push_str(palette.bracket);
+        out.push(ch);
+        out.push_str(palette.reset);
+        seg_start = rel + ch.len_utf8();
     }
+    emit_span(out, &text[seg_start..], color, palette);
 }
 
-fn purple_fg() -> String {
-    match color_level() {
-        ColorLevel::None => String::new(),
-        ColorLevel::Basic => "\x1b[35m".to_string(),
-        ColorLevel::Ansi256 => "\x1b[38;5;183m".to_string(),
-        ColorLevel::True => "\x1b[38;2;203;166;247m".to_string(),
+fn paint_line(
+    line: &str,
+    palette: &Palette,
+    aliases: &HashMap<String, String>,
+    commands: &[String],
+    bracket: Option<(usize, usize)>,
+) -> String {
+    let spans = tokenize_line(line, aliases, commands);
+    let mut out = String::with_capacity(line.len() + spans.len() * 8);
+    for (start, end, kind) in spans {
+        let color = match kind {
+            SpanKind::Plain => "",
+            SpanKind::Comment => palette.gray,
+            SpanKind::Command => palette.green_bold,
+            SpanKind::BadCommand => palette.red_bold,
+            SpanKind::Assignment => palette.blue,
+            SpanKind::Variable => palette.purple,
+            SpanKind::Operator => palette.gray,
+            SpanKind::Flag => palette.gray,
+        };
+        push_span(&mut out, &line[start..end], start, color, palette, bracket);
     }
-}
-
-fn blue_fg() -> String {
-    match color_level() {
-        ColorLevel::None => String::new(),
-        ColorLevel::Basic => "\x1b[34m".to_string(),
-        ColorLevel::Ansi256 => "\x1b[38;5;117m".to_string(),
-        ColorLevel::True => "\x1b[38;2;137;180;250m".to_string(),
-    }
-}
-
-fn gray_fg() -> String {
-    match color_level() {
-        ColorLevel::None => String::new(),
-        ColorLevel::Basic => "\x1b[90m".to_string(),
-        ColorLevel::Ansi256 => "\x1b[38;5;245m".to_string(),
-        ColorLevel::True => "\x1b[38;2;90;90;90m".to_string(),
-    }
+    out
 }
 
 fn get_hostname() -> &'static str {
@@ -419,9 +839,16 @@ fn get_all_commands(aliases: &HashMap<String, String>) -> Vec<String> {
         res.push(a.clone());
     }
     if let Ok(path) = env::var("PATH") {
+        use std::os::unix::fs::PermissionsExt;
         for dir in env::split_paths(&path) {
             if let Ok(entries) = fs::read_dir(dir) {
                 for e in entries.flatten() {
+                    let Ok(meta) = e.metadata() else {
+                        continue;
+                    };
+                    if !meta.is_file() || meta.permissions().mode() & 0o111 == 0 {
+                        continue;
+                    }
                     if let Ok(name) = e.file_name().into_string() {
                         res.push(name);
                     }
@@ -953,10 +1380,11 @@ pub fn sfsh_main() -> Result<(), ReadlineError> {
         _ => {}
     }
     let cli = parse_shell_cli(&args);
-    if !std::io::stdin().is_terminal()
-        || cli.command.is_some()
-        || cli.script.is_some()
-        || cli.use_stdin
+    if env::var_os("SFSH_DEBUG").is_some()
+        && (!std::io::stdin().is_terminal()
+            || cli.command.is_some()
+            || cli.script.is_some()
+            || cli.use_stdin)
     {
         if let Ok(mut f) = std::fs::OpenOptions::new()
             .create(true)
@@ -1100,10 +1528,10 @@ pub fn sfsh_main() -> Result<(), ReadlineError> {
     let mut rl = Editor::with_config(config)?;
     let h = SFHelper {
         completer: FilenameCompleter::new(),
-        highlighter: MatchingBracketHighlighter::new(),
         commands: get_all_commands(&aliases),
         aliases: aliases.clone(),
         heredoc_delimiter: std::cell::RefCell::new(None),
+        last_highlight: std::cell::RefCell::new(None),
     };
     rl.set_helper(Some(h));
 
@@ -1307,4 +1735,116 @@ fn detect_heredoc_start(line: &str) -> Option<String> {
     }
 
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn commands() -> Vec<String> {
+        vec!["./run".to_string(), "echo".to_string()]
+    }
+
+    fn hl(line: &str) -> String {
+        paint_line(
+            line,
+            &Palette::truecolor(),
+            &HashMap::new(),
+            &commands(),
+            matching_bracket(line, line.len()),
+        )
+    }
+
+    #[test]
+    fn leading_comment_is_gray() {
+        let p = Palette::truecolor();
+        assert_eq!(hl("  # note"), format!("  {}# note{}", p.gray, p.reset));
+    }
+
+    #[test]
+    fn assignments_are_blue_and_command_is_green() {
+        let p = Palette::truecolor();
+        assert_eq!(
+            hl("VALUE=1 echo arg"),
+            format!(
+                "{}VALUE=1{} {}{}{} arg",
+                p.blue, p.reset, p.green_bold, "echo", p.reset
+            )
+        );
+        assert_eq!(
+            hl("A+=1 B=2 echo"),
+            format!(
+                "{}A+=1{} {}B=2{} {}{}{}",
+                p.blue, p.reset, p.blue, p.reset, p.green_bold, "echo", p.reset
+            )
+        );
+    }
+
+    #[test]
+    fn inline_comment_is_gray_but_quoted_hash_is_plain() {
+        let p = Palette::truecolor();
+        let out = hl("echo \"# not\" # yes");
+        assert!(out.contains(&format!("{}# yes{}", p.gray, p.reset)));
+        assert!(!out.contains(&format!("{}# not", p.gray)));
+    }
+
+    #[test]
+    fn variables_and_operators_are_colored() {
+        let p = Palette::truecolor();
+        let out = hl("echo $HOME | other");
+        assert!(out.contains(&format!("{}$HOME{}", p.purple, p.reset)));
+        assert!(out.contains(&format!("{}|{}", p.gray, p.reset)));
+    }
+
+    #[test]
+    fn flags_are_dim() {
+        let p = Palette::truecolor();
+        let out = hl("echo -rf --long");
+        assert!(out.contains(&format!("{}-rf{}", p.gray, p.reset)));
+        assert!(out.contains(&format!("{}--long{}", p.gray, p.reset)));
+    }
+
+    #[test]
+    fn matching_bracket_is_marked_at_cursor() {
+        let p = Palette::truecolor();
+        let line = "(echo hi)";
+        assert_eq!(matching_bracket(line, 0), Some((0, 8)));
+        let out = paint_line(
+            line,
+            &p,
+            &HashMap::new(),
+            &commands(),
+            matching_bracket(line, 0),
+        );
+        assert!(out.contains(&format!("{}({}", p.bracket, p.reset)));
+        assert!(out.contains(&format!("{}){}", p.bracket, p.reset)));
+    }
+
+    #[test]
+    fn no_color_palette_returns_plain_text() {
+        assert_eq!(
+            paint_line(
+                "VALUE=1 echo # hi",
+                &Palette::none(),
+                &HashMap::new(),
+                &commands(),
+                None,
+            ),
+            "VALUE=1 echo # hi"
+        );
+    }
+
+    #[test]
+    fn assignment_word_shapes() {
+        for word in ["FOO=1", "FOO+=1", "A_B=", "_X=y"] {
+            assert!(is_assignment_word(word), "{} should be an assignment", word);
+        }
+        for word in ["1FOO=x", "==", "foo-bar=x", "FOO", "echo"] {
+            assert!(
+                !is_assignment_word(word),
+                "{} should not be an assignment",
+                word
+            );
+        }
+    }
 }
