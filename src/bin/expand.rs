@@ -1,60 +1,158 @@
 use std::env;
 use std::fs::File;
-use std::io::{self, Read, Write};
-use std::path::Path;
+use std::io::{self, BufReader, Read, Write};
+use std::path::PathBuf;
+use std::process::ExitCode;
 
-fn main() -> io::Result<()> {
-    let args: Vec<_> = env::args_os().collect();
-    let mut tab_size = 8;
-    let mut file_path = None;
+struct Options {
+    tab_stops: Vec<usize>,
+    files: Vec<PathBuf>,
+}
 
-    let mut i = 1;
-    while i < args.len() {
-        let s = args[i].to_string_lossy();
-        if s == "-t" && i + 1 < args.len() {
-            tab_size = args[i + 1].to_string_lossy().parse().unwrap_or(8);
-            i += 2;
-        } else if s.starts_with('-') {
-            eprintln!("expand: invalid option: {}", s);
-            std::process::exit(1);
+fn parse_stops(s: &str) -> Result<Vec<usize>, String> {
+    let mut stops = Vec::new();
+    for part in s.split(',') {
+        let n: usize = part
+            .parse()
+            .map_err(|_| format!("invalid tab stop: '{}'", part))?;
+        if n == 0 {
+            return Err("invalid tab stop: '0'".to_string());
+        }
+        stops.push(n);
+    }
+    if stops.is_empty() {
+        return Err("invalid tab stop list".to_string());
+    }
+    Ok(stops)
+}
+
+fn parse_args() -> Result<Options, String> {
+    let mut tab_stops = vec![8usize];
+    let mut files: Vec<PathBuf> = Vec::new();
+    let mut args = env::args_os().skip(1).peekable();
+
+    while let Some(arg_os) = args.next() {
+        let arg = arg_os.to_string_lossy().to_string();
+        if arg == "--" {
+            for a in args.by_ref() {
+                files.push(PathBuf::from(a));
+            }
+            break;
+        } else if arg == "-t" || arg == "--tabs" {
+            let val = args.next().ok_or("option requires an argument -- 't'")?;
+            tab_stops = parse_stops(&val.to_string_lossy())?;
+        } else if let Some(rest) = arg.strip_prefix("-t") {
+            if rest.is_empty() {
+                return Err("option requires an argument -- 't'".to_string());
+            }
+            tab_stops = parse_stops(rest)?;
+        } else if let Some(val) = arg.strip_prefix("--tabs=") {
+            tab_stops = parse_stops(val)?;
+        } else if arg == "--help" {
+            println!("Usage: expand [OPTION]... [FILE]...");
+            std::process::exit(0);
+        } else if arg == "--version" {
+            println!("expand (sfc coreutils) 0.1.0");
+            std::process::exit(0);
+        } else if arg.starts_with('-') && arg.len() > 1 {
+            return Err(format!("invalid option -- '{}'", arg.chars().nth(1).unwrap()));
         } else {
-            file_path = Some(s.into_owned());
-            i += 1;
+            files.push(PathBuf::from(arg_os));
         }
     }
 
-    let mut reader: Box<dyn Read> = if let Some(ref path) = file_path {
-        Box::new(File::open(Path::new(path))?)
-    } else {
-        Box::new(io::stdin())
-    };
+    Ok(Options { tab_stops, files })
+}
 
-    let mut stdout = io::stdout().lock();
-    let mut buffer = [0u8; 16384];
-    let mut col = 0;
+fn next_tab_stop(stops: &[usize], col: usize) -> usize {
+    for &stop in stops {
+        if stop > col {
+            return stop;
+        }
+    }
+    // A single tab stop is repeated; an explicit list is not.
+    if stops.len() == 1 {
+        let step = stops[0];
+        return (col / step + 1) * step;
+    }
+    col + 1
+}
 
+fn process<R: Read, W: Write>(r: &mut R, w: &mut W, stops: &[usize]) -> io::Result<()> {
+    let mut buf = [0u8; 64 * 1024];
+    let mut col = 0usize;
     loop {
-        let n = reader.read(&mut buffer)?;
+        let n = r.read(&mut buf)?;
         if n == 0 {
             break;
         }
-
-        for &b in &buffer[..n] {
-            if b == b'\t' {
-                let spaces = tab_size - (col % tab_size);
-                for _ in 0..spaces {
-                    stdout.write_all(b" ")?;
+        for &b in &buf[..n] {
+            match b {
+                b'\t' => {
+                    let stop = next_tab_stop(stops, col);
+                    for _ in col..stop {
+                        w.write_all(b" ")?;
+                    }
+                    col = stop;
                 }
-                col += spaces;
-            } else {
-                stdout.write_all(&[b])?;
-                if b == b'\n' {
+                b'\n' => {
+                    w.write_all(&[b])?;
                     col = 0;
-                } else {
+                }
+                0x08 => {
+                    w.write_all(&[b])?;
+                    col = col.saturating_sub(1);
+                }
+                _ => {
+                    w.write_all(&[b])?;
                     col += 1;
                 }
             }
         }
     }
     Ok(())
+}
+
+fn main() -> ExitCode {
+    let opts = match parse_args() {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("expand: {}", e);
+            return ExitCode::from(1);
+        }
+    };
+
+    let files = if opts.files.is_empty() {
+        vec![PathBuf::from("-")]
+    } else {
+        opts.files
+    };
+    let stdout = io::stdout();
+    let mut out = io::BufWriter::new(stdout.lock());
+    let mut had_error = false;
+
+    for path in &files {
+        let res = if path.as_os_str() == "-" {
+            process(&mut io::stdin().lock(), &mut out, &opts.tab_stops)
+        } else {
+            match File::open(path) {
+                Ok(f) => process(&mut BufReader::new(f), &mut out, &opts.tab_stops),
+                Err(e) => {
+                    eprintln!("expand: {}: {}", path.display(), e);
+                    had_error = true;
+                    continue;
+                }
+            }
+        };
+        if let Err(e) = res {
+            eprintln!("expand: {}: {}", path.display(), e);
+            had_error = true;
+        }
+    }
+
+    if had_error {
+        ExitCode::from(1)
+    } else {
+        ExitCode::from(0)
+    }
 }

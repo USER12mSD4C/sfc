@@ -13,6 +13,9 @@ Encode or decode FILE (standard input by default) with the selected encoding.\n\
       --base32hex    encode with extended hex Base32\n\
       --base16       encode with Base16\n\
   -d, --decode       decode data\n\
+  -i, --ignore-garbage  when decoding, ignore non-alphabet characters\n\
+  -w, --wrap=COLS    wrap encoded lines after COLS character (default 76).\n\
+                     Use 0 to disable line wrapping\n\
       --help     display this help and exit\n\
       --version  output version information and exit";
 
@@ -100,10 +103,12 @@ fn encode(data: &[u8], enc: &Encoding) -> Vec<u8> {
     out
 }
 
-fn decode(data: &[u8], enc: &Encoding) -> Option<Vec<u8>> {
+fn decode(data: &[u8], enc: &Encoding, ignore_garbage: bool) -> Option<Vec<u8>> {
     let mut map = [None; 256];
     for (idx, &ch) in enc.alphabet.iter().enumerate() {
         map[ch as usize] = Some(idx as u8);
+        let lower = (ch as char).to_ascii_lowercase() as u8;
+        map[lower as usize] = Some(idx as u8);
     }
     if enc.name == "base16" {
         for ch in b'a'..=b'f' {
@@ -117,17 +122,11 @@ fn decode(data: &[u8], enc: &Encoding) -> Option<Vec<u8>> {
     let mut saw_pad = false;
 
     for &ch in data {
-        if ch.is_ascii_whitespace() {
-            continue;
-        }
-        if ch == b'=' {
-            saw_pad = true;
-            continue;
-        }
-        if saw_pad {
-            return None;
-        }
-        let value = map[ch as usize]? as u32;
+        if ch.is_ascii_whitespace() { continue; }
+        if ch == b'=' { saw_pad = true; continue; }
+        if saw_pad { if ignore_garbage { continue; } return None; }
+        let Some(v) = map[ch as usize] else { if ignore_garbage { continue; } return None; };
+        let value = v as u32;
         acc = (acc << enc.bits) | value;
         bits += enc.bits;
         if bits >= 8 {
@@ -141,58 +140,61 @@ fn decode(data: &[u8], enc: &Encoding) -> Option<Vec<u8>> {
 fn main() -> io::Result<()> {
     let args: Vec<String> = env::args().skip(1).collect();
     let mut decode_mode = false;
+    let mut ignore_garbage = false;
+    let mut wrap: usize = 76;
     let mut enc = BASE64;
     let mut file_path: Option<String> = None;
-
-    for arg in args {
-        if let Some(found) = encoding_for(&arg) {
-            enc = found;
-        } else {
-            match arg.as_str() {
-                "-d" | "--decode" => decode_mode = true,
-                "--help" => {
-                    println!("{}", HELP);
-                    return Ok(());
-                }
-                "--version" => {
-                    println!("{}", VERSION);
-                    return Ok(());
-                }
-                "-" => file_path = Some(arg),
-                _ if arg.starts_with('-') => {
-                    eprintln!("basenc: unrecognized option '{}'", arg);
-                    std::process::exit(1);
-                }
-                _ => file_path = Some(arg),
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if let Some(found) = encoding_for(arg) { enc = found; i += 1; continue; }
+        match arg.as_str() {
+            "-d" | "--decode" => { decode_mode = true; i += 1; }
+            "-i" | "--ignore-garbage" => { ignore_garbage = true; i += 1; }
+            "-w" | "--wrap" => {
+                i += 1;
+                if i >= args.len() { eprintln!("basenc: option requires an argument -- 'w'"); std::process::exit(1); }
+                wrap = args[i].parse().unwrap_or_else(|_| { eprintln!("basenc: invalid wrap size: '{}'", args[i]); std::process::exit(1); });
+                i += 1;
             }
+            "--help" => { println!("{}", HELP); return Ok(()); }
+            "--version" => { println!("{}", VERSION); return Ok(()); }
+            "-" => { file_path = Some(arg.clone()); i += 1; }
+            _ if arg.starts_with("--wrap=") => {
+                let v = &arg["--wrap=".len()..];
+                wrap = v.parse().unwrap_or_else(|_| { eprintln!("basenc: invalid wrap size: '{}'", v); std::process::exit(1); });
+                i += 1;
+            }
+            _ if arg.starts_with("-w") && arg.len() > 2 => {
+                let v = &arg[2..];
+                wrap = v.parse().unwrap_or_else(|_| { eprintln!("basenc: invalid wrap size: '{}'", v); std::process::exit(1); });
+                i += 1;
+            }
+            _ if arg.starts_with('-') && arg.len() > 1 => {
+                let mut recognized = true;
+                for c in arg[1..].chars() { match c { 'd' => decode_mode = true, 'i' => ignore_garbage = true, _ => { recognized = false; break; } } }
+                if recognized { i += 1; } else { eprintln!("basenc: unrecognized option '{}'", arg); std::process::exit(1); }
+            }
+            _ => { file_path = Some(arg.clone()); i += 1; }
         }
     }
 
     let mut buffer = Vec::new();
     match file_path {
-        Some(ref path) if path != "-" => {
-            File::open(Path::new(path))?.read_to_end(&mut buffer)?;
-        }
-        _ => {
-            io::stdin().read_to_end(&mut buffer)?;
-        }
+        Some(ref path) if path != "-" => { File::open(Path::new(path))?.read_to_end(&mut buffer)?; }
+        _ => { io::stdin().read_to_end(&mut buffer)?; }
     }
 
     let mut stdout = io::stdout().lock();
     if decode_mode {
-        match decode(&buffer, &enc) {
+        match decode(&buffer, &enc, ignore_garbage) {
             Some(decoded) => stdout.write_all(&decoded)?,
-            None => {
-                eprintln!("basenc: invalid input");
-                std::process::exit(1);
-            }
+            None => { eprintln!("basenc: invalid input"); std::process::exit(1); }
         }
     } else {
         let encoded = encode(&buffer, &enc);
-        for chunk in encoded.chunks(76) {
-            stdout.write_all(chunk)?;
-            stdout.write_all(b"\n")?;
-        }
+        if wrap == 0 { stdout.write_all(&encoded)?; }
+        else { for chunk in encoded.chunks(wrap) { stdout.write_all(chunk)?; stdout.write_all(b"\n")?; } }
     }
     Ok(())
 }

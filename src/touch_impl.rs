@@ -92,17 +92,15 @@ fn parse_args() -> Result<Options, String> {
                 opts.timestamp = Some(args.next().ok_or("-t requires argument")?);
                 continue;
             }
+            if arg == "-d" {
+                opts.date_string = Some(args.next().ok_or("-d requires argument")?);
+                continue;
+            }
 
             for c in arg.chars().skip(1) {
                 match c {
-                    'a' => {
-                        opts.access = true;
-                        opts.modification = false;
-                    }
-                    'm' => {
-                        opts.modification = true;
-                        opts.access = false;
-                    }
+                    'a' => opts.access = true,
+                    'm' => opts.modification = true,
                     'c' => opts.no_create = true,
                     'h' => opts.no_dereference = true,
                     _ => return Err(format!("invalid option -- '{}'", c)),
@@ -194,7 +192,9 @@ fn parse_timestamp(s: &str) -> Result<i64, String> {
 fn parse_date_string(s: &str) -> Result<i64, String> {
     let formats = [
         "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%dT%H:%M:%S",
         "%Y-%m-%d %H:%M",
+        "%Y-%m-%dT%H:%M",
         "%Y-%m-%d",
         "%d %b %Y %H:%M:%S",
         "%d %b %Y %H:%M",
@@ -207,6 +207,7 @@ fn parse_date_string(s: &str) -> Result<i64, String> {
         let mut tm = unsafe { std::mem::zeroed::<libc::tm>() };
         let res = unsafe { libc::strptime(c_str.as_ptr(), c_fmt.as_ptr(), &mut tm) };
         if !res.is_null() {
+            tm.tm_isdst = -1;
             let timestamp = unsafe { libc::mktime(&mut tm) };
             if timestamp != -1 {
                 return Ok(timestamp as i64);
@@ -273,16 +274,11 @@ fn main() -> ExitCode {
         }
 
         let res = if let Ok(m) = meta {
-            let new_atime = if opts.modification && !opts.access {
-                m.atime()
-            } else {
-                atime
-            };
-            let new_mtime = if opts.access && !opts.modification {
-                m.mtime()
-            } else {
-                mtime
-            };
+            // With neither -a nor -m both times change; with both, both change.
+            let change_access = opts.access || !opts.modification;
+            let change_modification = opts.modification || !opts.access;
+            let new_atime = if change_access { atime } else { m.atime() };
+            let new_mtime = if change_modification { mtime } else { m.mtime() };
 
             let times = [
                 libc::timespec {
@@ -294,25 +290,20 @@ fn main() -> ExitCode {
                     tv_nsec: 0,
                 },
             ];
-            if opts.no_dereference {
-                unsafe {
-                    libc::utimensat(
-                        libc::AT_FDCWD,
-                        file.as_ptr() as *const i8,
-                        times.as_ptr(),
-                        libc::AT_SYMLINK_NOFOLLOW,
-                    )
+            let c_file = match CString::new(file.as_bytes()) {
+                Ok(c) => c,
+                Err(_) => {
+                    eprintln!("touch: invalid path '{}'", file);
+                    had_error = true;
+                    continue;
                 }
+            };
+            let flags = if opts.no_dereference {
+                libc::AT_SYMLINK_NOFOLLOW
             } else {
-                unsafe {
-                    libc::utimensat(
-                        libc::AT_FDCWD,
-                        file.as_ptr() as *const i8,
-                        times.as_ptr(),
-                        0,
-                    )
-                }
-            }
+                0
+            };
+            unsafe { libc::utimensat(libc::AT_FDCWD, c_file.as_ptr(), times.as_ptr(), flags) }
         } else {
             let file_res = OpenOptions::new().write(true).create(true).open(file);
             match file_res {

@@ -270,14 +270,15 @@ fn process<R: Read + BufRead, W: Write>(
             *line_counter += 1;
         }
 
-        if opts.show_nonprinting || opts.show_tabs {
-            for &b in &buf {
-                if b == b'\n' {
-                    break;
-                }
+        // A final line without a newline must stay without one, even with -E/-v.
+        let has_newline = buf.last() == Some(&b'\n');
+        let content_len = if has_newline { buf.len() - 1 } else { buf.len() };
+
+        if opts.show_nonprinting || opts.show_tabs || opts.show_ends {
+            for &b in &buf[..content_len] {
                 if opts.show_tabs && b == b'\t' {
                     writer.write_all(b"^I")?;
-                } else if opts.show_nonprinting {
+                } else if opts.show_nonprinting && b != b'\t' {
                     if b < 32 {
                         writer.write_all(&[b'^', b + 64])?;
                     } else if b == 127 {
@@ -297,17 +298,14 @@ fn process<R: Read + BufRead, W: Write>(
                     writer.write_all(&[b])?;
                 }
             }
-            if opts.show_ends {
-                writer.write_all(b"$")?;
+            if has_newline {
+                if opts.show_ends {
+                    writer.write_all(b"$")?;
+                }
+                writer.write_all(b"\n")?;
             }
-            writer.write_all(b"\n")?;
         } else {
-            if opts.show_ends {
-                writer.write_all(&buf[..n - 1])?;
-                writer.write_all(b"$\n")?;
-            } else {
-                writer.write_all(&buf)?;
-            }
+            writer.write_all(&buf)?;
         }
     }
     Ok(())

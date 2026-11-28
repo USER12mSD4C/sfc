@@ -115,6 +115,8 @@ fn parse_args() -> Result<Options, String> {
         }
     }
 
+    if lines == Some(0) { return Err("invalid number of lines: '0'".to_string()); }
+    if bytes == Some(0) { return Err("invalid number of bytes: '0'".to_string()); }
     if lines.is_none() && bytes.is_none() {
         lines = Some(1000);
     }

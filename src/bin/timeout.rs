@@ -1,8 +1,12 @@
 use std::env;
-use std::os::unix::process::ExitStatusExt;
+use std::ffi::OsString;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::Command;
 use std::thread;
 use std::time::Duration;
+
+const VERSION: &str = "timeout (sfc coreutils) 0.1.0";
+const HELP: &str = "Usage: timeout [OPTION] DURATION COMMAND [ARG]...\n  or:  timeout [OPTION]\nStart COMMAND, and kill it if still running after DURATION.\n\n  -k, --kill-after=DURATION  also send a KILL signal if COMMAND is still\n                             running this long after the initial signal\n  -s, --signal=SIGNAL        specify the signal to be sent on timeout;\n                             SIGNAL may be a name like 'HUP' or a number\n  -f, --foreground           when not running timeout directly from a shell\n                             prompt, allow COMMAND to read from the TTY\n  -p, --preserve-status      exit with the same status as COMMAND, even when\n                             the command times out\n      --help     display this help and exit\n      --version  output version information and exit";
 
 fn parse_duration(s: &str) -> Result<Duration, String> {
     if s.is_empty() {
@@ -16,9 +20,7 @@ fn parse_duration(s: &str) -> Result<Duration, String> {
         Some(c) if c.is_ascii_digit() || c == b'.' => (s, 1.0f64),
         _ => return Err(format!("invalid duration: {}", s)),
     };
-    let secs: f64 = num_str
-        .parse()
-        .map_err(|_| format!("invalid duration: {}", s))?;
+    let secs: f64 = num_str.parse().map_err(|_| format!("invalid duration: {}", s))?;
     if secs < 0.0 || !secs.is_finite() {
         return Err(format!("invalid duration: {}", s));
     }
@@ -29,42 +31,107 @@ fn parse_duration(s: &str) -> Result<Duration, String> {
     Ok(Duration::from_nanos(nanos as u64))
 }
 
+fn parse_signal(s: &str) -> Result<i32, String> {
+    let t = s.trim().to_ascii_uppercase();
+    let t = t.strip_prefix("SIG").unwrap_or(&t);
+    if let Ok(n) = t.parse::<i32>() { return Ok(n); }
+    let n = match t {
+        "HUP" => 1, "INT" => 2, "QUIT" => 3, "ILL" => 4, "TRAP" => 5, "ABRT" => 6, "BUS" => 7,
+        "FPE" => 8, "KILL" => 9, "USR1" => 10, "SEGV" => 11, "USR2" => 12, "PIPE" => 13,
+        "ALRM" => 14, "TERM" => 15, "STKFLT" => 16, "CHLD" => 17, "CONT" => 18, "STOP" => 19,
+        "TSTP" => 20, "TTIN" => 21, "TTOU" => 22, "URG" => 23, "XCPU" => 24, "XFSZ" => 25,
+        "VTALRM" => 26, "PROF" => 27, "WINCH" => 28, "IO" => 29, "PWR" => 30, "SYS" => 31,
+        _ => return Err(format!("invalid signal '{}'", s)),
+    };
+    Ok(n)
+}
+
 fn main() {
-    let args: Vec<_> = env::args_os().collect();
-    if args.len() < 3 {
-        eprintln!("Usage: timeout <duration> <command> [arguments ...]");
+    let args: Vec<OsString> = env::args_os().collect();
+    let mut signal: i32 = libc::SIGTERM;
+    let mut kill_after: Option<Duration> = None;
+    let mut preserve_status = false;
+    let mut foreground = false;
+    let mut i = 1usize;
+    while i < args.len() {
+        let s = args[i].to_string_lossy();
+        if s == "--" { i += 1; break; }
+        if s == "--help" { println!("{}", HELP); return; }
+        if s == "--version" { println!("{}", VERSION); return; }
+        if s == "-p" || s == "--preserve-status" { preserve_status = true; i += 1; continue; }
+        if s == "-f" || s == "--foreground" { foreground = true; i += 1; continue; }
+        if s == "-k" || s == "--kill-after" {
+            i += 1;
+            if i >= args.len() { eprintln!("timeout: option requires an argument -- 'k'"); std::process::exit(125); }
+            let v = args[i].to_string_lossy();
+            kill_after = Some(match parse_duration(&v) { Ok(d) => d, Err(_) => { eprintln!("timeout: invalid time interval '{}'", v); std::process::exit(125); } });
+            i += 1; continue;
+        }
+        if let Some(v) = s.strip_prefix("--kill-after=") {
+            kill_after = Some(match parse_duration(v) { Ok(d) => d, Err(_) => { eprintln!("timeout: invalid time interval '{}'", v); std::process::exit(125); } });
+            i += 1; continue;
+        }
+        if s == "-s" || s == "--signal" {
+            i += 1;
+            if i >= args.len() { eprintln!("timeout: option requires an argument -- 's'"); std::process::exit(125); }
+            let v = args[i].to_string_lossy();
+            signal = match parse_signal(&v) { Ok(sg) => sg, Err(e) => { eprintln!("timeout: {}", e); std::process::exit(125); } };
+            i += 1; continue;
+        }
+        if let Some(v) = s.strip_prefix("--signal=") {
+            signal = match parse_signal(v) { Ok(sg) => sg, Err(e) => { eprintln!("timeout: {}", e); std::process::exit(125); } };
+            i += 1; continue;
+        }
+        if s.starts_with('-') && s.len() > 1 {
+            // try -SIGNAL
+            let rest = &s[1..];
+            if let Ok(sg) = parse_signal(rest) { signal = sg; i += 1; continue; }
+            eprintln!("timeout: unrecognized option '{}'", s);
+            std::process::exit(125);
+        }
+        break;
+    }
+
+    if i >= args.len() {
+        eprintln!("timeout: missing operand");
+        std::process::exit(125);
+    }
+    let dur_str = args[i].to_string_lossy();
+    let dur = match parse_duration(&dur_str) { Ok(d) => d, Err(_) => { eprintln!("timeout: invalid time interval '{}'", dur_str); std::process::exit(125); } };
+    i += 1;
+    if i >= args.len() {
+        eprintln!("timeout: missing operand");
         std::process::exit(125);
     }
 
-    let sec_str = args[1].to_string_lossy();
-    let dur = match parse_duration(&sec_str) {
-        Ok(d) => d,
-        Err(_) => {
-            eprintln!("timeout: invalid time interval '{}'", sec_str);
-            std::process::exit(125);
-        }
-    };
+    let cmd = &args[i];
+    let cmd_args = &args[i + 1..];
 
-    let cmd = &args[2];
-    let cmd_args = &args[3..];
-
-    let mut child = match Command::new(cmd).args(cmd_args).spawn() {
+    let mut command = Command::new(cmd);
+    command.args(cmd_args);
+    if !foreground {
+        command.process_group(0);
+    }
+    let mut child = match command.spawn() {
         Ok(c) => c,
         Err(e) => {
             eprintln!("timeout: failed to run command '{}': {}", cmd.to_string_lossy(), e);
-            if e.kind() == std::io::ErrorKind::NotFound {
-                std::process::exit(127);
-            }
+            if e.kind() == std::io::ErrorKind::NotFound { std::process::exit(127); }
             std::process::exit(126);
         }
     };
 
-    let child_id = child.id();
-
+    let child_id = child.id() as i32;
+    let sig2 = signal;
+    let ka = kill_after;
+    let fg = foreground;
     thread::spawn(move || {
         thread::sleep(dur);
-        unsafe {
-            libc::kill(child_id as libc::pid_t, libc::SIGTERM);
+        let target = if fg { child_id } else { -child_id };
+        unsafe { libc::kill(target, sig2); }
+        if let Some(kd) = ka {
+            thread::sleep(kd);
+            unsafe { libc::kill(target, libc::SIGKILL); }
         }
     });
 
@@ -72,19 +139,15 @@ fn main() {
         Ok(status) => {
             if let Some(code) = status.code() {
                 std::process::exit(code);
-            } else if let Some(signal) = status.signal() {
-                if signal == libc::SIGTERM {
+            } else if let Some(sig) = status.signal() {
+                if sig == signal && !preserve_status {
                     std::process::exit(124);
-                } else {
-                    std::process::exit(128 + signal);
                 }
+                std::process::exit(128 + sig);
             } else {
                 std::process::exit(1);
             }
         }
-        Err(e) => {
-            eprintln!("timeout: wait failed: {}", e);
-            std::process::exit(1);
-        }
+        Err(e) => { eprintln!("timeout: wait failed: {}", e); std::process::exit(1); }
     }
 }

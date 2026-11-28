@@ -147,6 +147,38 @@ fn head_bytes<R: Read, W: Write>(r: &mut R, w: &mut W, count: usize) -> io::Resu
     Ok(())
 }
 
+fn head_lines_exclude_end<R: BufRead, W: Write>(
+    r: &mut R,
+    w: &mut W,
+    count: usize,
+) -> io::Result<()> {
+    let mut lines: Vec<Vec<u8>> = Vec::new();
+    loop {
+        let mut line = Vec::new();
+        if r.read_until(b'\n', &mut line)? == 0 {
+            break;
+        }
+        lines.push(line);
+    }
+    let keep = lines.len().saturating_sub(count);
+    for line in lines.iter().take(keep) {
+        w.write_all(line)?;
+    }
+    Ok(())
+}
+
+fn head_bytes_exclude_end<R: Read, W: Write>(
+    r: &mut R,
+    w: &mut W,
+    count: usize,
+) -> io::Result<()> {
+    let mut data = Vec::new();
+    r.read_to_end(&mut data)?;
+    let keep = data.len().saturating_sub(count);
+    w.write_all(&data[..keep])?;
+    Ok(())
+}
+
 fn head_file_lines<W: Write>(
     file: &mut File,
     w: &mut W,
@@ -249,44 +281,57 @@ fn main() -> ExitCode {
         opts.files.clone()
     };
     let multiple = files.len() > 1;
+    let mut headers_printed = 0usize;
 
-    for (i, path) in files.iter().enumerate() {
+    for path in files.iter() {
         let name = if path == &PathBuf::from("-") {
             "standard input".to_string()
         } else {
             path.display().to_string()
         };
 
+        // GNU head does not print a header for a file it cannot open.
+        let mut opened = None;
+        if path != &PathBuf::from("-") {
+            match File::open(path) {
+                Ok(f) => opened = Some(f),
+                Err(e) => {
+                    eprintln!("head: cannot open '{}' for reading: {}", name, e);
+                    had_error = true;
+                    continue;
+                }
+            }
+        }
+
         let print_header = (multiple && !opts.quiet) || opts.verbose;
         if print_header {
-            if i > 0 {
+            if headers_printed > 0 {
                 writeln!(w).unwrap();
             }
             writeln!(w, "==> {} <==", name).unwrap();
+            headers_printed += 1;
         }
 
         let res = if path == &PathBuf::from("-") {
             let stdin = io::stdin();
             let mut r = stdin.lock();
             if opts.lines {
-                head_lines(&mut r, &mut w, opts.count)
+                if opts.exclude_end {
+                    head_lines_exclude_end(&mut r, &mut w, opts.count)
+                } else {
+                    head_lines(&mut r, &mut w, opts.count)
+                }
+            } else if opts.exclude_end {
+                head_bytes_exclude_end(&mut r, &mut w, opts.count)
             } else {
                 head_bytes(&mut r, &mut w, opts.count)
             }
         } else {
-            match File::open(path) {
-                Ok(mut f) => {
-                    if opts.lines {
-                        head_file_lines(&mut f, &mut w, opts.count, opts.exclude_end)
-                    } else {
-                        head_file_bytes(&mut f, &mut w, opts.count, opts.exclude_end)
-                    }
-                }
-                Err(e) => {
-                    eprintln!("head: cannot open '{}' for reading: {}", name, e);
-                    had_error = true;
-                    Ok(())
-                }
+            let mut f = opened.unwrap();
+            if opts.lines {
+                head_file_lines(&mut f, &mut w, opts.count, opts.exclude_end)
+            } else {
+                head_file_bytes(&mut f, &mut w, opts.count, opts.exclude_end)
             }
         };
         if let Err(e) = res {

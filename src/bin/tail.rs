@@ -150,6 +150,8 @@ fn tail_lines_stdin<R: Read, W: Write>(
             skipped += 1;
         }
         io::copy(&mut r, w)?;
+    } else if count == 0 {
+        return Ok(());
     } else {
         let mut buf = VecDeque::with_capacity(count);
         let mut r = BufReader::new(r);
@@ -179,18 +181,22 @@ fn tail_bytes_stdin<R: Read, W: Write>(
     from_start: bool,
 ) -> io::Result<()> {
     if from_start {
+        // GNU starts with byte NUM (one-based), so NUM-1 bytes are skipped.
         let mut r = BufReader::new(r);
         let mut buf = [0u8; 64 * 1024];
         let mut skipped = 0;
-        while skipped < count {
-            let to_read = std::cmp::min(count - skipped, buf.len());
-            let n = r.read(&mut buf[..to_read])?;
+        let to_skip = count.saturating_sub(1);
+        while skipped < to_skip {
+            let chunk = std::cmp::min(to_skip - skipped, buf.len());
+            let n = r.read(&mut buf[..chunk])?;
             if n == 0 {
                 break;
             }
             skipped += n;
         }
         io::copy(&mut r, w)?;
+    } else if count == 0 {
+        return Ok(());
     } else {
         let mut buf = VecDeque::with_capacity(count);
         let mut tmp = [0u8; 64 * 1024];
@@ -284,9 +290,10 @@ fn tail_file_bytes<W: Write>(
     if from_start {
         let mut skipped = 0;
         let mut buf = [0u8; 64 * 1024];
-        while skipped < count {
-            let to_read = std::cmp::min(count - skipped, buf.len());
-            let n = file.read(&mut buf[..to_read])?;
+        let to_skip = count.saturating_sub(1);
+        while skipped < to_skip {
+            let chunk = std::cmp::min(to_skip - skipped, buf.len());
+            let n = file.read(&mut buf[..chunk])?;
             if n == 0 {
                 break;
             }
@@ -323,20 +330,34 @@ fn main() -> ExitCode {
         opts.files.clone()
     };
     let multiple = files.len() > 1;
+    let mut headers_printed = 0usize;
 
-    for (i, path) in files.iter().enumerate() {
+    for path in files.iter() {
         let name = if path == &PathBuf::from("-") {
             "standard input".to_string()
         } else {
             path.display().to_string()
         };
 
+        let mut opened = None;
+        if path != &PathBuf::from("-") {
+            match File::open(path) {
+                Ok(f) => opened = Some(f),
+                Err(e) => {
+                    eprintln!("tail: cannot open '{}' for reading: {}", name, e);
+                    had_error = true;
+                    continue;
+                }
+            }
+        }
+
         let print_header = (multiple && !opts.quiet) || opts.verbose;
         if print_header {
-            if i > 0 {
+            if headers_printed > 0 {
                 writeln!(w).unwrap();
             }
             writeln!(w, "==> {} <==", name).unwrap();
+            headers_printed += 1;
         }
 
         let res = if path == &PathBuf::from("-") {
@@ -348,19 +369,11 @@ fn main() -> ExitCode {
                 tail_bytes_stdin(&mut r, &mut w, opts.count, opts.from_start)
             }
         } else {
-            match File::open(path) {
-                Ok(mut f) => {
-                    if opts.lines {
-                        tail_file_lines(&mut f, &mut w, opts.count, opts.from_start)
-                    } else {
-                        tail_file_bytes(&mut f, &mut w, opts.count, opts.from_start)
-                    }
-                }
-                Err(e) => {
-                    eprintln!("tail: cannot open '{}' for reading: {}", name, e);
-                    had_error = true;
-                    Ok(())
-                }
+            let mut f = opened.unwrap();
+            if opts.lines {
+                tail_file_lines(&mut f, &mut w, opts.count, opts.from_start)
+            } else {
+                tail_file_bytes(&mut f, &mut w, opts.count, opts.from_start)
             }
         };
         if let Err(e) = res {

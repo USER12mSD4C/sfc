@@ -31,41 +31,34 @@ fn parse_args() -> Result<Options, String> {
 
     while let Some(arg) = args.next() {
         if !end_of_opts && arg.starts_with('-') && arg.len() > 1 {
-            if arg == "--" {
-                end_of_opts = true;
+            if arg == "--" { end_of_opts = true; continue; }
+            if arg == "--help" { println!("{}", HELP); std::process::exit(0); }
+            if arg == "--version" { println!("{}", VERSION); std::process::exit(0); }
+            if let Some(v) = arg.strip_prefix("--adjustment=") {
+                opts.adjustment = v.parse().map_err(|_| format!("invalid adjustment '{}'", v))?;
                 continue;
             }
-            if arg == "--help" {
-                println!("{}", HELP);
-                std::process::exit(0);
-            }
-            if arg == "--version" {
-                println!("{}", VERSION);
-                std::process::exit(0);
-            }
-
-            if arg.starts_with("--adjustment=") {
-                opts.adjustment = arg[13..].parse().map_err(|_| "invalid adjustment")?;
+            if arg == "-n" || arg == "--adjustment" {
+                let val = args.next().ok_or("option requires an argument -- 'n'")?;
+                opts.adjustment = val.parse().map_err(|_| format!("invalid adjustment '{}'", val))?;
                 continue;
             }
-            if arg.starts_with("-n=") {
-                opts.adjustment = arg[3..].parse().map_err(|_| "invalid adjustment")?;
-                continue;
-            }
-            if arg == "-n" {
-                let val = args.next().ok_or("-n requires argument")?;
-                opts.adjustment = val.parse().map_err(|_| "invalid adjustment")?;
-                continue;
-            }
-
-            if let Some(c) = arg.chars().nth(1) {
-                match c {
-                    'n' => {
-                        let val = args.next().ok_or("-n requires argument")?;
-                        opts.adjustment = val.parse().map_err(|_| "invalid adjustment")?;
-                    }
-                    _ => return Err(format!("invalid option -- '{}'", c)),
+            if let Some(v) = arg.strip_prefix("-n") {
+                // -nN or -n=N
+                let v = v.strip_prefix('=').unwrap_or(v);
+                if !v.is_empty() {
+                    opts.adjustment = v.parse().map_err(|_| format!("invalid adjustment '{}'", v))?;
+                    continue;
                 }
+            }
+            // -N shorthand (GNU nice allows -10)
+            let rest = arg.trim_start_matches('-');
+            if rest.chars().all(|c| c.is_ascii_digit() || c == '+') && !rest.is_empty() {
+                opts.adjustment = rest.parse().map_err(|_| format!("invalid adjustment '{}'", rest))?;
+                continue;
+            }
+            if let Some(c) = arg.chars().nth(1) {
+                return Err(format!("invalid option -- '{}'", c));
             }
         } else {
             opts.command = Some(arg);

@@ -193,19 +193,59 @@ fn hash_reader<R: Read>(reader: &mut R) -> io::Result<String> {
     Ok(hex_string(&hasher.finalize()))
 }
 
-fn parse_check_line(line: &str) -> Option<(String, String)> {
-    let hash = line.get(..128)?;
-    if !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
+fn parse_check_line(line: &str) -> Option<(String, String, bool)> {
+    // Returns (hash, name, escaped)
+    if line.is_empty() { return None; }
+    let mut escaped = false;
+    let mut l = line;
+    if let Some(rest) = l.strip_prefix('\\') {
+        escaped = true;
+        l = rest;
     }
-    let rest = &line[128..];
-    let name = rest
-        .strip_prefix("  ")
-        .or_else(|| rest.strip_prefix(" *"))?;
-    if name.is_empty() {
-        return None;
+    // BSD/tag format: ALG (name) = HASH
+    if let Some(open) = l.find(" (") {
+        if let Some(close_eq) = l[open+2..].find(") = ") {
+            let name = &l[open+2..open+2+close_eq];
+            let hash = &l[open+2+close_eq+4..];
+            let hash = hash.trim();
+            if !hash.is_empty() && hash.bytes().all(|b| b.is_ascii_hexdigit()) && !name.is_empty() {
+                let name = if escaped { unescape_filename(name) } else { name.to_string() };
+                return Some((hash.to_ascii_lowercase(), name, escaped));
+            }
+        }
     }
-    Some((hash.to_ascii_lowercase(), name.to_string()))
+    // GNU format: HASH  name or HASH *name
+    let mut parts = l.splitn(2, char::is_whitespace);
+    let hash = parts.next()?;
+    let rest = parts.next()?;
+    if !hash.bytes().all(|b| b.is_ascii_hexdigit()) { return None; }
+    let name = if let Some(n) = rest.strip_prefix(" *") { n }
+        else if let Some(n) = rest.strip_prefix(" ") { n }
+        else if let Some(n) = rest.strip_prefix("*") { n }
+        else { rest };
+    if name.is_empty() { return None; }
+    let name = if escaped { unescape_filename(name) } else { name.to_string() };
+    Some((hash.to_ascii_lowercase(), name, escaped))
+}
+
+fn unescape_filename(s: &str) -> String {
+    let mut out = String::new();
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('\\') => out.push('\\'),
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some(other) => { out.push('\\'); out.push(other); }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 fn check_reader<R: BufRead>(reader: R, source: &str, failed: &mut bool) -> io::Result<()> {
@@ -215,7 +255,7 @@ fn check_reader<R: BufRead>(reader: R, source: &str, failed: &mut bool) -> io::R
 
     for line_res in reader.lines() {
         let line = line_res?;
-        let Some((expected, name)) = parse_check_line(&line) else {
+        let Some((expected, name, _escaped)) = parse_check_line(&line) else {
             malformed += 1;
             continue;
         };

@@ -1,4 +1,5 @@
 // src/bin/ls.rs
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::env;
 use std::ffi::CStr;
@@ -28,6 +29,18 @@ List information about the FILEs (the current directory by default).\n\
       --help     display this help and exit\n\
       --version  output version information and exit";
 
+fn io_message(e: &io::Error) -> String {
+    if let Some(code) = e.raw_os_error() {
+        unsafe {
+            let ptr = libc::strerror(code);
+            if !ptr.is_null() {
+                return CStr::from_ptr(ptr).to_string_lossy().into_owned();
+            }
+        }
+    }
+    e.to_string()
+}
+
 #[derive(PartialEq)]
 enum SortBy {
     Name,
@@ -50,7 +63,68 @@ struct Options {
     reverse: bool,
     dereference: bool,
     show_dir_itself: bool,
+    time_style: Option<String>,
+    colors: Colors,
+    color_pending: Cell<bool>,
     paths: Vec<PathBuf>,
+}
+
+#[derive(Default)]
+struct Colors {
+    entries: HashMap<String, String>,
+    reset: String,
+}
+
+impl Colors {
+    fn from_env() -> Self {
+        let mut colors = Self {
+            entries: HashMap::new(),
+            reset: "0".to_string(),
+        };
+        for (key, value) in [
+            ("di", "01;34"),
+            ("ln", "01;36"),
+            ("or", "01;05;37;41"),
+            ("mi", "01;05;37;41"),
+            ("pi", "40;33"),
+            ("so", "01;35"),
+            ("do", "01;35"),
+            ("bd", "40;33;01"),
+            ("cd", "40;33;01"),
+            ("su", "37;41"),
+            ("sg", "30;43"),
+            ("ca", "30;41"),
+            ("tw", "30;42"),
+            ("ow", "34;42"),
+            ("st", "37;44"),
+            ("ex", "01;32"),
+        ] {
+            colors.entries.insert(key.to_string(), value.to_string());
+        }
+        if let Ok(spec) = env::var("LS_COLORS") {
+            let mut has_or = false;
+            for part in spec.split(':') {
+                if let Some((key, value)) = part.split_once('=') {
+                    if key == "rs" {
+                        colors.reset = value.to_string();
+                    } else {
+                        if key == "or" {
+                            has_or = true;
+                        }
+                        colors.entries.insert(key.to_string(), value.to_string());
+                    }
+                }
+            }
+            if !has_or {
+                colors.entries.remove("or");
+            }
+        }
+        colors
+    }
+
+    fn get(&self, key: &str) -> Option<&str> {
+        self.entries.get(key).map(String::as_str)
+    }
 }
 
 fn parse_args() -> Result<Options, String> {
@@ -68,6 +142,9 @@ fn parse_args() -> Result<Options, String> {
         reverse: false,
         dereference: false,
         show_dir_itself: false,
+        time_style: None,
+        colors: Colors::from_env(),
+        color_pending: Cell::new(true),
         paths: Vec::new(),
     };
 
@@ -95,8 +172,67 @@ fn parse_args() -> Result<Options, String> {
                 std::process::exit(0);
             }
 
-            if arg.starts_with("--color") {
-                opts.color = if arg.contains("never") { false } else { true };
+            match arg.as_str() {
+                "--all" => {
+                    opts.all = true;
+                    continue;
+                }
+                "--almost-all" => {
+                    opts.almost_all = true;
+                    continue;
+                }
+                "--directory" => {
+                    opts.show_dir_itself = true;
+                    continue;
+                }
+                "--classify" => {
+                    opts.classify = true;
+                    continue;
+                }
+                "--human-readable" => {
+                    opts.human_readable = true;
+                    continue;
+                }
+                "--recursive" => {
+                    opts.recursive = true;
+                    continue;
+                }
+                "--reverse" => {
+                    opts.reverse = true;
+                    continue;
+                }
+                "--dereference" => {
+                    opts.dereference = true;
+                    continue;
+                }
+                _ => {}
+            }
+
+            if let Some(rest) = arg.strip_prefix("--color") {
+                opts.color = if rest.is_empty() {
+                    true
+                } else if let Some(value) = rest.strip_prefix('=') {
+                    match value {
+                        "always" | "yes" | "force" => true,
+                        "never" | "no" | "none" => false,
+                        "auto" | "tty" | "if-tty" => is_tty,
+                        _ => return Err(format!("invalid argument '{value}' for '--color'")),
+                    }
+                } else {
+                    return Err(format!("unrecognized option '{arg}'"));
+                };
+                continue;
+            }
+
+            if arg == "--time-style" {
+                match args.next() {
+                    Some(value) => opts.time_style = Some(value),
+                    None => return Err("option requires an argument -- '--time-style'".to_string()),
+                }
+                continue;
+            }
+            if let Some(value) = arg.strip_prefix("--time-style=") {
+                opts.time_style = Some(value.to_string());
                 continue;
             }
 
@@ -206,8 +342,38 @@ impl Cache {
 
 fn collect_entries(path: &Path, opts: &Options) -> io::Result<Vec<Entry>> {
     let mut entries = Vec::new();
-    let needs_meta =
-        opts.long || opts.sort_by == SortBy::Size || opts.sort_by == SortBy::Time || opts.classify;
+    let needs_meta = opts.long
+        || opts.sort_by == SortBy::Size
+        || opts.sort_by == SortBy::Time
+        || opts.classify
+        || opts.color;
+
+    if opts.all {
+        for name in [".", ".."] {
+            let child = path.join(name);
+            let ft = if opts.dereference {
+                fs::metadata(&child)?.file_type()
+            } else {
+                fs::symlink_metadata(&child)?.file_type()
+            };
+            let meta = if needs_meta {
+                Some(if opts.dereference {
+                    fs::metadata(&child)?
+                } else {
+                    fs::symlink_metadata(&child)?
+                })
+            } else {
+                None
+            };
+            entries.push(Entry {
+                name: name.to_string(),
+                path: child,
+                metadata: meta,
+                file_type: ft,
+                link_target: None,
+            });
+        }
+    }
 
     for entry in fs::read_dir(path)? {
         let entry = entry?;
@@ -259,13 +425,15 @@ fn collect_entries(path: &Path, opts: &Options) -> io::Result<Vec<Entry>> {
                 .unwrap()
                 .len()
                 .cmp(&a.metadata.as_ref().unwrap().len())
+                .then_with(|| a.name.cmp(&b.name))
         }),
         SortBy::Time => entries.sort_by(|a, b| {
-            b.metadata
-                .as_ref()
-                .unwrap()
-                .mtime()
-                .cmp(&a.metadata.as_ref().unwrap().mtime())
+            let am = a.metadata.as_ref().unwrap();
+            let bm = b.metadata.as_ref().unwrap();
+            bm.mtime()
+                .cmp(&am.mtime())
+                .then_with(|| bm.mtime_nsec().cmp(&am.mtime_nsec()))
+                .then_with(|| a.name.cmp(&b.name))
         }),
         SortBy::None => {}
     }
@@ -276,25 +444,78 @@ fn collect_entries(path: &Path, opts: &Options) -> io::Result<Vec<Entry>> {
     Ok(entries)
 }
 
-fn color_for(e: &Entry) -> &'static str {
-    if e.file_type.is_dir() {
-        "\x1b[1;34m"
-    } else if e.file_type.is_symlink() {
-        "\x1b[1;36m"
-    } else if e.file_type.is_fifo() {
-        "\x1b[33m"
-    } else if e.file_type.is_socket() {
-        "\x1b[1;35m"
-    } else if e.file_type.is_block_device() || e.file_type.is_char_device() {
-        "\x1b[1;33m"
-    } else if let Some(meta) = &e.metadata {
-        if meta.mode() & 0o111 != 0 {
-            "\x1b[1;32m"
-        } else {
-            ""
+fn extension_color<'a>(name: &str, colors: &'a Colors) -> Option<&'a str> {
+    for (key, value) in &colors.entries {
+        if let Some(suffix) = key.strip_prefix('*') {
+            if name.ends_with(suffix) {
+                return Some(value);
+            }
         }
+    }
+    None
+}
+
+fn color_prefix(code: &str) -> String {
+    format!("\x1b[{code}m")
+}
+
+fn color_for(e: &Entry, colors: &Colors) -> String {
+    let key = if e.file_type.is_dir() {
+        Some("di")
+    } else if e.file_type.is_symlink() {
+        if fs::metadata(&e.path).is_err() && colors.get("or").is_some() {
+            Some("or")
+        } else {
+            Some("ln")
+        }
+    } else if e.file_type.is_fifo() {
+        Some("pi")
+    } else if e.file_type.is_socket() {
+        Some("so")
+    } else if e.file_type.is_block_device() {
+        Some("bd")
+    } else if e.file_type.is_char_device() {
+        Some("cd")
     } else {
-        ""
+        None
+    };
+    if let Some(key) = key {
+        return colors.get(key).map(color_prefix).unwrap_or_default();
+    }
+    if let Some(meta) = &e.metadata {
+        let mode = meta.mode();
+        let special = if mode & libc::S_ISUID != 0 {
+            Some("su")
+        } else if mode & libc::S_ISGID != 0 {
+            Some("sg")
+        } else if mode & libc::S_ISVTX != 0 && mode & 0o002 != 0 {
+            Some("tw")
+        } else if mode & 0o002 != 0 {
+            Some("ow")
+        } else if mode & libc::S_ISVTX != 0 {
+            Some("st")
+        } else if mode & 0o111 != 0 {
+            Some("ex")
+        } else {
+            None
+        };
+        if let Some(key) = special {
+            return colors.get(key).map(color_prefix).unwrap_or_default();
+        }
+        if let Some(code) = extension_color(&e.name, colors) {
+            return color_prefix(code);
+        }
+    }
+    String::new()
+}
+
+fn target_color(target: &str, parent: &Path, colors: &Colors) -> String {
+    let path = parent.join(target);
+    match fs::metadata(path) {
+        Ok(meta) if meta.is_dir() => colors.get("di").map(color_prefix).unwrap_or_default(),
+        Ok(meta) if meta.mode() & 0o111 != 0 => colors.get("ex").map(color_prefix).unwrap_or_default(),
+        Ok(_) => extension_color(target, colors).map(color_prefix).unwrap_or_default(),
+        Err(_) => colors.get("or").map(color_prefix).unwrap_or_default(),
     }
 }
 
@@ -326,19 +547,21 @@ struct FormattedName {
 fn format_name(e: &Entry, opts: &Options) -> FormattedName {
     let mut text = String::new();
     let mut visible_len = e.name.len();
-    let color = if opts.color { color_for(e) } else { "" };
-    let reset = if opts.color && !color.is_empty() {
-        "\x1b[0m"
+    let color = if opts.color {
+        color_for(e, &opts.colors)
     } else {
-        ""
+        String::new()
     };
 
     if !color.is_empty() {
-        text.push_str(color);
+        if opts.color_pending.replace(false) {
+            text.push_str(&format!("\x1b[{}m", opts.colors.reset));
+        }
+        text.push_str(&color);
     }
     text.push_str(&e.name);
-    if !reset.is_empty() {
-        text.push_str(reset);
+    if !color.is_empty() {
+        text.push_str(&format!("\x1b[{}m", opts.colors.reset));
     }
 
     if opts.classify {
@@ -408,9 +631,14 @@ fn human_readable(size: u64) -> String {
         i += 1;
     }
     if i == 0 {
-        format!("{}", size)
+        size.to_string()
     } else {
-        format!("{:.1}{}", s, units[i])
+        let rounded = if s < 10.0 { (s * 10.0).round() / 10.0 } else { s.round() };
+        if rounded < 10.0 {
+            format!("{rounded:.1}{}", units[i])
+        } else {
+            format!("{rounded:.0}{}", units[i])
+        }
     }
 }
 
@@ -473,35 +701,61 @@ fn format_perms(mode: u32) -> String {
     s
 }
 
-fn format_time(mtime: i64) -> String {
+fn strftime_time(mtime: i64, fmt: &str) -> String {
+    let mut tm = unsafe { std::mem::zeroed::<libc::tm>() };
+    unsafe {
+        libc::localtime_r(&mtime, &mut tm);
+    }
+    let c_fmt = match std::ffi::CString::new(fmt) {
+        Ok(c) => c,
+        Err(_) => return String::new(),
+    };
+    let mut size = 128;
+    loop {
+        let mut buf = vec![0u8; size];
+        let len = unsafe {
+            libc::strftime(
+                buf.as_mut_ptr() as *mut libc::c_char,
+                buf.len(),
+                c_fmt.as_ptr(),
+                &tm,
+            )
+        };
+        if len > 0 {
+            return String::from_utf8_lossy(&buf[..len]).into_owned();
+        }
+        if size >= 4096 {
+            return "Jan  1  1970".to_string();
+        }
+        size *= 2;
+    }
+}
+
+fn format_time(mtime: i64, nsec: i64, style: Option<&str>) -> String {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs() as i64;
     let six_months = 180 * 24 * 3600;
     let is_old = (now - mtime).abs() > six_months;
-    let mut tm = unsafe { std::mem::zeroed::<libc::tm>() };
-    unsafe {
-        libc::localtime_r(&mtime, &mut tm);
-    }
-    let mut buf = [0u8; 64];
-    let fmt: &[u8] = if is_old {
-        b"%b %e  %Y\0"
-    } else {
-        b"%b %e %H:%M\0"
-    };
-    let len = unsafe {
-        libc::strftime(
-            buf.as_mut_ptr() as *mut libc::c_char,
-            buf.len(),
-            fmt.as_ptr() as *const libc::c_char,
-            &tm,
-        )
-    };
-    if len > 0 {
-        String::from_utf8_lossy(&buf[..len]).into_owned()
-    } else {
-        "Jan  1  1970".to_string()
+    match style {
+        Some("long-iso") => strftime_time(mtime, "%Y-%m-%d %H:%M"),
+        Some("full-iso") => format!(
+            "{}.{:09} {}",
+            strftime_time(mtime, "%Y-%m-%d %H:%M:%S"),
+            nsec,
+            strftime_time(mtime, "%z")
+        ),
+        Some("iso") => {
+            if is_old {
+                format!("{} ", strftime_time(mtime, "%Y-%m-%d"))
+            } else {
+                strftime_time(mtime, "%m-%d %H:%M")
+            }
+        }
+        Some(custom) if custom.starts_with('+') => strftime_time(mtime, &custom[1..]),
+        _ if is_old => strftime_time(mtime, "%b %e  %Y"),
+        _ => strftime_time(mtime, "%b %e %H:%M"),
     }
 }
 
@@ -510,6 +764,8 @@ fn print_long<W: Write>(
     entries: &[Entry],
     opts: &Options,
     cache: &mut Cache,
+    extra_for_width: &[Entry],
+    show_total: bool,
 ) -> io::Result<()> {
     let mut max_links = 0;
     let mut max_user = 0;
@@ -539,11 +795,33 @@ fn print_long<W: Write>(
         rows.push((links, user, group, size_str, meta, e));
     }
 
-    writeln!(w, "total {}", total_blocks)?;
+    for e in extra_for_width {
+        if let Some(meta) = &e.metadata {
+            max_links = max_links.max(meta.nlink().to_string().len());
+            max_user = max_user.max(cache.get_user(meta.uid()).len());
+            max_group = max_group.max(cache.get_group(meta.gid()).len());
+            let size = meta.len();
+            let size_str = if opts.human_readable {
+                human_readable(size)
+            } else {
+                size.to_string()
+            };
+            max_size = max_size.max(size_str.len());
+        }
+    }
+
+    if show_total {
+        let total = if opts.human_readable {
+            human_readable(total_blocks * 1024)
+        } else {
+            total_blocks.to_string()
+        };
+        writeln!(w, "total {}", total)?;
+    }
 
     for (links, user, group, size_str, meta, e) in rows {
         let perms = format_perms(meta.mode());
-        let time = format_time(meta.mtime());
+        let time = format_time(meta.mtime(), meta.mtime_nsec(), opts.time_style.as_deref());
         let formatted = format_name(e, opts);
 
         write!(
@@ -564,7 +842,18 @@ fn print_long<W: Write>(
 
         if e.file_type.is_symlink() {
             if let Some(target) = &e.link_target {
-                write!(w, " -> {}", target)?;
+                write!(w, " -> ")?;
+                if opts.color {
+                    let parent = e.path.parent().unwrap_or_else(|| Path::new("."));
+                    let prefix = target_color(target, parent, &opts.colors);
+                    if prefix.is_empty() {
+                        write!(w, "{target}")?;
+                    } else {
+                        write!(w, "{prefix}{target}\x1b[{}m", opts.colors.reset)?;
+                    }
+                } else {
+                    write!(w, "{target}")?;
+                }
             }
         }
         writeln!(w)?;
@@ -572,22 +861,55 @@ fn print_long<W: Write>(
     Ok(())
 }
 
+fn operand_entry(path: &Path, opts: &Options) -> io::Result<Entry> {
+    let link_meta = fs::symlink_metadata(path)?;
+    let (metadata, file_type) = if opts.dereference {
+        let meta = fs::metadata(path)?;
+        (meta.clone(), meta.file_type())
+    } else {
+        (link_meta.clone(), link_meta.file_type())
+    };
+    let link_target = if file_type.is_symlink() && opts.long {
+        fs::read_link(path)
+            .ok()
+            .map(|p| p.to_string_lossy().into_owned())
+    } else {
+        None
+    };
+    Ok(Entry {
+        name: path
+            .file_name()
+            .unwrap_or(path.as_os_str())
+            .to_string_lossy()
+            .into_owned(),
+        path: path.to_path_buf(),
+        metadata: Some(metadata),
+        file_type,
+        link_target,
+    })
+}
+
 fn process_path<W: Write>(
     w: &mut W,
     path: &Path,
     opts: &Options,
     cache: &mut Cache,
-    multiple: bool,
+    header: bool,
 ) -> io::Result<()> {
-    let meta = fs::symlink_metadata(path)?;
+    let link_meta = fs::symlink_metadata(path)?;
+    let is_dir = if opts.dereference {
+        fs::metadata(path).is_ok_and(|m| m.is_dir())
+    } else {
+        link_meta.is_dir()
+    };
 
-    if meta.is_dir() && !opts.show_dir_itself {
-        if multiple {
+    if is_dir && !opts.show_dir_itself {
+        if header {
             writeln!(w, "{}:", path.display())?;
         }
         let entries = collect_entries(path, opts)?;
         if opts.long {
-            print_long(w, &entries, opts, cache)?;
+            print_long(w, &entries, opts, cache, &[], true)?;
         } else if opts.columns {
             print_columns(w, &entries, get_term_width(), opts)?;
         } else {
@@ -603,30 +925,9 @@ fn process_path<W: Write>(
             }
         }
     } else {
-        let ft = if opts.dereference {
-            fs::metadata(path)?.file_type()
-        } else {
-            meta.file_type()
-        };
-        let entries = vec![Entry {
-            name: path
-                .file_name()
-                .unwrap_or(path.as_os_str())
-                .to_string_lossy()
-                .into_owned(),
-            path: path.to_path_buf(),
-            metadata: Some(meta),
-            file_type: ft,
-            link_target: if ft.is_symlink() {
-                fs::read_link(path)
-                    .ok()
-                    .map(|p| p.to_string_lossy().into_owned())
-            } else {
-                None
-            },
-        }];
+        let entries = vec![operand_entry(path, opts)?];
         if opts.long {
-            print_long(w, &entries, opts, cache)?;
+            print_long(w, &entries, opts, cache, &[], false)?;
         } else if opts.columns {
             print_columns(w, &entries, get_term_width(), opts)?;
         } else {
@@ -673,18 +974,81 @@ fn main() -> ExitCode {
     let mut cache = Cache::new();
     let mut had_error = false;
     let multiple = opts.paths.len() > 1;
+    let mut operands = Vec::new();
+    let mut dirs = Vec::new();
 
-    let mut sorted_paths = opts.paths.clone();
-    sorted_paths.sort();
-
-    for (i, path) in sorted_paths.iter().enumerate() {
-        if i > 0 {
-            writeln!(w).unwrap();
+    for path in &opts.paths {
+        let is_dir = if opts.show_dir_itself {
+            false
+        } else if opts.dereference {
+            match fs::metadata(path) {
+                Ok(meta) => meta.is_dir(),
+                Err(e) => {
+                    eprintln!("ls: cannot access '{}': {}", path.display(), io_message(&e));
+                    had_error = true;
+                    continue;
+                }
+            }
+        } else {
+            match fs::symlink_metadata(path) {
+                Ok(meta) => meta.is_dir(),
+                Err(e) => {
+                    eprintln!("ls: cannot access '{}': {}", path.display(), io_message(&e));
+                    had_error = true;
+                    continue;
+                }
+            }
+        };
+        if is_dir {
+            dirs.push(path.clone());
+        } else {
+            operands.push(path.clone());
         }
-        if let Err(e) = process_path(&mut w, path, &opts, &mut cache, multiple) {
-            eprintln!("ls: cannot access '{}': {}", path.display(), e);
+    }
+    operands.sort();
+    dirs.sort();
+
+    let mut printed_any = false;
+    if !operands.is_empty() {
+        let mut entries = Vec::new();
+        for path in &operands {
+            match operand_entry(path, &opts) {
+                Ok(entry) => entries.push(entry),
+                Err(e) => {
+                    eprintln!("ls: cannot access '{}': {}", path.display(), io_message(&e));
+                    had_error = true;
+                }
+            }
+        }
+        if !entries.is_empty() {
+            let mut extra = Vec::new();
+            if opts.long {
+                for dir in &dirs {
+                    if let Ok(child_entries) = collect_entries(dir, &opts) {
+                        extra.extend(child_entries);
+                    }
+                }
+            }
+            if opts.long {
+                let _ = print_long(&mut w, &entries, &opts, &mut cache, &extra, false);
+            } else if opts.columns {
+                let _ = print_columns(&mut w, &entries, get_term_width(), &opts);
+            } else {
+                let _ = print_short(&mut w, &entries, &opts);
+            }
+            printed_any = true;
+        }
+    }
+
+    for path in &dirs {
+        if printed_any {
+            let _ = writeln!(w);
+        }
+        if let Err(e) = process_path(&mut w, path, &opts, &mut cache, multiple || opts.recursive) {
+            eprintln!("ls: cannot access '{}': {}", path.display(), io_message(&e));
             had_error = true;
         }
+        printed_any = true;
     }
 
     if had_error {

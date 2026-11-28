@@ -14,6 +14,15 @@ fn main() -> io::Result<()> {
     let mut show_os = false;
 
     for arg in args {
+        if arg == "--help" {
+            println!("Usage: uname [OPTION]...");
+            println!("Print certain system information.  With no OPTION, same as -s.");
+            return Ok(());
+        }
+        if arg == "--version" {
+            println!("uname (sfc coreutils) 0.1.0");
+            return Ok(());
+        }
         if arg.starts_with('-') && arg.len() > 1 {
             if arg.starts_with("--") {
                 match arg.as_str() {
@@ -91,8 +100,19 @@ fn main() -> io::Result<()> {
     let version = unsafe { std::ffi::CStr::from_ptr(uts.version.as_ptr()) }.to_string_lossy();
     let machine = unsafe { std::ffi::CStr::from_ptr(uts.machine.as_ptr()) }.to_string_lossy();
 
-    let processor = "unknown";
-    let hardware = "unknown";
+    let cpuinfo = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
+    let cpu_field = |name: &str| -> String {
+        for line in cpuinfo.lines() {
+            if let Some((key, value)) = line.split_once(':') {
+                if key.trim() == name && !value.trim().is_empty() {
+                    return value.trim().to_string();
+                }
+            }
+        }
+        "unknown".to_string()
+    };
+    let processor = cpu_field("model name");
+    let hardware = cpu_field("vendor_id");
     let os = "GNU/Linux";
 
     let mut output = Vec::new();

@@ -16,17 +16,13 @@ fn hex_val(b: u8) -> Option<u8> {
 fn char_class(name: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     match name {
-        b"alpha" => out.extend(b'a'..=b'z'),
+        b"alpha" => { out.extend(b'A'..=b'Z'); out.extend(b'a'..=b'z'); }
         b"digit" => out.extend(b'0'..=b'9'),
-        b"alnum" => {
-            out.extend(b'0'..=b'9');
-            out.extend(b'A'..=b'Z');
-            out.extend(b'a'..=b'z');
-        }
+        b"alnum" => { out.extend(b'0'..=b'9'); out.extend(b'A'..=b'Z'); out.extend(b'a'..=b'z'); }
         b"lower" => out.extend(b'a'..=b'z'),
         b"upper" => out.extend(b'A'..=b'Z'),
-        b"space" => out.extend([b' ', b'\t', b'\n', b'\r', 0x0b, 0x0c]),
-        b"blank" => out.extend([b' ', b'\t']),
+        b"space" => out.extend([0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x20]),
+        b"blank" => out.extend([0x09, 0x20]),
         b"punct" => {
             out.extend(b'!'..=b'/');
             out.extend(b':'..=b'@');
@@ -35,116 +31,89 @@ fn char_class(name: &[u8]) -> Vec<u8> {
         }
         b"print" => out.extend(0x20..=0x7e),
         b"graph" => out.extend(0x21..=0x7e),
-        b"cntrl" => {
-            out.extend(0x00..=0x1f);
-            out.push(0x7f);
-        }
-        b"xdigit" => {
-            out.extend(b'0'..=b'9');
-            out.extend(b'A'..=b'F');
-            out.extend(b'a'..=b'f');
-        }
+        b"cntrl" => { out.extend(0x00..=0x1f); out.push(0x7f); }
+        b"xdigit" => { out.extend(b'0'..=b'9'); out.extend(b'A'..=b'F'); out.extend(b'a'..=b'f'); }
         _ => {}
     }
     out
 }
 
-fn parse_set(arg: &[u8]) -> Vec<u8> {
+// Parse one escape sequence starting at `i` (which points at '\\' or a raw
+// character). Returns the byte value and the index after the sequence.
+fn parse_char(arg: &[u8], i: usize) -> (u8, usize) {
+    if arg[i] != b'\\' || i + 1 >= arg.len() {
+        return (arg[i], i + 1);
+    }
+    match arg[i + 1] {
+        b'n' => (b'\n', i + 2),
+        b't' => (b'\t', i + 2),
+        b'r' => (b'\r', i + 2),
+        b'v' => (0x0b, i + 2),
+        b'f' => (0x0c, i + 2),
+        b'a' => (0x07, i + 2),
+        b'b' => (0x08, i + 2),
+        b'\\' => (b'\\', i + 2),
+        b'0' => {
+            let mut val = 0u16;
+            let mut j = i + 2;
+            let mut count = 0;
+            while j < arg.len() && count < 3 && (b'0'..=b'7').contains(&arg[j]) {
+                val = val * 8 + (arg[j] - b'0') as u16;
+                j += 1;
+                count += 1;
+            }
+            (val as u8, if count > 0 { j } else { i + 2 })
+        }
+        b'x' => {
+            let mut val = 0u16;
+            let mut j = i + 2;
+            let mut count = 0;
+            while j < arg.len() && count < 2 {
+                if let Some(v) = hex_val(arg[j]) {
+                    val = val * 16 + v as u16;
+                    j += 1;
+                    count += 1;
+                } else { break; }
+            }
+            if count > 0 { (val as u8, j) } else { (b'x', i + 2) }
+        }
+        c => (c, i + 2),
+    }
+}
+
+struct ParsedSet {
+    chars: Vec<u8>,
+    // [char * count] with no explicit count: repeat to match the other set.
+    repeat: Option<(u8, Option<usize>)>,
+}
+
+fn parse_set(arg: &[u8]) -> Result<ParsedSet, String> {
     let mut expanded = Vec::new();
+    let mut repeat = None;
     let mut i = 0;
     while i < arg.len() {
-        // Backslash escapes.
-        if arg[i] == b'\\' && i + 1 < arg.len() {
-            match arg[i + 1] {
-                b'n' => {
-                    expanded.push(b'\n');
-                    i += 2;
-                    continue;
+        // [c*n] repeat notation
+        if arg[i] == b'[' && i + 2 < arg.len() {
+            let (c, after_c) = parse_char(arg, i + 1);
+            if after_c < arg.len() && arg[after_c] == b'*' {
+                let mut j = after_c + 1;
+                let mut num = String::new();
+                while j < arg.len() && arg[j].is_ascii_digit() {
+                    num.push(arg[j] as char);
+                    j += 1;
                 }
-                b't' => {
-                    expanded.push(b'\t');
-                    i += 2;
-                    continue;
-                }
-                b'r' => {
-                    expanded.push(b'\r');
-                    i += 2;
-                    continue;
-                }
-                b'v' => {
-                    expanded.push(0x0b);
-                    i += 2;
-                    continue;
-                }
-                b'f' => {
-                    expanded.push(0x0c);
-                    i += 2;
-                    continue;
-                }
-                b'a' => {
-                    expanded.push(0x07);
-                    i += 2;
-                    continue;
-                }
-                b'b' => {
-                    expanded.push(0x08);
-                    i += 2;
-                    continue;
-                }
-                b'\\' => {
-                    expanded.push(b'\\');
-                    i += 2;
-                    continue;
-                }
-                b'0' => {
-                    let mut val = 0u16;
-                    let mut j = i + 2;
-                    let mut count = 0;
-                    while j < arg.len() && count < 3 && (b'0'..=b'7').contains(&arg[j]) {
-                        val = val * 8 + (arg[j] - b'0') as u16;
-                        j += 1;
-                        count += 1;
-                    }
-                    expanded.push(if count > 0 { val as u8 } else { 0 });
-                    i = if count > 0 { j } else { i + 2 };
-                    continue;
-                }
-                b'x' => {
-                    let mut val = 0u16;
-                    let mut j = i + 2;
-                    let mut count = 0;
-                    while j < arg.len() && count < 2 {
-                        if let Some(v) = hex_val(arg[j]) {
-                            val = val * 16 + v as u16;
-                            j += 1;
-                            count += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    if count > 0 {
-                        expanded.push(val as u8);
-                        i = j;
-                    } else {
-                        expanded.push(b'x');
-                        i += 2;
-                    }
-                    continue;
-                }
-                c => {
-                    expanded.push(c);
-                    i += 2;
+                if j < arg.len() && arg[j] == b']' {
+                    let count = if num.is_empty() { None } else { Some(num.parse().map_err(|_| "invalid repeat count")?) };
+                    repeat = Some((c, count));
+                    i = j + 1;
                     continue;
                 }
             }
         }
 
-        // Character classes [:name:].
+        // Character classes [:name:]
         if arg[i] == b'[' && i + 1 < arg.len() && arg[i + 1] == b':' {
-            if let Some(rel) = arg[i + 2..]
-                .windows(2)
-                .position(|w| w == b":]")
-            {
+            if let Some(rel) = arg[i + 2..].windows(2).position(|w| w == b":]") {
                 let class = &arg[i + 2..i + 2 + rel];
                 let chars = char_class(class);
                 if !chars.is_empty() {
@@ -155,15 +124,22 @@ fn parse_set(arg: &[u8]) -> Vec<u8> {
             }
         }
 
-        // Ranges a-z, A-Z, 0-9 (and reversed ranges).
+        // Backslash escapes (must be parsed before range detection).
+        if arg[i] == b'\\' && i + 1 < arg.len() {
+            let (c, next) = parse_char(arg, i);
+            expanded.push(c);
+            i = next;
+            continue;
+        }
+
+        // Ranges a-z. Reversed ranges are an error in GNU tr.
         if i + 2 < arg.len() && arg[i + 1] == b'-' {
             let start = arg[i];
             let end = arg[i + 2];
-            if start <= end {
-                expanded.extend(start..=end);
-            } else {
-                expanded.extend((end..=start).rev());
+            if start > end {
+                return Err(format!("range-endpoints of '{}-{}' are in reverse collating sequence order", start as char, end as char));
             }
+            expanded.extend(start..=end);
             i += 3;
             continue;
         }
@@ -171,76 +147,75 @@ fn parse_set(arg: &[u8]) -> Vec<u8> {
         expanded.push(arg[i]);
         i += 1;
     }
-    expanded
+    Ok(ParsedSet { chars: expanded, repeat })
+}
+
+fn expand_repeat(set: &mut ParsedSet, target_len: usize) {
+    if let Some((c, count)) = set.repeat.take() {
+        let n = count.unwrap_or_else(|| target_len.saturating_sub(set.chars.len()));
+        for _ in 0..n { set.chars.push(c); }
+    }
 }
 
 fn complement_set(set: &[u8]) -> Vec<u8> {
     let mut present = [false; 256];
-    for &b in set {
-        present[b as usize] = true;
-    }
-    (0..=255)
-        .filter(|&b| !present[b as usize])
-        .map(|b| b as u8)
-        .collect()
+    for &b in set { present[b as usize] = true; }
+    (0..=255).filter(|&b| !present[b as usize]).map(|b| b as u8).collect()
 }
 
 fn bool_set(set: &[u8]) -> [bool; 256] {
     let mut table = [false; 256];
-    for &b in set {
-        table[b as usize] = true;
-    }
+    for &b in set { table[b as usize] = true; }
     table
+}
+
+struct Flags {
+    delete: bool,
+    complement: bool,
+    squeeze: bool,
+    truncate: bool,
 }
 
 fn main() -> io::Result<()> {
     let args: Vec<_> = env::args_os().collect();
-    let mut delete = false;
-    let mut complement = false;
-    let mut squeeze = false;
-    let mut truncate_set = false;
-    let mut sets: Vec<Vec<u8>> = Vec::new();
+    let mut flags = Flags { delete: false, complement: false, squeeze: false, truncate: false };
+    let mut raw_sets: Vec<Vec<u8>> = Vec::new();
     let mut end_of_opts = false;
+
+    let mut parse_operand = |s: &std::ffi::OsStr| -> Result<(), String> {
+        raw_sets.push(s.to_string_lossy().as_bytes().to_vec());
+        Ok(())
+    };
 
     let mut i = 1;
     while i < args.len() {
-        let s = args[i].to_string_lossy();
+        let s = args[i].to_string_lossy().to_string();
         if !end_of_opts && s.starts_with('-') && s.len() > 1 {
             match s.as_ref() {
                 "--" => end_of_opts = true,
-                "--help" => {
-                    print!("{HELP}");
-                    return Ok(());
-                }
-                "--version" => {
-                    print!("{VERSION}");
-                    return Ok(());
-                }
-                "-c" | "--complement" => complement = true,
-                "-d" | "--delete" => delete = true,
-                "-s" | "--squeeze-repeats" => squeeze = true,
-                "-t" | "--truncate-set1" => truncate_set = true,
+                "--help" => { print!("{HELP}"); return Ok(()); }
+                "--version" => { print!("{VERSION}"); return Ok(()); }
+                "-c" | "--complement" => flags.complement = true,
+                "-d" | "--delete" => flags.delete = true,
+                "-s" | "--squeeze-repeats" => flags.squeeze = true,
+                "-t" | "--truncate-set1" => flags.truncate = true,
                 _ if s.starts_with("--delete=") => {
-                    delete = true;
-                    sets.push(parse_set(s["--delete=".len()..].as_bytes()));
+                    flags.delete = true;
+                    let _ = parse_operand(std::ffi::OsStr::new(&s["--delete=".len()..]));
                 }
                 _ if s.starts_with("--truncate-set1=") => {
-                    truncate_set = true;
-                    sets.push(parse_set(s["--truncate-set1=".len()..].as_bytes()));
+                    flags.truncate = true;
+                    let _ = parse_operand(std::ffi::OsStr::new(&s["--truncate-set1=".len()..]));
                 }
                 _ if s.starts_with('-') && s.len() > 2 => {
-                    // Combined short options: -cds, -ds, etc.
                     let mut valid = true;
                     for c in s[1..].chars() {
                         match c {
-                            'c' => complement = true,
-                            'd' => delete = true,
-                            's' => squeeze = true,
-                            't' => truncate_set = true,
-                            _ => {
-                                valid = false;
-                                break;
-                            }
+                            'c' => flags.complement = true,
+                            'd' => flags.delete = true,
+                            's' => flags.squeeze = true,
+                            't' => flags.truncate = true,
+                            _ => { valid = false; break; }
                         }
                     }
                     if !valid {
@@ -248,65 +223,77 @@ fn main() -> io::Result<()> {
                         std::process::exit(1);
                     }
                 }
-                _ => {
-                    eprintln!("tr: invalid option: {s}");
-                    std::process::exit(1);
-                }
+                _ => { eprintln!("tr: invalid option: {s}"); std::process::exit(1); }
             }
-        } else {
-            sets.push(parse_set(s.as_bytes()));
+        } else if let Err(e) = parse_operand(&args[i]) {
+            eprintln!("tr: {}", e);
+            std::process::exit(1);
         }
         i += 1;
     }
 
-    if sets.is_empty() {
-        eprintln!("Usage: tr [OPTION]... SET1 [SET2]");
+    // Operand validation mirroring GNU tr.
+    if raw_sets.is_empty() {
+        eprintln!("tr: missing operand\nTry '{} --help' for more information.", args[0].to_string_lossy());
+        std::process::exit(1);
+    }
+    if raw_sets.len() > 2 {
+        let extra = String::from_utf8_lossy(&raw_sets[2]);
+        eprintln!("tr: extra operand '{}'\nTry '{} --help' for more information.", extra, args[0].to_string_lossy());
+        std::process::exit(1);
+    }
+    if flags.delete && !flags.squeeze && raw_sets.len() != 1 {
+        eprintln!("tr: extra operand '{}'\nOnly one string may be given when deleting without squeezing repeats.\nTry '{} --help' for more information.", String::from_utf8_lossy(&raw_sets[1]), args[0].to_string_lossy());
+        std::process::exit(1);
+    }
+    if !flags.delete && !flags.squeeze && raw_sets.len() < 2 {
+        eprintln!("tr: missing operand after '{}'\nTwo strings must be given when translating.\nTry '{} --help' for more information.", String::from_utf8_lossy(&raw_sets[0]), args[0].to_string_lossy());
+        std::process::exit(1);
+    }
+    if flags.delete && flags.squeeze && raw_sets.len() < 2 {
+        eprintln!("tr: missing operand after '{}'\nTwo strings must be given when both deleting and squeezing repeats.\nTry '{} --help' for more information.", String::from_utf8_lossy(&raw_sets[0]), args[0].to_string_lossy());
         std::process::exit(1);
     }
 
-    let set1 = sets.remove(0);
-    let set2 = if sets.is_empty() {
-        Vec::new()
-    } else {
-        sets.remove(0)
+    let mut set1 = match parse_set(&raw_sets[0]) {
+        Ok(s) => s,
+        Err(e) => { eprintln!("tr: {}", e); std::process::exit(1); }
     };
+    let mut set2 = if raw_sets.len() > 1 {
+        match parse_set(&raw_sets[1]) {
+            Ok(s) => s,
+            Err(e) => { eprintln!("tr: {}", e); std::process::exit(1); }
+        }
+    } else {
+        ParsedSet { chars: Vec::new(), repeat: None }
+    };
+    // Expand [c*] to match the length of the other set.
+    let l1 = set1.chars.len();
+    let l2 = set2.chars.len();
+    expand_repeat(&mut set1, if set2.repeat.is_some() { l2 } else { l1.max(l2) });
+    expand_repeat(&mut set2, l1);
+    if flags.delete && flags.squeeze {
+        expand_repeat(&mut set2, set1.chars.len());
+    }
 
     let (delete_table, map, squeeze_table): (Option<[bool; 256]>, Option<[u8; 256]>, Option<[bool; 256]>) =
-        if delete {
-            let del = if complement {
-                complement_set(&set1)
-            } else {
-                set1.clone()
-            };
-            let sq = if squeeze && !set2.is_empty() {
-                Some(bool_set(&set2))
-            } else if squeeze {
-                Some(bool_set(&set1))
-            } else {
-                None
-            };
+        if flags.delete {
+            let del = if flags.complement { complement_set(&set1.chars) } else { set1.chars.clone() };
+            let sq = if flags.squeeze {
+                if set2.chars.is_empty() { Some(bool_set(&del)) } else { Some(bool_set(&set2.chars)) }
+            } else { None };
             (Some(bool_set(&del)), None, sq)
         } else {
-            let from = if complement {
-                complement_set(&set1)
-            } else {
-                set1.clone()
-            };
-            let to = if set2.is_empty() { from.clone() } else { set2.clone() };
+            let from = if flags.complement { complement_set(&set1.chars) } else { set1.chars.clone() };
+            let to = if set2.chars.is_empty() { from.clone() } else { set2.chars.clone() };
             let mut table = [0u8; 256];
-            for j in 0..256 {
-                table[j] = j as u8;
-            }
-            let n = if truncate_set {
-                from.len().min(to.len())
-            } else {
-                from.len()
-            };
+            for j in 0..256 { table[j] = j as u8; }
+            let n = if flags.truncate { from.len().min(to.len()) } else { from.len() };
             for j in 0..n {
                 let mapped = to.get(j).copied().unwrap_or_else(|| *to.last().unwrap_or(&from[j]));
                 table[from[j] as usize] = mapped;
             }
-            let sq = if squeeze { Some(bool_set(&to)) } else { None };
+            let sq = if flags.squeeze { Some(bool_set(&to)) } else { None };
             (None, Some(table), sq)
         };
 
@@ -318,23 +305,17 @@ fn main() -> io::Result<()> {
 
     loop {
         let n = reader.read(&mut buffer)?;
-        if n == 0 {
-            break;
-        }
+        if n == 0 { break; }
         let mut out = Vec::with_capacity(n);
         for &b in &buffer[..n] {
             let b = if let Some(del) = &delete_table {
-                if del[b as usize] {
-                    continue;
-                }
+                if del[b as usize] { continue; }
                 b
             } else {
                 map.as_ref().unwrap()[b as usize]
             };
             if let Some(sq) = &squeeze_table {
-                if sq[b as usize] && prev == Some(b) {
-                    continue;
-                }
+                if sq[b as usize] && prev == Some(b) { continue; }
             }
             out.push(b);
             prev = Some(b);

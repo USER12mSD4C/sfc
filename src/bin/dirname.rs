@@ -35,6 +35,7 @@ fn main() {
     let args: Vec<String> = env::args().collect();
     let mut operands = Vec::new();
     let mut options_done = false;
+    let mut zero = false;
 
     for arg in &args[1..] {
         if !options_done && arg == "--" {
@@ -51,7 +52,7 @@ fn main() {
                     println!("dirname (sfc) 0.1.0");
                     return;
                 }
-                "--zero" | "-z" => {}
+                "--zero" | "-z" => zero = true,
                 _ => {
                     eprintln!("dirname: unrecognized option '{}'", arg);
                     std::process::exit(1);
@@ -67,7 +68,9 @@ fn main() {
         std::process::exit(1);
     }
 
+    let mut stdout = std::io::stdout().lock();
     for arg in operands {
-        println!("{}", posix_dirname(arg));
+        let _ = std::io::Write::write_all(&mut stdout, posix_dirname(arg).as_bytes());
+        let _ = std::io::Write::write_all(&mut stdout, if zero { b"\0" } else { b"\n" });
     }
 }

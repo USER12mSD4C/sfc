@@ -26,8 +26,12 @@ fn main() {
         }
     }
 
-    let string_to_print = if let Some(arg) = args.get(index) {
-        let mut s = arg.to_string_lossy().into_owned();
+    let string_to_print = if index < args.len() {
+        let parts: Vec<String> = args[index..]
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let mut s = parts.join(" ");
         s.push('\n');
         s
     } else {
@@ -36,7 +40,7 @@ fn main() {
 
     let bytes = string_to_print.as_bytes();
 
-    // Создаем большой буфер на 64 КБ
+    // 64 KB buffer
     let mut buffer = Vec::with_capacity(65536);
     while buffer.len() + bytes.len() <= 65536 {
         buffer.extend_from_slice(bytes);
@@ -47,7 +51,6 @@ fn main() {
 
     let mut stdout = io::stdout().lock();
     loop {
-        // Если труба (pipe) закрыта на чтение, мирно выходим из процесса
         if stdout.write_all(&buffer).is_err() {
             break;
         }

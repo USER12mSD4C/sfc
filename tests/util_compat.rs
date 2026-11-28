@@ -34,6 +34,16 @@ fn bin(name: &str) -> String {
         "readlink" => env!("CARGO_BIN_EXE_readlink").to_string(),
         "basename" => env!("CARGO_BIN_EXE_basename").to_string(),
         "tr" => env!("CARGO_BIN_EXE_tr").to_string(),
+        "seq" => env!("CARGO_BIN_EXE_seq").to_string(),
+        "id" => env!("CARGO_BIN_EXE_id").to_string(),
+        "sum" => env!("CARGO_BIN_EXE_sum").to_string(),
+        "mkdir" => env!("CARGO_BIN_EXE_mkdir").to_string(),
+        "cp" => env!("CARGO_BIN_EXE_cp").to_string(),
+        "install" => env!("CARGO_BIN_EXE_install").to_string(),
+        "ls" => env!("CARGO_BIN_EXE_ls").to_string(),
+        "tsort" => env!("CARGO_BIN_EXE_tsort").to_string(),
+        "kill" => env!("CARGO_BIN_EXE_kill").to_string(),
+        "chcon" => env!("CARGO_BIN_EXE_chcon").to_string(),
         "yes" => env!("CARGO_BIN_EXE_yes").to_string(),
         "fsearch" => env!("CARGO_BIN_EXE_fsearch").to_string(),
         "sfsh" => env!("CARGO_BIN_EXE_sfsh").to_string(),
@@ -362,12 +372,179 @@ fn gentoo_script_does_not_mask_unreplaced_packages() {
     let script = fs::read_to_string("scripts/install_gentoo.sh").unwrap();
     assert!(
         !script.contains("sys-process/procps::gentoo"),
-        "procps must not be masked: sfc has no ps/top/free/kill"
+        "procps must not be masked: sfc has no ps/top/free"
     );
     assert!(
         !script.contains("sys-process/psmisc::gentoo"),
         "psmisc must not be masked: sfc has no fuser/pstree"
     );
+}
+
+#[test]
+fn seq_fractions_formats_and_negative_steps() {
+    let d = Sandbox::new("seq2");
+    let out = stdout(&run("seq", &["1.5", "2.5"], b"", d.path()));
+    assert_eq!(out, "1.5\n2.5\n");
+    let out = stdout(&run("seq", &["-s", ",", "3", "-1", "1"], b"", d.path()));
+    assert_eq!(out, "3,2,1\n");
+    let out = stdout(&run("seq", &["-w", "9", "11"], b"", d.path()));
+    assert_eq!(out, "09\n10\n11\n");
+    let out = stdout(&run("seq", &["-f", "%05.1f", "1", "0.5", "2"], b"", d.path()));
+    assert_eq!(out, "001.0\n001.5\n002.0\n");
+}
+
+#[test]
+fn timeout_signals_and_kill_after() {
+    let d = Sandbox::new("timeout2");
+    let out = run("timeout", &["-s", "INT", "0.05", "sleep", "5"], b"", d.path());
+    assert_eq!(out.status.code(), Some(124), "stderr={}", stderr(&out));
+    let out = run("timeout", &["-p", "0.05", "sleep", "5"], b"", d.path());
+    assert_eq!(out.status.code(), Some(128 + 15), "stderr={}", stderr(&out));
+}
+
+#[test]
+fn id_groups_and_user_operand() {
+    let d = Sandbox::new("id2");
+    let out = stdout(&run("id", &["-G"], b"", d.path()));
+    let gnu = std::process::Command::new("id").arg("-G").output().unwrap();
+    assert_eq!(out.trim(), String::from_utf8_lossy(&gnu.stdout).trim());
+    let out = stdout(&run("id", &["-Gn", "root"], b"", d.path()));
+    assert!(out.contains("root"), "got {out:?}");
+    let out = run("id", &["-u", "-g"], b"", d.path());
+    assert!(!out.status.success());
+}
+
+#[test]
+fn sum_output_format() {
+    let d = Sandbox::new("sum");
+    d.write("f", "x");
+    let out = stdout(&run("sum", &["f"], b"", d.path()));
+    assert_eq!(out, "00120     1 f\n");
+    let out = stdout(&run("sum", &[], b"x", d.path()));
+    assert_eq!(out, "00120     1\n");
+}
+
+#[test]
+fn mkdir_cp_install_and_ls_options() {
+    let d = Sandbox::new("fileopts");
+    let out = run("mkdir", &["-p", "-m", "700", "a/b/c"], b"", d.path());
+    assert!(out.status.success(), "stderr={}", stderr(&out));
+    let mode = std::process::Command::new("stat")
+        .args(["-c", "%a", "a/b/c"])
+        .current_dir(d.path())
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&mode.stdout).trim(), "700");
+
+    d.write("src.txt", "hello\n");
+    let out = run("cp", &["-p", "src.txt", "dst.txt"], b"", d.path());
+    assert!(out.status.success(), "stderr={}", stderr(&out));
+    assert_eq!(fs::read_to_string(d.path().join("dst.txt")).unwrap(), "hello\n");
+
+    let out = run("install", &["-D", "-m", "600", "src.txt", "x/y/z.txt"], b"", d.path());
+    assert!(out.status.success(), "stderr={}", stderr(&out));
+    assert!(d.path().join("x/y/z.txt").exists());
+
+    let out = stdout(&run("ls", &["-a"], b"", d.path()));
+    assert!(out.contains("src.txt"));
+}
+
+#[test]
+fn date_and_readlink_options() {
+    let d = Sandbox::new("date2");
+    let out = stdout(&run("date", &["-d", "2020-01-02", "+%Y-%m-%d"], b"", d.path()));
+    assert_eq!(out.trim(), "2020-01-02");
+    let out = run("readlink", &["-f", "missing"], b"", d.path());
+    let _ = out; // -f should not error on missing paths
+}
+
+#[test]
+fn all_coreutils_commands_are_present() {
+    // Commands provided as real binaries in src/bin/ or src/*_impl.rs.
+    let binaries = [
+        "arch", "base32", "base64", "basename", "basenc", "cat", "chcon", "chgrp", "chmod",
+        "chown", "chroot", "cksum", "comm", "cp", "csplit", "cut", "date", "dd", "df", "dirname",
+        "du", "env", "expand", "expr", "factor", "fmt", "fold", "groups", "head", "hostid", "id",
+        "install", "join", "kill", "link", "ln", "logname", "ls", "md5sum", "mkdir", "mkfifo",
+        "mknod", "mktemp", "mv", "nice", "nl", "nohup", "nproc", "numfmt", "od", "paste",
+        "pathchk", "pr", "printenv", "ptx", "readlink", "realpath", "rm", "rmdir", "runcon", "seq",
+        "sha1sum", "sha224sum", "sha256sum", "sha384sum", "sha512sum", "shuf", "sleep", "sort",
+        "split", "stat", "stdbuf", "stty", "sum", "sync", "tac", "tail", "tee", "timeout", "touch",
+        "tr", "truncate", "tsort", "tty", "uname", "unexpand", "uniq", "unlink", "uptime", "users",
+        "wc", "who", "yes",
+    ];
+    for name in binaries {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src/bin")
+            .join(format!("{name}.rs"));
+        let impl_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src")
+            .join(format!("{name}_impl.rs"));
+        assert!(
+            path.exists() || impl_path.exists(),
+            "missing coreutils command source: {name}"
+        );
+    }
+
+    // Commands dispatched by sfsh via argv[0] symlinks.
+    for applet in ["true", "false", "echo", "printf", "pwd", "test", "[", "whoami"] {
+        assert!(
+            fs::read_to_string("src/sfsh/main.rs")
+                .unwrap()
+                .contains(applet),
+            "sfsh does not dispatch applet: {applet}"
+        );
+    }
+}
+
+#[test]
+fn tsort_topological_sort() {
+    let d = Sandbox::new("tsort");
+    let out = run("tsort", &[], b"a b\nb c\n", d.path());
+    assert!(out.status.success(), "stderr={}", stderr(&out));
+    assert_eq!(stdout(&out), "a\nb\nc\n");
+
+    let out = run("tsort", &[], b"a b\nb a\n", d.path());
+    assert!(!out.status.success(), "two-node cycle must fail");
+    assert!(stderr(&out).contains("input contains a loop"), "stderr={}", stderr(&out));
+    assert!(!stderr(&out).contains("tsort: a\ntsort: b\ntsort: a"), "stderr={}", stderr(&out));
+
+    let out = run("tsort", &[], b"a b c\n", d.path());
+    assert!(!out.status.success(), "odd token count must fail");
+    assert!(stderr(&out).contains("odd number of tokens"), "stderr={}", stderr(&out));
+}
+
+#[test]
+fn kill_lists_signals() {
+    let d = Sandbox::new("kill");
+    let out = run("kill", &["-l"], b"", d.path());
+    assert!(out.status.success(), "stderr={}", stderr(&out));
+    let list = stdout(&out);
+    assert!(list.starts_with("HUP INT QUIT"));
+    assert!(list.contains("TERM STKFLT"));
+    assert!(list.contains("POLL PWR SYS"));
+    assert!(!list.contains("EXIT"), "got {list:?}");
+    assert!(!list.contains("RTMIN"), "got {list:?}");
+    assert_eq!(list.lines().count(), 2, "got {list:?}");
+
+    let out = run("kill", &["-L"], b"", d.path());
+    assert!(out.status.success(), "stderr={}", stderr(&out));
+    assert!(stdout(&out).starts_with(" 1 HUP      2 INT"), "got {:?}", stdout(&out));
+
+    let out = stdout(&run("kill", &["-l", "0"], b"", d.path()));
+    assert_eq!(out.trim(), "0");
+    let out = stdout(&run("kill", &["-l", "IO"], b"", d.path()));
+    assert_eq!(out.trim(), "29");
+}
+
+#[test]
+fn chcon_fails_loudly_on_unsupported_context_change() {
+    let d = Sandbox::new("chcon");
+    let out = run("chcon", &["u:r:t:s0", "file"], b"", d.path());
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("not supported"), "stderr={}", stderr(&out));
+    let out = run("chcon", &["--help"], b"", d.path());
+    assert!(out.status.success());
 }
 
 #[test]

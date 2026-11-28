@@ -3,6 +3,7 @@ use std::env;
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
@@ -155,7 +156,15 @@ fn main() -> ExitCode {
         dest = t.clone();
         sources = &opts.sources;
     } else if opts.no_target_dir {
-        if opts.sources.len() != 2 {
+        if opts.sources.len() < 2 {
+            eprintln!(
+                "mv: missing destination file operand after '{}'",
+                opts.sources[0].display()
+            );
+            eprintln!("Try 'mv --help' for more information.");
+            return ExitCode::from(1);
+        }
+        if opts.sources.len() > 2 {
             eprintln!("mv: extra operand '{}'", opts.sources[2].display());
             return ExitCode::from(1);
         }
@@ -177,6 +186,16 @@ fn main() -> ExitCode {
         eprintln!(
             "mv: missing destination file operand after '{}'",
             opts.sources[0].display()
+        );
+        return ExitCode::from(1);
+    }
+
+    // With -t/--target-directory the target must already be a directory;
+    // otherwise several sources would be renamed onto the same path.
+    if opts.target_dir.is_some() && !dest.is_dir() {
+        eprintln!(
+            "mv: target directory '{}': No such file or directory",
+            dest.display()
         );
         return ExitCode::from(1);
     }
@@ -260,13 +279,11 @@ fn move_cross_device(src: &Path, dest: &Path) -> io::Result<()> {
     if meta.file_type().is_dir() {
         fs::create_dir(dest)?;
         copy_dir_cross(src, dest)?;
+        let dest_c = CString::new(dest.as_os_str().as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid path"))?;
         unsafe {
-            libc::chmod(dest.to_str().unwrap().as_ptr() as *const i8, meta.mode());
-            libc::chown(
-                dest.to_str().unwrap().as_ptr() as *const i8,
-                meta.uid(),
-                meta.gid(),
-            );
+            libc::chmod(dest_c.as_ptr(), meta.mode());
+            libc::chown(dest_c.as_ptr(), meta.uid(), meta.gid());
         }
         fs::remove_dir_all(src)?;
     } else if meta.file_type().is_symlink() {

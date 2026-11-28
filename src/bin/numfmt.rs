@@ -1,51 +1,549 @@
 use std::env;
+use std::ffi::OsString;
+use std::io::{self, Read, Write};
+use std::process::ExitCode;
 
-fn to_iec(mut val: f64) -> String {
-    let units = ["", "K", "M", "G", "T", "P", "E"];
-    let mut idx = 0;
-    while val >= 1024.0 && idx < units.len() - 1 {
-        val /= 1024.0;
-        idx += 1;
-    }
-    if idx == 0 {
-        format!("{:.0}", val)
-    } else {
-        format!("{:.1}{}", val, units[idx])
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    None,
+    Si,
+    Iec,
+    IecI,
+}
+
+#[derive(Clone, Copy)]
+enum Round {
+    FromZero,
+    Up,
+    Down,
+    TowardsZero,
+    Nearest,
+}
+
+struct Config {
+    from: Mode,
+    to: Mode,
+    suffix: String,
+    round: Round,
+    padding: usize,
+    grouping: bool,
+    format: Option<String>,
+    numbers: Vec<String>,
+}
+
+fn argv0() -> String {
+    env::args_os()
+        .next()
+        .unwrap_or_else(|| OsString::from("numfmt"))
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn usage_error(message: &str) -> ! {
+    eprintln!("{}: {}", argv0(), message);
+    eprintln!("Try '{} --help' for more information.", argv0());
+    std::process::exit(1)
+}
+
+fn input_error(message: &str) -> ! {
+    eprintln!("numfmt: {}", message);
+    std::process::exit(2)
+}
+
+fn parse_mode(kind: &str, value: &str) -> Mode {
+    match value {
+        "none" => Mode::None,
+        "si" => Mode::Si,
+        "iec" => Mode::Iec,
+        "iec-i" => Mode::IecI,
+        _ => usage_error(&format!("invalid argument '{}' for '--{}'", value, kind)),
     }
 }
 
-fn main() {
-    let args: Vec<_> = env::args_os().collect();
-    let mut to_iec_mode = false;
-    let mut numbers = Vec::new();
+fn parse_round(value: &str) -> Round {
+    match value {
+        "from-zero" => Round::FromZero,
+        "up" => Round::Up,
+        "down" => Round::Down,
+        "towards-zero" => Round::TowardsZero,
+        "nearest" => Round::Nearest,
+        _ => usage_error(&format!("invalid argument '{}' for '--round'", value)),
+    }
+}
 
-    for arg in args.iter().skip(1) {
-        let s = arg.to_string_lossy();
-        if s == "--to=iec" {
-            to_iec_mode = true;
-        } else if s.starts_with('-') {
-            eprintln!("numfmt: invalid option: {}", s);
-            std::process::exit(1);
+fn parse_args() -> Config {
+    let args: Vec<String> = env::args_os()
+        .skip(1)
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+    let mut cfg = Config {
+        from: Mode::None,
+        to: Mode::None,
+        suffix: String::new(),
+        round: Round::FromZero,
+        padding: 0,
+        grouping: false,
+        format: None,
+        numbers: Vec::new(),
+    };
+    let mut end_options = false;
+    let mut i = 0;
+
+    while i < args.len() {
+        let arg = &args[i];
+        if end_options {
+            cfg.numbers.push(arg.clone());
+        } else if arg == "--" {
+            end_options = true;
+        } else if let Some(value) = arg.strip_prefix("--from=") {
+            cfg.from = parse_mode("from", value);
+        } else if let Some(value) = arg.strip_prefix("--to=") {
+            cfg.to = parse_mode("to", value);
+        } else if let Some(value) = arg.strip_prefix("--suffix=") {
+            cfg.suffix = value.to_string();
+        } else if let Some(value) = arg.strip_prefix("--round=") {
+            cfg.round = parse_round(value);
+        } else if let Some(value) = arg.strip_prefix("--format=") {
+            cfg.format = Some(value.to_string());
+        } else if let Some(value) = arg.strip_prefix("--padding=") {
+            cfg.padding = match value.parse() {
+                Ok(n) => n,
+                Err(_) => usage_error(&format!("invalid argument '{}' for '--padding'", value)),
+            };
+        } else if arg == "--grouping" || arg == "-g" {
+            cfg.grouping = true;
+        } else if arg == "--debug" {
+            // Accepted for compatibility; output is unchanged.
+        } else if arg == "--help" {
+            println!("Usage: numfmt [OPTION]... [NUMBER]...");
+            std::process::exit(0);
+        } else if arg == "--version" {
+            println!("numfmt (sfc coreutils) 0.1.0");
+            std::process::exit(0);
+        } else if arg.starts_with('-') && arg.len() > 1 {
+            usage_error(&format!("unrecognized option '{}'", arg));
         } else {
-            numbers.push(s.into_owned());
+            cfg.numbers.push(arg.clone());
         }
+        i += 1;
     }
 
-    if numbers.is_empty() {
-        eprintln!("Usage: numfmt [--to=iec] <number1> ...");
+    if cfg.grouping && cfg.to != Mode::None && cfg.to != Mode::Si {
+        eprintln!("numfmt: grouping cannot be combined with --to");
         std::process::exit(1);
     }
+    let locale = env::var("LC_ALL")
+        .or_else(|_| env::var("LC_NUMERIC"))
+        .or_else(|_| env::var("LANG"))
+        .unwrap_or_default();
+    if matches!(locale.as_str(), "C" | "POSIX" | "") {
+        cfg.grouping = false;
+    }
+    cfg
+}
 
-    for num_str in numbers {
-        if let Ok(val) = num_str.parse::<f64>() {
-            if to_iec_mode {
-                println!("{}", to_iec(val));
-            } else {
-                println!("{}", val);
-            }
+fn split_number(input: &str) -> Option<(&str, &str)> {
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+        i += 1;
+    }
+    let mut digits = 0;
+    let mut dot = false;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            digits += 1;
+            i += 1;
+        } else if bytes[i] == b'.' && !dot {
+            dot = true;
+            i += 1;
         } else {
-            eprintln!("numfmt: invalid number: {}", num_str);
-            std::process::exit(1);
+            break;
         }
     }
+    if digits == 0 {
+        return None;
+    }
+    Some((&input[..i], &input[i..]))
+}
+
+fn parse_decimal(s: &str) -> Option<(bool, u128, u128)> {
+    let (negative, rest) = if let Some(r) = s.strip_prefix('-') {
+        (true, r)
+    } else if let Some(r) = s.strip_prefix('+') {
+        (false, r)
+    } else {
+        (false, s)
+    };
+    if rest.contains('e') || rest.contains('E') {
+        let value: f64 = s.parse().ok()?;
+        if !value.is_finite() {
+            return None;
+        }
+        let negative = value.is_sign_negative();
+        let mut abs = value.abs();
+        let mut den = 1u128;
+        while abs.fract() != 0.0 && den < 1_000_000_000_000_000_000u128 {
+            abs *= 10.0;
+            den = den.checked_mul(10)?;
+        }
+        return Some((negative, abs.round() as u128, den));
+    }
+    let (whole, frac) = match rest.split_once('.') {
+        Some((a, b)) => (a, b),
+        None => (rest, ""),
+    };
+    if whole.is_empty() && frac.is_empty() {
+        return None;
+    }
+    let mut den = 1u128;
+    for _ in 0..frac.len() {
+        den = den.checked_mul(10)?;
+    }
+    let whole_value: u128 = if whole.is_empty() {
+        0
+    } else {
+        whole.parse().ok()?
+    };
+    let frac_value: u128 = if frac.is_empty() {
+        0
+    } else {
+        frac.parse().ok()?
+    };
+    let num = whole_value.checked_mul(den)?.checked_add(frac_value)?;
+    Some((negative && num != 0, num, den))
+}
+
+fn power(base: u128, exp: usize) -> u128 {
+    base.checked_pow(exp as u32).unwrap_or(u128::MAX)
+}
+
+fn unit_power(mode: Mode, unit: &str) -> Option<usize> {
+    let upper = unit.to_ascii_uppercase();
+    let letters = upper.strip_suffix('I').unwrap_or(&upper);
+    let index = match letters {
+        "" | "K" => 1,
+        "M" => 2,
+        "G" => 3,
+        "T" => 4,
+        "P" => 5,
+        "E" => 6,
+        "Z" => 7,
+        "Y" => 8,
+        _ => return None,
+    };
+    match mode {
+        Mode::None => None,
+        Mode::Si => Some(index),
+        Mode::Iec => Some(index),
+        Mode::IecI => {
+            if upper.is_empty() {
+                Some(0)
+            } else if upper.ends_with('I') {
+                Some(index)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn unit_label(mode: Mode, index: usize) -> &'static str {
+    const SI: &[&str] = &["", "k", "M", "G", "T", "P", "E", "Z", "Y"];
+    const IEC: &[&str] = &["", "K", "M", "G", "T", "P", "E", "Z", "Y"];
+    const IECI: &[&str] = &["", "Ki", "Mi", "Gi", "Ti", "Pi", "Ei", "Zi", "Yi"];
+    match mode {
+        Mode::None => "",
+        Mode::Si => SI.get(index).copied().unwrap_or(""),
+        Mode::Iec => IEC.get(index).copied().unwrap_or(""),
+        Mode::IecI => IECI.get(index).copied().unwrap_or(""),
+    }
+}
+
+fn round_value(n: u128, d: u128, mode: Round, negative: bool) -> u128 {
+    if d == 0 {
+        return 0;
+    }
+    let q = n / d;
+    let r = n % d;
+    match mode {
+        Round::FromZero => q + u128::from(r != 0),
+        Round::Up => {
+            if negative {
+                q
+            } else {
+                q + u128::from(r != 0)
+            }
+        }
+        Round::Down => {
+            if negative {
+                q + u128::from(r != 0)
+            } else {
+                q
+            }
+        }
+        Round::TowardsZero => q,
+        Round::Nearest => q + u128::from(r.saturating_mul(2) >= d),
+    }
+}
+
+fn group_digits(s: &str) -> String {
+    let (sign, rest) = if let Some(r) = s.strip_prefix('-') {
+        ("-", r)
+    } else if let Some(r) = s.strip_prefix('+') {
+        ("", r)
+    } else {
+        ("", s)
+    };
+    let (whole, frac) = match rest.split_once('.') {
+        Some((a, b)) => (a, Some(b)),
+        None => (rest, None),
+    };
+    let mut grouped = String::new();
+    for (i, c) in whole.chars().enumerate() {
+        if i > 0 && (whole.len() - i) % 3 == 0 {
+            grouped.push(',');
+        }
+        grouped.push(c);
+    }
+    if let Some(frac) = frac {
+        grouped.push('.');
+        grouped.push_str(frac);
+    }
+    format!("{sign}{grouped}")
+}
+
+fn apply_format(fmt: &str, value: f64, negative: bool, extra_len: usize) -> String {
+    let bytes = fmt.as_bytes();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'%' {
+            out.push(bytes[i] as char);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        if i < bytes.len() && bytes[i] == b'%' {
+            out.push('%');
+            i += 1;
+            continue;
+        }
+        let mut left = false;
+        let mut zero = false;
+        let mut plus = false;
+        while i < bytes.len() && matches!(bytes[i], b'-' | b'0' | b'+' | b' ' | b'#') {
+            match bytes[i] {
+                b'-' => left = true,
+                b'0' => zero = true,
+                b'+' => plus = true,
+                _ => {}
+            }
+            i += 1;
+        }
+        let width_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        let width: usize = std::str::from_utf8(&bytes[width_start..i])
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0usize)
+            .saturating_sub(extra_len);
+        let mut precision = 6;
+        if i < bytes.len() && bytes[i] == b'.' {
+            i += 1;
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            precision = std::str::from_utf8(&bytes[start..i])
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(6);
+        }
+        if i < bytes.len() && bytes[i] == b'f' {
+            i += 1;
+        }
+        let mut number = format!("{:.*}", precision, value.abs());
+        if plus && !negative {
+            number.insert(0, '+');
+        } else if negative {
+            number.insert(0, '-');
+        }
+        if width > number.len() {
+            let padding = width - number.len();
+            if left {
+                number.push_str(&" ".repeat(padding));
+            } else if zero {
+                let sign_len = usize::from(number.starts_with('-') || number.starts_with('+'));
+                number.insert_str(sign_len, &"0".repeat(padding));
+            } else {
+                number.insert_str(0, &" ".repeat(padding));
+            }
+        }
+        out.push_str(&number);
+    }
+    out
+}
+
+fn format_number(input: &str, cfg: &Config) -> Result<String, String> {
+    let input = if cfg.suffix.is_empty() {
+        input
+    } else if let Some(stripped) = input.strip_suffix(&cfg.suffix) {
+        stripped
+    } else {
+        input
+    };
+    let (numeric, unit) = split_number(input).ok_or_else(|| format!("invalid number: '{}'", input))?;
+    let (negative, num, den) =
+        parse_decimal(numeric).ok_or_else(|| format!("invalid number: '{}'", input))?;
+
+    if cfg.from != Mode::None {
+        let index = if unit.is_empty() {
+            0
+        } else {
+            unit_power(cfg.from, unit).ok_or_else(|| {
+                if cfg.from == Mode::IecI && unit_power(Mode::Iec, unit).is_some() {
+                    format!("missing 'i' suffix in input: '{}' (e.g Ki/Mi/Gi)", input)
+                } else {
+                    format!("invalid suffix in input '{}': '{}'", input, unit)
+                }
+            })?
+        };
+        let base = match cfg.from {
+            Mode::Si => 1000u128,
+            Mode::Iec | Mode::IecI => 1024u128,
+            Mode::None => 1u128,
+        };
+        let factor = power(base, index);
+        let num = num
+            .checked_mul(factor)
+            .ok_or_else(|| format!("invalid number: '{}'", input))?;
+        let result = round_value(num, den, cfg.round, negative);
+        let mut out = if negative && result != 0 {
+            format!("-{result}")
+        } else {
+            result.to_string()
+        };
+        if cfg.grouping {
+            out = group_digits(&out);
+        }
+        out.push_str(&cfg.suffix);
+        return Ok(out);
+    }
+
+    if !unit.is_empty() {
+        return Err(format!(
+            "rejecting suffix in input: '{}' (consider using --from)",
+            input
+        ));
+    }
+
+    let base = match cfg.to {
+        Mode::Si => 1000u128,
+        Mode::Iec | Mode::IecI => 1024u128,
+        Mode::None => 1u128,
+    };
+    let max_index = 8usize;
+    let mut index = 0usize;
+    if cfg.to != Mode::None {
+        while index < max_index {
+            let divisor = den.checked_mul(power(base, index + 1)).unwrap_or(u128::MAX);
+            if num < divisor {
+                break;
+            }
+            index += 1;
+        }
+    }
+
+    let (value_string, label) = if let Some(fmt) = &cfg.format {
+        let divisor = den.checked_mul(power(base, index)).unwrap_or(u128::MAX);
+        let scaled = (num as f64) / (divisor as f64);
+        let label = unit_label(cfg.to, index);
+        let text = apply_format(fmt, scaled, negative, label.len() + cfg.suffix.len());
+        (text, label.to_string())
+    } else if cfg.to == Mode::None {
+        let result = round_value(num, den, cfg.round, negative);
+        let mut text = if negative && result != 0 {
+            format!("-{result}")
+        } else {
+            result.to_string()
+        };
+        if cfg.grouping {
+            text = group_digits(&text);
+        }
+        (text, String::new())
+    } else {
+        loop {
+            let divisor = den.checked_mul(power(base, index)).unwrap_or(u128::MAX);
+            let q = num / divisor;
+            let label = unit_label(cfg.to, index);
+            if q < 10 {
+                let tenths = round_value(
+                    num.checked_mul(10).unwrap_or(u128::MAX),
+                    divisor,
+                    cfg.round,
+                    negative,
+                );
+                let text = if tenths >= 100 {
+                    format!("{}{}", tenths / 10, label)
+                } else {
+                    format!("{}.{}{}", tenths / 10, tenths % 10, label)
+                };
+                let text = if negative && num != 0 {
+                    format!("-{text}")
+                } else {
+                    text
+                };
+                break (text, String::new());
+            }
+            let rounded = round_value(num, divisor, cfg.round, negative);
+            if rounded >= base && index < max_index {
+                index += 1;
+                continue;
+            }
+            let mut text = rounded.to_string();
+            text.push_str(label);
+            if negative && num != 0 {
+                text.insert(0, '-');
+            }
+            break (text, String::new());
+        }
+    };
+
+    let mut out = format!("{value_string}{label}{}", cfg.suffix);
+    if cfg.padding > out.len() {
+        let spaces = cfg.padding - out.len();
+        out.insert_str(0, &" ".repeat(spaces));
+    }
+    Ok(out)
+}
+
+fn main() -> ExitCode {
+    let cfg = parse_args();
+    let mut numbers = cfg.numbers.clone();
+    if numbers.is_empty() {
+        let mut input = String::new();
+        if io::stdin().read_to_string(&mut input).is_err() {
+            return ExitCode::FAILURE;
+        }
+        numbers = input.lines().map(str::to_string).collect();
+    }
+
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+    for number in numbers {
+        match format_number(&number, &cfg) {
+            Ok(text) => {
+                if writeln!(out, "{text}").is_err() {
+                    return ExitCode::FAILURE;
+                }
+            }
+            Err(message) => {
+                input_error(&message);
+            }
+        }
+    }
+    ExitCode::SUCCESS
 }

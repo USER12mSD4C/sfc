@@ -4,30 +4,6 @@ use std::fs;
 use std::io::{self, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
-
-fn format_time(t: SystemTime) -> String {
-    if let Ok(duration) = t.duration_since(UNIX_EPOCH) {
-        let secs = duration.as_secs();
-        let mut tm = unsafe { std::mem::zeroed::<libc::tm>() };
-        unsafe {
-            libc::localtime_r(&(secs as libc::time_t), &mut tm);
-        }
-        let mut buf = [0u8; 64];
-        let len = unsafe {
-            libc::strftime(
-                buf.as_mut_ptr() as *mut libc::c_char,
-                buf.len(),
-                b"%Y-%m-%d %H:%M:%S\0".as_ptr() as *const libc::c_char,
-                &tm,
-            )
-        };
-        if len > 0 {
-            return String::from_utf8_lossy(&buf[..len]).into_owned();
-        }
-    }
-    "-".to_string()
-}
 
 fn format_time_full(secs: i64, nsec: i64) -> String {
     let mut tm = unsafe { std::mem::zeroed::<libc::tm>() };
@@ -51,6 +27,7 @@ fn format_time_full(secs: i64, nsec: i64) -> String {
     let mut result = String::from_utf8_lossy(&buf[..len]).into_owned();
     result.push_str(&format!(".{:09}", nsec.max(0) as u32));
     let offset = tm.tm_gmtoff as i64;
+    result.push(' ');
     let sign = if offset < 0 { '-' } else { '+' };
     let offset = offset.abs();
     result.push_str(&format!(
@@ -90,9 +67,9 @@ fn type_name(mode: u32) -> &'static str {
 
 fn perm_triple(mode: u32, shift: u32, special: Option<(u32, char, char)>) -> String {
     let mut result = String::with_capacity(3);
-    result.push(if mode & (0o400 << shift) != 0 { 'r' } else { '-' });
-    result.push(if mode & (0o200 << shift) != 0 { 'w' } else { '-' });
-    let execute = mode & (0o100 << shift) != 0;
+    result.push(if mode & (0o400 >> shift) != 0 { 'r' } else { '-' });
+    result.push(if mode & (0o200 >> shift) != 0 { 'w' } else { '-' });
+    let execute = mode & (0o100 >> shift) != 0;
     if let Some((bit, set_char, clear_char)) = special {
         if mode & bit != 0 {
             result.push(if execute { set_char } else { clear_char });
@@ -108,9 +85,9 @@ fn perm_triple(mode: u32, shift: u32, special: Option<(u32, char, char)>) -> Str
 fn mode_string(mode: u32) -> String {
     let mut result = String::with_capacity(10);
     result.push(type_char(mode));
-    result.push_str(&perm_triple(mode, 6, Some((0o4000, 's', 'S'))));
+    result.push_str(&perm_triple(mode, 0, Some((0o4000, 's', 'S'))));
     result.push_str(&perm_triple(mode, 3, Some((0o2000, 's', 'S'))));
-    result.push_str(&perm_triple(mode, 0, Some((0o1000, 't', 'T'))));
+    result.push_str(&perm_triple(mode, 6, Some((0o1000, 't', 'T'))));
     result
 }
 
@@ -118,7 +95,93 @@ fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
-fn format_spec(spec: char, path: &Path, meta: &fs::Metadata) -> String {
+// GNU quotes the File: field only when the name needs shell quoting.
+fn display_name(s: &str) -> String {
+    if s.is_empty()
+        || s.chars().any(|c| {
+            !c.is_ascii_alphanumeric() && !"/._-@+=,:".contains(c)
+        })
+    {
+        shell_quote(s)
+    } else {
+        s.to_string()
+    }
+}
+
+fn io_message(e: &io::Error) -> String {
+    if let Some(code) = e.raw_os_error() {
+        unsafe {
+            let ptr = libc::strerror(code);
+            if !ptr.is_null() {
+                return std::ffi::CStr::from_ptr(ptr).to_string_lossy().into_owned();
+            }
+        }
+    }
+    e.to_string()
+}
+
+fn user_name(uid: u32) -> String {
+    unsafe {
+        let mut pwd: libc::passwd = std::mem::zeroed();
+        let mut buf = [0i8; 2048];
+        let mut result: *mut libc::passwd = std::ptr::null_mut();
+        if libc::getpwuid_r(uid, &mut pwd, buf.as_mut_ptr(), buf.len(), &mut result) == 0
+            && !result.is_null()
+        {
+            std::ffi::CStr::from_ptr((*result).pw_name)
+                .to_string_lossy()
+                .into_owned()
+        } else {
+            uid.to_string()
+        }
+    }
+}
+
+fn group_name(gid: u32) -> String {
+    unsafe {
+        let mut grp: libc::group = std::mem::zeroed();
+        let mut buf = [0i8; 2048];
+        let mut result: *mut libc::group = std::ptr::null_mut();
+        if libc::getgrgid_r(gid, &mut grp, buf.as_mut_ptr(), buf.len(), &mut result) == 0
+            && !result.is_null()
+        {
+            std::ffi::CStr::from_ptr((*result).gr_name)
+                .to_string_lossy()
+                .into_owned()
+        } else {
+            gid.to_string()
+        }
+    }
+}
+
+fn birth_time(path: &Path, follow: bool) -> Option<(i64, i64)> {
+    let c_path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).ok()?;
+    let mut stx: libc::statx = unsafe { std::mem::zeroed() };
+    if unsafe {
+        libc::statx(
+            libc::AT_FDCWD,
+            c_path.as_ptr(),
+            if follow { 0 } else { libc::AT_SYMLINK_NOFOLLOW },
+            libc::STATX_BTIME,
+            &mut stx,
+        )
+    } < 0
+        || stx.stx_mask & libc::STATX_BTIME == 0
+    {
+        return None;
+    }
+    Some((stx.stx_btime.tv_sec, stx.stx_btime.tv_nsec as i64))
+}
+
+fn dev_major(dev: u64) -> u64 {
+    ((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff)
+}
+
+fn dev_minor(dev: u64) -> u64 {
+    (dev & 0xff) | ((dev >> 12) & !0xff)
+}
+
+fn format_spec(spec: char, path: &Path, meta: &fs::Metadata, deref: bool) -> String {
     match spec {
         'n' => path.to_string_lossy().into_owned(),
         'N' => {
@@ -135,37 +198,61 @@ fn format_spec(spec: char, path: &Path, meta: &fs::Metadata) -> String {
         's' => meta.len().to_string(),
         'a' => format!("{:o}", meta.mode() & 0o7777),
         'A' => mode_string(meta.mode()),
-        'U' => meta.uid().to_string(),
-        'G' => meta.gid().to_string(),
+        'U' => user_name(meta.uid()),
+        'G' => group_name(meta.gid()),
         'u' => meta.uid().to_string(),
         'g' => meta.gid().to_string(),
         'h' => meta.nlink().to_string(),
         'i' => meta.ino().to_string(),
         'b' => meta.blocks().to_string(),
         'o' => meta.blksize().to_string(),
+        'B' => "512".to_string(),
+        'f' => format!("{:x}", meta.mode()),
+        't' => format!("{:x}", dev_major(meta.rdev())),
+        'T' => format!("{:x}", dev_minor(meta.rdev())),
+        'X' => meta.atime().to_string(),
+        'Y' => meta.mtime().to_string(),
+        'Z' => meta.ctime().to_string(),
+        'W' => birth_time(path, deref).map(|(s, _)| s.to_string()).unwrap_or_default(),
+        'w' => match birth_time(path, deref) {
+            Some((s, ns)) => format_time_full(s, ns),
+            None => "-".to_string(),
+        },
         'y' => format_time_full(meta.mtime(), meta.mtime_nsec()),
         'x' => format_time_full(meta.atime(), meta.atime_nsec()),
         'z' => format_time_full(meta.ctime(), meta.ctime_nsec()),
         'F' => type_name(meta.mode()).to_string(),
         'd' => meta.dev().to_string(),
-        'D' => meta.rdev().to_string(),
+        'D' => format!("{:x}", meta.dev()),
         other => format!("%{other}"),
     }
 }
 
-fn expand_format(fmt: &str, path: &Path, meta: &fs::Metadata) -> String {
+fn expand_format(
+    fmt: &str,
+    path: &Path,
+    meta: &fs::Metadata,
+    escapes: bool,
+    deref: bool,
+) -> String {
     let mut result = String::new();
     let mut chars = fmt.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
             '%' => match chars.next() {
                 Some('%') => result.push('%'),
-                Some(spec) => result.push_str(&format_spec(spec, path, meta)),
+                Some(spec) => result.push_str(&format_spec(spec, path, meta, deref)),
                 None => result.push('%'),
             },
-            '\\' => match chars.next() {
+            '\\' if escapes => match chars.next() {
                 Some('n') => result.push('\n'),
                 Some('t') => result.push('\t'),
+                Some('r') => result.push('\r'),
+                Some('a') => result.push('\x07'),
+                Some('b') => result.push('\x08'),
+                Some('f') => result.push('\x0c'),
+                Some('v') => result.push('\x0b'),
+                Some('0') => result.push('\0'),
                 Some('\\') => result.push('\\'),
                 Some(other) => {
                     result.push('\\');
@@ -195,8 +282,9 @@ fn take_value(attached: &str, args: &[OsString], i: &mut usize) -> Option<String
 fn main() -> io::Result<()> {
     let args: Vec<OsString> = env::args_os().collect();
 
-    let mut format: Option<(String, bool)> = None;
+    let mut format: Option<(String, bool, bool)> = None;
     let mut files: Vec<OsString> = Vec::new();
+    let mut dereference = false;
     let mut i = 1;
     while i < args.len() {
         let s = args[i].to_string_lossy().into_owned();
@@ -206,20 +294,20 @@ fn main() -> io::Result<()> {
             files.extend(args[i..].iter().cloned());
             break;
         } else if let Some(value) = s.strip_prefix("--format=") {
-            format = Some((value.to_string(), true));
+            format = Some((value.to_string(), true, false));
         } else if s == "--format" {
             match take_value("", &args, &mut i) {
-                Some(value) => format = Some((value, true)),
+                Some(value) => format = Some((value, true, false)),
                 None => {
                     eprintln!("stat: option '--format' requires an argument");
                     std::process::exit(1);
                 }
             }
         } else if let Some(value) = s.strip_prefix("--printf=") {
-            format = Some((value.to_string(), false));
+            format = Some((value.to_string(), false, true));
         } else if s == "--printf" {
             match take_value("", &args, &mut i) {
-                Some(value) => format = Some((value, false)),
+                Some(value) => format = Some((value, false, true)),
                 None => {
                     eprintln!("stat: option '--printf' requires an argument");
                     std::process::exit(1);
@@ -227,7 +315,7 @@ fn main() -> io::Result<()> {
             }
         } else if s == "-c" {
             match take_value("", &args, &mut i) {
-                Some(value) => format = Some((value, true)),
+                Some(value) => format = Some((value, true, false)),
                 None => {
                     eprintln!("stat: option '-c' requires an argument");
                     std::process::exit(1);
@@ -235,8 +323,12 @@ fn main() -> io::Result<()> {
             }
         } else if let Some(value) = s.strip_prefix("-c") {
             if !value.is_empty() {
-                format = Some((value.to_string(), true));
+                format = Some((value.to_string(), true, false));
             }
+        } else if s == "-L" || s == "-H" || s == "--dereference" {
+            dereference = true;
+        } else if s == "--no-dereference" {
+            dereference = false;
         } else if s.starts_with('-') && s.len() > 1 {
             eprintln!("stat: invalid option: {s}");
             std::process::exit(1);
@@ -246,25 +338,31 @@ fn main() -> io::Result<()> {
     }
 
     if files.is_empty() {
-        eprintln!("Usage: stat <file1> [file2 ...]");
+        eprintln!("stat: missing operand");
+        eprintln!("Try 'stat --help' for more information.");
         std::process::exit(1);
     }
 
-    if let Some((fmt, add_newline)) = format {
+    if let Some((fmt, add_newline, escapes)) = format {
         let stdout = io::stdout();
         let mut out = stdout.lock();
         let mut failed = false;
         for file in &files {
             let path = Path::new(file);
-            let meta = match fs::symlink_metadata(path) {
+            let meta = if dereference {
+                fs::metadata(path)
+            } else {
+                fs::symlink_metadata(path)
+            };
+            let meta = match meta {
                 Ok(meta) => meta,
                 Err(e) => {
-                    eprintln!("stat: cannot stat '{}': {e}", path.display());
+                    eprintln!("stat: cannot statx '{}': {}", path.display(), io_message(&e));
                     failed = true;
                     continue;
                 }
             };
-            let mut line = expand_format(&fmt, path, &meta);
+            let mut line = expand_format(&fmt, path, &meta, escapes, dereference);
             if add_newline {
                 line.push('\n');
             }
@@ -277,43 +375,68 @@ fn main() -> io::Result<()> {
         return Ok(());
     }
 
+    let mut failed = false;
     for file in &files {
         let path = Path::new(file);
-        let meta = fs::symlink_metadata(path)?;
+        let meta = if dereference {
+            fs::metadata(path)
+        } else {
+            fs::symlink_metadata(path)
+        };
+        let meta = match meta {
+            Ok(meta) => meta,
+            Err(e) => {
+                eprintln!("stat: cannot statx '{}': {}", path.display(), io_message(&e));
+                failed = true;
+                continue;
+            }
+        };
 
-        println!("  File: {}", path.to_string_lossy());
+        let name = if meta.is_symlink() {
+            match fs::read_link(path) {
+                Ok(target) => format!(
+                    "{} -> {}",
+                    display_name(&path.to_string_lossy()),
+                    display_name(&target.to_string_lossy())
+                ),
+                Err(_) => display_name(&path.to_string_lossy()),
+            }
+        } else {
+            display_name(&path.to_string_lossy())
+        };
+        println!("  File: {name}");
         println!(
-            "  Size: {:<15} Blocks: {:<10} IO Block: {:<10} {}",
+            "  Size: {:<10}\tBlocks: {:<10} IO Block: {:<7}{}",
             meta.len(),
             meta.blocks(),
             meta.blksize(),
-            if meta.is_dir() {
-                "directory"
-            } else if meta.is_symlink() {
-                "symbolic link"
-            } else {
-                "regular file"
-            }
+            type_name(meta.mode())
         );
         println!(
-            "Device: {:<15} Inode: {:<10} Links: {:<10}",
-            meta.dev(),
+            "Device: {},{}\tInode: {:<11} Links: {}",
+            dev_major(meta.dev()),
+            dev_minor(meta.dev()),
             meta.ino(),
             meta.nlink()
         );
         println!(
-            "Access: ({:04o})  Uid: ({:<5})   Gid: ({:<5})",
+            "Access: ({:04o}/{})  Uid: ({:>5}/{})   Gid: ({:>5}/{})",
             meta.mode() & 0o7777,
+            mode_string(meta.mode()),
             meta.uid(),
-            meta.gid()
+            user_name(meta.uid()),
+            meta.gid(),
+            group_name(meta.gid())
         );
-
-        if let Ok(atime) = meta.accessed() {
-            println!("Access: {}", format_time(atime));
+        println!("Access: {}", format_time_full(meta.atime(), meta.atime_nsec()));
+        println!("Modify: {}", format_time_full(meta.mtime(), meta.mtime_nsec()));
+        println!("Change: {}", format_time_full(meta.ctime(), meta.ctime_nsec()));
+        if let Some((secs, nsec)) = birth_time(path, dereference) {
+            println!(" Birth: {}", format_time_full(secs, nsec));
         }
-        if let Ok(mtime) = meta.modified() {
-            println!("Modify: {}", format_time(mtime));
-        }
+    }
+    if failed {
+        std::process::exit(1);
     }
     Ok(())
 }
