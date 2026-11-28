@@ -1,6 +1,6 @@
 use crate::sfsh::ast::{CaseSep, Command as AstCommand, Redirect, Word, WordPart};
 use crate::sfsh::builtin::run_builtin;
-use crate::sfsh::expand::{expand_assignment, expand_word, match_glob_with};
+use crate::sfsh::expand::{expand_assignment, expand_word, match_glob_with, ESCAPED_AMP};
 use crate::sfsh::job::JobTable;
 use crate::sfsh::vars::ShellVars;
 use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
@@ -12,7 +12,7 @@ use std::fs::{File, OpenOptions};
 use std::io::Read;
 use std::os::unix::io::{FromRawFd, IntoRawFd, RawFd};
 use std::os::unix::process::CommandExt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExecResult {
@@ -148,6 +148,21 @@ static EXIT_TRAP_DONE: AtomicBool = AtomicBool::new(false);
 static ERR_TRAP_RUNNING: AtomicBool = AtomicBool::new(false);
 static DEBUG_TRAP_RUNNING: AtomicBool = AtomicBool::new(false);
 static RETURN_TRAP_RUNNING: AtomicBool = AtomicBool::new(false);
+/// Nesting depth of `source`/`.` calls. A `return` in a sourced file unwinds
+/// that file but must not be reported as an error like a top-level `return`.
+static SOURCE_DEPTH: AtomicUsize = AtomicUsize::new(0);
+
+pub fn enter_source() {
+    SOURCE_DEPTH.fetch_add(1, Ordering::SeqCst);
+}
+
+pub fn leave_source() {
+    SOURCE_DEPTH.fetch_sub(1, Ordering::SeqCst);
+}
+
+fn in_source() -> bool {
+    SOURCE_DEPTH.load(Ordering::SeqCst) > 0
+}
 
 /// Run a DEBUG or RETURN trap, guarding against re-entry from the trap body.
 fn run_hook_trap(
@@ -289,6 +304,118 @@ fn restore_fds(saved: &[SavedFd]) {
     }
 }
 
+/// Index (within a `${...}` body) at which the replacement text begins.
+/// The body includes the operator slash, an optional second slash for `//`,
+/// an optional `#`/`%` anchor and the pattern up to the next separator slash.
+fn replacement_start(body: &[char]) -> Option<usize> {
+    let op = body.iter().position(|&c| c == '/')? + 1;
+    let mut i = op;
+    if body.get(i) == Some(&'/') {
+        i += 1;
+    }
+    if matches!(body.get(i), Some('#') | Some('%')) {
+        i += 1;
+    }
+    let mut nested = 0usize;
+    let mut bracket = false;
+    while i < body.len() {
+        match body[i] {
+            '\\' => i += 2,
+            '$' if body.get(i + 1) == Some(&'{') => {
+                nested += 1;
+                i += 2;
+            }
+            '}' if nested > 0 => {
+                nested -= 1;
+                i += 1;
+            }
+            '[' if nested == 0 => {
+                bracket = true;
+                i += 1;
+            }
+            ']' if nested == 0 && bracket => {
+                bracket = false;
+                i += 1;
+            }
+            '/' if nested == 0 && !bracket => return Some(i + 1),
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// Replace `\&` in the replacement part of `${var/pat/repl}` with a marker
+/// that survives the lexer's escape handling, so `expand.rs` can distinguish
+/// it from an unescaped `&` (which stands for the matched text).
+fn protect_replacement_amps(body: &[char]) -> String {
+    let Some(start) = replacement_start(body) else {
+        return body.iter().collect();
+    };
+    let mut out: String = body[..start].iter().collect();
+    let mut i = start;
+    while i < body.len() {
+        if body[i] == '\\' && body.get(i + 1) == Some(&'&') {
+            out.push(ESCAPED_AMP);
+            i += 2;
+        } else {
+            out.push(body[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Walk script text and protect escaped ampersands inside parameter
+/// substitution replacements before the lexer sees them.
+fn protect_param_replacement_amps(input: &str) -> String {
+    let chars: Vec<char> = input.chars().collect();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    let mut in_single = false;
+    let mut in_double = false;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\'' && !in_double {
+            in_single = !in_single;
+        } else if c == '"' && !in_single {
+            in_double = !in_double;
+        } else if !in_single && c == '$' && chars.get(i + 1) == Some(&'{') {
+            // An escaped `\${...}` is literal text, not a substitution.
+            let mut backslashes = 0;
+            let mut k = i;
+            while k > 0 && chars[k - 1] == '\\' {
+                backslashes += 1;
+                k -= 1;
+            }
+            if backslashes % 2 == 0 {
+                let mut depth = 1usize;
+                let mut j = i + 2;
+                while j < chars.len() && depth > 0 {
+                    if chars[j] == '$' && chars.get(j + 1) == Some(&'{') {
+                        depth += 1;
+                        j += 2;
+                        continue;
+                    }
+                    if chars[j] == '}' {
+                        depth -= 1;
+                    }
+                    j += 1;
+                }
+                if depth == 0 {
+                    out.push_str("${");
+                    out.push_str(&protect_replacement_amps(&chars[i + 2..j - 1]));
+                    out.push('}');
+                    i = j;
+                    continue;
+                }
+            }
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
+}
+
 pub fn execute_script(
     input: &str,
     vars: &mut ShellVars,
@@ -297,7 +424,8 @@ pub fn execute_script(
     jobs: &mut JobTable,
     shell_pgid: i32,
 ) -> i32 {
-    let tokens = crate::sfsh::lexer::lex(input);
+    let protected = protect_param_replacement_amps(input);
+    let tokens = crate::sfsh::lexer::lex(&protected);
     let mut parser = crate::sfsh::parser::Parser::new(tokens);
     let ast = parser.parse();
 
@@ -338,6 +466,8 @@ pub fn execute_script(
     match result {
         ExecResult::Value(v) | ExecResult::Return(v) => v,
         ExecResult::Exit(v) => {
+            // An EXIT trap sees the status passed to `exit` as `$?`.
+            vars.last_status = v;
             run_exit_trap_once(vars, aliases, funcs, jobs, shell_pgid);
             shell_exit(v)
         }
@@ -512,13 +642,17 @@ pub fn execute_command(
                 for (i, item) in items.iter().enumerate() {
                     eprintln!("{}) {}", i + 1, item);
                 }
-                eprint!("? ");
+                let ps3 = vars.get("PS3").unwrap_or_else(|| "#? ".to_string());
+                eprint!("{}", ps3);
                 let _ = std::io::Write::flush(&mut std::io::stderr());
                 line.clear();
                 use std::io::BufRead;
                 let read = std::io::stdin().lock().read_line(&mut line).unwrap_or(0);
                 if read == 0 {
-                    break;
+                    // Bash terminates the prompt with a newline on stdout when
+                    // `select` runs out of input.
+                    println!();
+                    return ExecResult::Value(1);
                 }
                 let choice = line.trim();
                 if choice.is_empty() {
@@ -845,6 +979,9 @@ fn is_shell_builtin(name: &str) -> bool {
             | "ulimit"
             | "let"
             | "kill"
+            | "compgen"
+            | "complete"
+            | "help"
     )
 }
 
@@ -1710,9 +1847,10 @@ fn execute_list(
             last = match result {
                 ExecResult::Value(v) => v,
                 ExecResult::Return(v) => {
-                    if vars.func_depth == 0 {
-                        // Outside a function this is an error status, not an
-                        // unwind of the surrounding list.
+                    if vars.func_depth == 0 && !in_source() {
+                        // Outside a function (and not inside a sourced file)
+                        // this is an error status, not an unwind of the
+                        // surrounding list.
                         2
                     } else {
                         return ExecResult::Return(v);
