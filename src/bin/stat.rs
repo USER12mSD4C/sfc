@@ -181,6 +181,61 @@ fn dev_minor(dev: u64) -> u64 {
     (dev & 0xff) | ((dev >> 12) & !0xff)
 }
 
+fn fs_type_name(magic: i64) -> &'static str {
+    match magic as u64 {
+        0xef53 => "ext2/ext3",
+        0x794c7630 => "overlayfs",
+        0x858458f6 => "tmpfs",
+        0x58465342 => "xfs",
+        0x9123683e => "btrfs",
+        0x6969 => "nfs",
+        0x517b => "smb",
+        _ => "unknown",
+    }
+}
+
+fn statfs(path: &Path) -> Option<libc::statfs> {
+    let c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).ok()?;
+    let mut buf: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statfs(c.as_ptr(), &mut buf) } < 0 {
+        None
+    } else {
+        Some(buf)
+    }
+}
+
+fn expand_fs_format(fmt: &str, path: &Path) -> String {
+    let st = match statfs(path) {
+        Some(st) => st,
+        None => return String::new(),
+    };
+    let mut out = String::new();
+    let mut chars = fmt.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('%') => out.push('%'),
+            Some('n') => out.push_str(&path.to_string_lossy()),
+            Some('T') => out.push_str(fs_type_name(st.f_type)),
+            Some('a') => out.push_str(&(st.f_bavail as u64 * st.f_bsize as u64).to_string()),
+            Some('b') => out.push_str(&(st.f_blocks as u64 * st.f_bsize as u64).to_string()),
+            Some('f') => out.push_str(&(st.f_bfree as u64 * st.f_bsize as u64).to_string()),
+            Some('s') | Some('S') => out.push_str(&st.f_bsize.to_string()),
+            Some('c') => out.push_str(&(st.f_ffree as u64).to_string()),
+            Some('d') => out.push_str(&(st.f_files as u64).to_string()),
+            Some(other) => {
+                out.push('%');
+                out.push(other);
+            }
+            None => out.push('%'),
+        }
+    }
+    out
+}
+
 fn format_spec(spec: char, path: &Path, meta: &fs::Metadata, deref: bool) -> String {
     match spec {
         'n' => path.to_string_lossy().into_owned(),
@@ -285,6 +340,7 @@ fn main() -> io::Result<()> {
     let mut format: Option<(String, bool, bool)> = None;
     let mut files: Vec<OsString> = Vec::new();
     let mut dereference = false;
+    let mut fs_mode = false;
     let mut i = 1;
     while i < args.len() {
         let s = args[i].to_string_lossy().into_owned();
@@ -325,6 +381,14 @@ fn main() -> io::Result<()> {
             if !value.is_empty() {
                 format = Some((value.to_string(), true, false));
             }
+        } else if s == "-f" || s == "--file-system" {
+            fs_mode = true;
+        } else if s == "-t" || s == "--terse" {
+            format = Some((
+                "%n %s %b %f %u %g %D %i %h %t %T %X %Y %Z %W %o".to_string(),
+                true,
+                false,
+            ));
         } else if s == "-L" || s == "-H" || s == "--dereference" {
             dereference = true;
         } else if s == "--no-dereference" {
@@ -362,7 +426,11 @@ fn main() -> io::Result<()> {
                     continue;
                 }
             };
-            let mut line = expand_format(&fmt, path, &meta, escapes, dereference);
+            let mut line = if fs_mode {
+                expand_fs_format(&fmt, path)
+            } else {
+                expand_format(&fmt, path, &meta, escapes, dereference)
+            };
             if add_newline {
                 line.push('\n');
             }
@@ -371,6 +439,37 @@ fn main() -> io::Result<()> {
         let _ = out.flush();
         if failed {
             std::process::exit(1);
+        }
+        return Ok(());
+    }
+
+    if fs_mode {
+        for file in &files {
+            let path = Path::new(file);
+            if let Some(st) = statfs(path) {
+                println!("  File: {}", display_name(&path.to_string_lossy()));
+                println!(
+                    "    ID: {:x} Namelen: {}     Type: {}",
+                    0,
+                    st.f_namelen,
+                    fs_type_name(st.f_type)
+                );
+                println!(
+                    "Block size: {}       Fundamental block size: {}",
+                    st.f_bsize, st.f_frsize
+                );
+                println!(
+                    "Blocks: Total: {}  Free: {}   Available: {}",
+                    st.f_blocks, st.f_bfree, st.f_bavail
+                );
+                println!(
+                    "Inodes: Total: {}   Free: {}",
+                    st.f_files, st.f_ffree
+                );
+            } else {
+                eprintln!("stat: cannot statfs '{}': No such file or directory", path.display());
+                std::process::exit(1);
+            }
         }
         return Ok(());
     }
