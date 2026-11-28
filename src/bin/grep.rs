@@ -1,0 +1,677 @@
+use sfc::regex::{char_ranges_to_bytes, Mode, Regex};
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+const VERSION: &str = "grep (sfc coreutils) 1.6.0";
+const HELP: &str = "Usage: grep [OPTION]... PATTERNS [FILE]...\n\
+Search for PATTERNS in each FILE.\n\
+\n\
+  -E, --extended-regexp     PATTERNS are extended regular expressions\n\
+  -F, --fixed-strings       PATTERNS are strings\n\
+  -e, --regexp=PATTERN      use PATTERN for matching\n\
+  -f, --file=FILE           obtain patterns from FILE\n\
+  -i, --ignore-case         ignore case distinctions\n\
+  -v, --invert-match        select non-matching lines\n\
+  -w, --word-regexp         force PATTERN to match only whole words\n\
+  -x, --line-regexp         force PATTERN to match only whole lines\n\
+  -c, --count               print only a count of matching lines\n\
+  -l, --files-with-matches  print only names of files with matches\n\
+  -L, --files-without-match print only names of files without matches\n\
+  -q, --quiet, --silent     suppress all normal output\n\
+  -n, --line-number         print line number with output lines\n\
+  -b, --byte-offset         print the byte offset with output lines\n\
+  -o, --only-matching       show only the part of a line matching PATTERN\n\
+  -H, --with-filename       print the filename for each match\n\
+  -h, --no-filename         suppress the filename prefix\n\
+  -A, --after-context=NUM   print NUM lines of trailing context\n\
+  -B, --before-context=NUM  print NUM lines of leading context\n\
+  -C, --context=NUM         print NUM lines of output context\n\
+  -r, --recursive           read all files under each directory recursively\n\
+  -R                        follow all symbolic links recursively\n\
+      --include=GLOB        search only files whose name matches GLOB\n\
+      --exclude=GLOB        skip files whose name matches GLOB\n\
+      --exclude-dir=GLOB    skip directories whose name matches GLOB\n\
+  -z, --null-data           separate lines by NUL bytes\n\
+      --help                display this help and exit\n\
+      --version             output version information and exit\n";
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Kind {
+    Bre,
+    Ere,
+    Fixed,
+}
+
+struct Options {
+    kind: Kind,
+    patterns: Vec<String>,
+    pattern_files: Vec<PathBuf>,
+    ignore_case: bool,
+    invert: bool,
+    count: bool,
+    files_with: bool,
+    files_without: bool,
+    quiet: bool,
+    line_number: bool,
+    byte_offset: bool,
+    only_matching: bool,
+    word: bool,
+    line: bool,
+    with_filename: Option<bool>,
+    before: usize,
+    after: usize,
+    recursive: bool,
+    follow_links: bool,
+    includes: Vec<String>,
+    excludes: Vec<String>,
+    exclude_dirs: Vec<String>,
+    null_data: bool,
+    files: Vec<PathBuf>,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            kind: Kind::Bre,
+            patterns: Vec::new(),
+            pattern_files: Vec::new(),
+            ignore_case: false,
+            invert: false,
+            count: false,
+            files_with: false,
+            files_without: false,
+            quiet: false,
+            line_number: false,
+            byte_offset: false,
+            only_matching: false,
+            word: false,
+            line: false,
+            with_filename: None,
+            before: 0,
+            after: 0,
+            recursive: false,
+            follow_links: false,
+            includes: Vec::new(),
+            excludes: Vec::new(),
+            exclude_dirs: Vec::new(),
+            null_data: false,
+            files: Vec::new(),
+        }
+    }
+}
+
+fn usage(msg: &str) -> ! {
+    eprintln!("grep: {msg}");
+    eprintln!("Try 'grep --help' for more information.");
+    std::process::exit(2);
+}
+
+fn parse_args() -> Options {
+    let mut o = Options::default();
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].clone();
+        if a == "--" {
+            i += 1;
+            while i < args.len() {
+                o.files.push(PathBuf::from(args[i].clone()));
+                i += 1;
+            }
+            break;
+        }
+        if a == "--help" {
+            println!("{HELP}");
+            std::process::exit(0);
+        }
+        if a == "--version" {
+            println!("{VERSION}");
+            std::process::exit(0);
+        }
+        macro_rules! val {
+            () => {{
+                i += 1;
+                if i >= args.len() {
+                    usage(&format!("option requires an argument -- '{a}'"));
+                }
+                args[i].clone()
+            }};
+        }
+        match a.as_str() {
+            "-E" | "--extended-regexp" => o.kind = Kind::Ere,
+            "-F" | "--fixed-strings" => o.kind = Kind::Fixed,
+            "-i" | "--ignore-case" => o.ignore_case = true,
+            "-v" | "--invert-match" => o.invert = true,
+            "-w" | "--word-regexp" => o.word = true,
+            "-x" | "--line-regexp" => o.line = true,
+            "-c" | "--count" => o.count = true,
+            "-l" | "--files-with-matches" => o.files_with = true,
+            "-L" | "--files-without-match" => o.files_without = true,
+            "-q" | "--quiet" | "--silent" => o.quiet = true,
+            "-n" | "--line-number" => o.line_number = true,
+            "-b" | "--byte-offset" => o.byte_offset = true,
+            "-o" | "--only-matching" => o.only_matching = true,
+            "-H" | "--with-filename" => o.with_filename = Some(true),
+            "-h" | "--no-filename" => o.with_filename = Some(false),
+            "-r" | "-R" | "--recursive" => {
+                o.recursive = true;
+                o.follow_links = a == "-R";
+            }
+            "-z" | "--null-data" => o.null_data = true,
+            "-e" | "--regexp" => o.patterns.push(val!()),
+            "-f" | "--file" => o.pattern_files.push(PathBuf::from(val!())),
+            "-A" | "--after-context" => {
+                let v = val!();
+                o.after = v.parse().unwrap_or_else(|_| usage("invalid context length"));
+            }
+            "-B" | "--before-context" => {
+                let v = val!();
+                o.before = v.parse().unwrap_or_else(|_| usage("invalid context length"));
+            }
+            "-C" | "--context" => {
+                let v = val!();
+                o.before = v.parse().unwrap_or_else(|_| usage("invalid context length"));
+                o.after = o.before;
+            }
+            "--include" => o.includes.push(val!()),
+            "--exclude" => o.excludes.push(val!()),
+            "--exclude-dir" => o.exclude_dirs.push(val!()),
+            "--color" | "--color=auto" | "--colour" => {}
+            _ if a.starts_with("--regexp=") => o.patterns.push(a[9..].to_string()),
+            _ if a.starts_with("--file=") => o.pattern_files.push(PathBuf::from(&a[7..])),
+            _ if a.starts_with("--include=") => o.includes.push(a[10..].to_string()),
+            _ if a.starts_with("--exclude=") => o.excludes.push(a[10..].to_string()),
+            _ if a.starts_with("--exclude-dir=") => o.exclude_dirs.push(a[14..].to_string()),
+            _ if a.starts_with("--color=") || a.starts_with("--colour=") => {}
+            _ if a.starts_with('-') && a.len() > 1 => {
+                let mut chars = a[1..].chars().peekable();
+                while let Some(c) = chars.next() {
+                    match c {
+                        'E' => o.kind = Kind::Ere,
+                        'F' => o.kind = Kind::Fixed,
+                        'i' => o.ignore_case = true,
+                        'v' => o.invert = true,
+                        'w' => o.word = true,
+                        'x' => o.line = true,
+                        'c' => o.count = true,
+                        'l' => o.files_with = true,
+                        'L' => o.files_without = true,
+                        'q' => o.quiet = true,
+                        'n' => o.line_number = true,
+                        'b' => o.byte_offset = true,
+                        'o' => o.only_matching = true,
+                        'H' => o.with_filename = Some(true),
+                        'h' => o.with_filename = Some(false),
+                        'r' | 'R' => {
+                            o.recursive = true;
+                            o.follow_links = c == 'R';
+                        }
+                        'z' => o.null_data = true,
+                        'e' | 'f' | 'A' | 'B' | 'C' => {
+                            let rest: String = chars.collect();
+                            let v = if rest.is_empty() { val!() } else { rest };
+                            if c == 'e' {
+                                o.patterns.push(v);
+                            } else if c == 'f' {
+                                o.pattern_files.push(PathBuf::from(v));
+                            } else {
+                                let n = v.parse().unwrap_or_else(|_| usage("invalid context length"));
+                                if c == 'A' {
+                                    o.after = n;
+                                } else if c == 'B' {
+                                    o.before = n;
+                                } else {
+                                    o.before = n;
+                                    o.after = n;
+                                }
+                            }
+                            break;
+                        }
+                        _ => usage(&format!("invalid option -- '{c}'")),
+                    }
+                }
+            }
+            _ => o.files.push(PathBuf::from(a)),
+        }
+        i += 1;
+    }
+    if o.patterns.is_empty() && o.pattern_files.is_empty() && !o.files.is_empty() {
+        let first = o.files.remove(0);
+        o.patterns.push(first.to_string_lossy().into_owned());
+    }
+    for p in &o.pattern_files {
+        match fs::read_to_string(p) {
+            Ok(s) => {
+                for line in s.lines() {
+                    o.patterns.push(line.to_string());
+                }
+            }
+            Err(e) => {
+                eprintln!("grep: {}: {}", p.display(), e);
+                std::process::exit(2);
+            }
+        }
+    }
+    if o.patterns.is_empty() {
+        usage("no pattern specified");
+    }
+    o
+}
+
+struct Matcher {
+    regexes: Vec<Regex>,
+    fixed: Vec<String>,
+    kind: Kind,
+    ignore_case: bool,
+    invert: bool,
+    word: bool,
+    line: bool,
+}
+
+impl Matcher {
+    fn matches(&self, text: &str) -> Vec<(usize, usize)> {
+        let mut ranges = Vec::new();
+        if self.kind == Kind::Fixed {
+            let hay = if self.ignore_case {
+                text.to_ascii_lowercase()
+            } else {
+                text.to_string()
+            };
+            for needle in &self.fixed {
+                let needle = if self.ignore_case {
+                    needle.to_ascii_lowercase()
+                } else {
+                    needle.clone()
+                };
+                let mut from = 0;
+                while from <= hay.len() {
+                    if let Some(at) = hay[from..].find(&needle) {
+                        let start = from + at;
+                        ranges.push((start, start + needle.len()));
+                        from = start + needle.len().max(1);
+                    } else {
+                        break;
+                    }
+                }
+            }
+        } else {
+            let subject = if self.ignore_case {
+                text.to_ascii_lowercase()
+            } else {
+                text.to_string()
+            };
+            for re in &self.regexes {
+                let mut from = 0;
+                while from <= subject.len() {
+                    if let Some(caps) = re.find_at(&subject, from) {
+                        let byte = char_ranges_to_bytes(&subject, &caps);
+                        let Some(Some((a, b))) = byte.first().copied() else { break };
+                        ranges.push((a, b));
+                        from = if b > a { b } else { b + 1 };
+                        if from > subject.len() {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+        ranges.sort();
+        ranges.dedup();
+        if self.line {
+            let full = (0, text.len());
+            ranges.retain(|&(a, b)| a == full.0 && b == full.1);
+        }
+        if self.word {
+            ranges.retain(|&(a, b)| {
+                let before = text[..a].chars().next_back();
+                let after = text[b..].chars().next();
+                let is_word = |c: char| c.is_alphanumeric() || c == '_';
+                !before.is_some_and(is_word) && !after.is_some_and(is_word)
+            });
+        }
+        if self.invert {
+            if ranges.is_empty() {
+                vec![(0, text.len())]
+            } else {
+                Vec::new()
+            }
+        } else {
+            ranges
+        }
+    }
+}
+
+fn glob_match(pat: &str, text: &str) -> bool {
+    fn go(p: &[char], s: &[char]) -> bool {
+        if p.is_empty() {
+            return s.is_empty();
+        }
+        match p[0] {
+            '*' => go(&p[1..], s) || (!s.is_empty() && go(p, &s[1..])),
+            '?' => !s.is_empty() && go(&p[1..], &s[1..]),
+            '[' => {
+                if s.is_empty() {
+                    return false;
+                }
+                let Some(end) = p.iter().position(|&c| c == ']') else {
+                    return false;
+                };
+                let class = &p[1..end];
+                let neg = class.first() == Some(&'!') || class.first() == Some(&'^');
+                let class = if neg { &class[1..] } else { class };
+                let hit = class.iter().any(|&c| c == s[0]);
+                (hit != neg) && go(&p[end + 1..], &s[1..])
+            }
+            c => !s.is_empty() && c == s[0] && go(&p[1..], &s[1..]),
+        }
+    }
+    let p: Vec<char> = pat.chars().collect();
+    let s: Vec<char> = text.chars().collect();
+    go(&p, &s)
+}
+
+fn collect_files(opts: &Options) -> Vec<PathBuf> {
+    fn walk(dir: &Path, opts: &Options, out: &mut Vec<PathBuf>) {
+        let rd = match fs::read_dir(dir) {
+            Ok(rd) => rd,
+            Err(e) => {
+                eprintln!("grep: {}: {}", dir.display(), e);
+                return;
+            }
+        };
+        for entry in rd.flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if path.is_dir() {
+                if opts.exclude_dirs.iter().any(|g| glob_match(g, &name)) {
+                    continue;
+                }
+                if opts.recursive {
+                    walk(&path, opts, out);
+                }
+            } else {
+                if !opts.includes.is_empty()
+                    && !opts.includes.iter().any(|g| glob_match(g, &name))
+                {
+                    continue;
+                }
+                if opts.excludes.iter().any(|g| glob_match(g, &name)) {
+                    continue;
+                }
+                out.push(path);
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    for p in &opts.files {
+        if p.is_dir() {
+            if opts.recursive {
+                walk(p, opts, &mut out);
+            }
+        } else {
+            out.push(p.clone());
+        }
+    }
+    out
+}
+
+struct Hit {
+    line: usize,
+    text: Vec<u8>,
+    ranges: Vec<(usize, usize)>,
+    offset: u64,
+}
+
+fn scan<R: Read>(reader: R, matcher: &Matcher, delim: u8) -> io::Result<Vec<Hit>> {
+    let mut data = Vec::new();
+    let mut reader = reader;
+    reader.read_to_end(&mut data)?;
+    let mut hits = Vec::new();
+    let mut start = 0usize;
+    let mut line = 0usize;
+    while start < data.len() {
+        let end = data[start..]
+            .iter()
+            .position(|&b| b == delim)
+            .map(|p| start + p)
+            .unwrap_or(data.len());
+        let content = &data[start..end];
+        line += 1;
+        let ranges = std::str::from_utf8(content)
+            .map(|text| matcher.matches(text))
+            .unwrap_or_default();
+        hits.push(Hit {
+            line,
+            text: content.to_vec(),
+            ranges,
+            offset: start as u64,
+        });
+        if end == data.len() {
+            break;
+        }
+        start = end + 1;
+    }
+    Ok(hits)
+}
+
+fn prefix(opts: &Options, name: &str, hit: &Hit, multi: bool) -> String {
+    let mut p = String::new();
+    if opts.with_filename.unwrap_or(multi) && !name.is_empty() {
+        p.push_str(name);
+        p.push(':');
+    }
+    if opts.line_number {
+        p.push_str(&hit.line.to_string());
+        p.push(':');
+    }
+    if opts.byte_offset {
+        p.push_str(&hit.offset.to_string());
+        p.push(':');
+    }
+    p
+}
+
+fn emit_hits<W: Write>(
+    out: &mut W,
+    opts: &Options,
+    name: &str,
+    all: &[Hit],
+    multi: bool,
+) -> io::Result<()> {
+    let matched = all.iter().filter(|h| !h.ranges.is_empty()).count();
+    if opts.count {
+        writeln!(
+            out,
+            "{}{}",
+            if opts.with_filename.unwrap_or(multi) && !name.is_empty() {
+                format!("{name}:")
+            } else {
+                String::new()
+            },
+            matched
+        )?;
+        return Ok(());
+    }
+    let sep = if opts.null_data { 0 } else { b'\n' };
+    let has_ctx = opts.before > 0 || opts.after > 0;
+    let matches: Vec<usize> = all
+        .iter()
+        .enumerate()
+        .filter_map(|(i, h)| (!h.ranges.is_empty()).then_some(i))
+        .collect();
+    let mut printed: Vec<usize> = Vec::new();
+    for &idx in &matches {
+        let from = idx.saturating_sub(opts.before);
+        let to = (idx + opts.after + 1).min(all.len());
+        if has_ctx && !printed.is_empty() && from > *printed.last().unwrap() + 1 {
+            out.write_all(b"--")?;
+            out.write_all(&[sep])?;
+        }
+        for k in from..to {
+            if printed.contains(&k) {
+                continue;
+            }
+            let h = &all[k];
+            let p = prefix(opts, name, h, multi);
+            if opts.only_matching && !h.ranges.is_empty() {
+                for &(a, b) in &h.ranges {
+                    out.write_all(p.as_bytes())?;
+                    out.write_all(&h.text[a..b])?;
+                    out.write_all(&[sep])?;
+                }
+            } else {
+                out.write_all(p.as_bytes())?;
+                out.write_all(&h.text)?;
+                out.write_all(&[sep])?;
+            }
+            printed.push(k);
+        }
+    }
+    Ok(())
+}
+
+fn lower_pattern(p: &str) -> String {
+    let mut out = String::new();
+    let mut chars = p.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            out.push(c);
+            if let Some(n) = chars.next() {
+                out.push(n);
+            }
+        } else {
+            out.push(c.to_ascii_lowercase());
+        }
+    }
+    out
+}
+
+fn main() -> ExitCode {
+    let opts = parse_args();
+    let mut matcher = Matcher {
+        regexes: Vec::new(),
+        fixed: Vec::new(),
+        kind: opts.kind,
+        ignore_case: opts.ignore_case,
+        invert: opts.invert,
+        word: opts.word,
+        line: opts.line,
+    };
+    let mut patterns = opts.patterns.clone();
+    for p in &mut patterns {
+        let p2 = if matcher.line {
+            if opts.kind == Kind::Ere {
+                format!("^({p})$")
+            } else {
+                format!("^{p}$")
+            }
+        } else {
+            p.clone()
+        };
+        let p2 = if opts.ignore_case && opts.kind != Kind::Fixed {
+            lower_pattern(&p2)
+        } else {
+            p2
+        };
+        match opts.kind {
+            Kind::Fixed => matcher.fixed.push(p.clone()),
+            Kind::Ere | Kind::Bre => match Regex::new(&p2, match opts.kind {
+                Kind::Ere => Mode::Ere,
+                _ => Mode::Bre,
+            }) {
+                Ok(re) => matcher.regexes.push(re),
+                Err(e) => {
+                    eprintln!("grep: invalid regular expression: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+        }
+    }
+    if matcher.fixed.is_empty() && matcher.regexes.is_empty() {
+        return ExitCode::from(2);
+    }
+
+    let files = collect_files(&opts);
+    let multi = files.len() > 1 || opts.with_filename == Some(true);
+    let stdout = io::stdout();
+    let mut out = io::BufWriter::new(stdout.lock());
+    let mut any = false;
+    let mut had_error = false;
+
+    if files.is_empty() {
+        let name = "";
+        let hits = match scan(io::stdin().lock(), &matcher, if opts.null_data { 0 } else { b'\n' }) {
+            Ok(h) => h,
+            Err(e) => {
+                eprintln!("grep: {e}");
+                return ExitCode::from(2);
+            }
+        };
+        let matched = !hits.iter().all(|h| h.ranges.is_empty());
+        any |= matched;
+        if opts.quiet {
+            return if any { ExitCode::SUCCESS } else { ExitCode::from(1) };
+        }
+        if (opts.files_with || opts.files_without) && name.is_empty() {
+            if opts.files_with && matched {
+                writeln!(out, "(standard input)").ok();
+            } else if opts.files_without && !matched {
+                writeln!(out, "(standard input)").ok();
+            }
+        } else {
+            emit_hits(&mut out, &opts, name, &hits, multi).ok();
+        }
+    } else {
+        for path in &files {
+            let file = match File::open(path) {
+                Ok(f) => f,
+                Err(e) => {
+                    eprintln!("grep: {}: {}", path.display(), e);
+                    had_error = true;
+                    continue;
+                }
+            };
+            let name = path.to_string_lossy().into_owned();
+            let hits = match scan(file, &matcher, if opts.null_data { 0 } else { b'\n' }) {
+                Ok(h) => h,
+                Err(e) => {
+                    eprintln!("grep: {}: {}", path.display(), e);
+                    had_error = true;
+                    continue;
+                }
+            };
+            let matched = !hits.iter().all(|h| h.ranges.is_empty());
+            any |= matched;
+            if opts.quiet && any {
+                return ExitCode::SUCCESS;
+            }
+            if opts.files_with {
+                if matched {
+                    writeln!(out, "{name}").ok();
+                }
+            } else if opts.files_without {
+                if !matched {
+                    writeln!(out, "{name}").ok();
+                }
+            } else {
+                emit_hits(&mut out, &opts, &name, &hits, multi).ok();
+            }
+        }
+    }
+
+    if had_error {
+        ExitCode::from(2)
+    } else if any {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
+}
