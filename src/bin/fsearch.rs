@@ -3,6 +3,10 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 
+const VERSION: &str = "fsearch (sfc) 0.1.0";
+const HELP: &str = "Usage: fsearch <pattern> [directory]\n\
+Recursively search for pattern in files under directory (default: .).";
+
 fn search_in_file(path: &Path, pattern: &str) {
     if let Ok(file) = File::open(path) {
         let reader = BufReader::new(file);
@@ -48,6 +52,16 @@ fn visit_dirs(dir: &Path, pattern: &str) {
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
+    if let Some(first) = args.first() {
+        if first == "--help" {
+            println!("{}", HELP);
+            return;
+        }
+        if first == "--version" {
+            println!("{}", VERSION);
+            return;
+        }
+    }
     if args.is_empty() {
         eprintln!("Usage: fsearch <pattern> [directory]");
         std::process::exit(1);

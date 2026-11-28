@@ -1,77 +1,293 @@
 use std::env;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Write};
-use std::path::Path;
+use std::path::PathBuf;
+use std::process::ExitCode;
 
-fn main() -> io::Result<()> {
-    let args: Vec<_> = env::args_os().collect();
-    let mut delimiter = b'\t';
-    let mut field = 0; // 0-индексация (колонка 1)
-    let mut paths = Vec::new();
+struct Options {
+    delimiter: u8,
+    fields: Option<Vec<Range>>, // 1-based inclusive ranges, merged/sorted
+    only_delimited: bool,
+    files: Vec<PathBuf>,
+}
 
-    let mut i = 1;
-    while i < args.len() {
-        let s = args[i].to_string_lossy();
-        if s == "-d" && i + 1 < args.len() {
-            let d_str = args[i + 1].to_string_lossy();
-            if let Some(first_char) = d_str.bytes().next() {
-                delimiter = first_char;
+#[derive(Clone, Debug)]
+struct Range {
+    start: usize,       // 1-based, usize::MAX means open
+    end: usize,         // 1-based, usize::MAX means open
+}
+
+fn parse_fields(s: &str) -> Result<Vec<Range>, String> {
+    if s.is_empty() {
+        return Err("invalid field value ''".to_string());
+    }
+    let mut ranges = Vec::new();
+    for part in s.split(',') {
+        if part.is_empty() {
+            return Err(format!("invalid field value '{}'", s));
+        }
+        let r = if let Some(idx) = part.find('-') {
+            let (a, b) = part.split_at(idx);
+            let b = &b[1..];
+            let start = if a.is_empty() {
+                1
+            } else {
+                a.parse::<usize>().map_err(|_| format!("invalid field value '{}'", s))?
+            };
+            let end = if b.is_empty() {
+                usize::MAX
+            } else {
+                b.parse::<usize>().map_err(|_| format!("invalid field value '{}'", s))?
+            };
+            if start == 0 || (end != usize::MAX && end == 0) {
+                return Err("fields are numbered from 1".to_string());
             }
-            i += 2;
-        } else if s == "-f" && i + 1 < args.len() {
-            field = args[i + 1]
-                .to_string_lossy()
-                .parse::<usize>()
-                .unwrap_or(1)
-                .saturating_sub(1);
-            i += 2;
+            if end != usize::MAX && start > end {
+                return Err(format!("invalid decreasing range '{}'", part));
+            }
+            Range { start, end }
         } else {
-            paths.push(Path::new(&args[i]));
-            i += 1;
+            let v = part.parse::<usize>().map_err(|_| format!("invalid field value '{}'", s))?;
+            if v == 0 {
+                return Err("fields are numbered from 1".to_string());
+            }
+            Range { start: v, end: v }
+        };
+        ranges.push(r);
+    }
+    // normalize: sort by start, merge overlaps
+    ranges.sort_by_key(|r| r.start);
+    let mut merged: Vec<Range> = Vec::new();
+    for r in ranges {
+        if let Some(last) = merged.last_mut() {
+            let last_end = last.end;
+            let r_end = r.end;
+            let contiguous = match (last_end, r_end) {
+                (usize::MAX, _) => true,
+                (_, usize::MAX) => r.start <= last_end.saturating_add(1),
+                (le, _) => r.start <= le.saturating_add(1),
+            };
+            if contiguous {
+                last.end = match (last_end, r_end) {
+                    (usize::MAX, _) | (_, usize::MAX) => usize::MAX,
+                    (a, b) => a.max(b),
+                };
+                continue;
+            }
+        }
+        merged.push(r);
+    }
+    Ok(merged)
+}
+
+fn parse_args() -> Result<Options, String> {
+    let mut delimiter = b'\t';
+    let mut fields: Option<Vec<Range>> = None;
+    let mut only_delimited = false;
+    let mut files: Vec<PathBuf> = Vec::new();
+    let mut args = env::args_os().skip(1).peekable();
+
+    while let Some(arg_os) = args.next() {
+        let arg = arg_os.to_string_lossy().to_string();
+        if arg == "--" {
+            for a in args.by_ref() {
+                files.push(PathBuf::from(a));
+            }
+            break;
+        } else if arg == "-d" || arg == "--delimiter" {
+            let val = args.next().ok_or("option requires an argument -- 'd'")?;
+            let s = val.to_string_lossy();
+            let mut it = s.chars();
+            let c = it.next().ok_or("delimiter must be a single character")?;
+            delimiter = c as u8; // GNU uses first byte/char; simple byte
+        } else if let Some(rest) = arg.strip_prefix("-d") {
+            if rest.is_empty() { return Err("option requires an argument -- 'd'".to_string()); }
+            let mut it = rest.chars();
+            delimiter = it.next().unwrap() as u8;
+        } else if let Some(val) = arg.strip_prefix("--delimiter=") {
+            let mut it = val.chars();
+            let c = it.next().ok_or("delimiter must be a single character")?;
+            delimiter = c as u8;
+        } else if arg == "-f" || arg == "--fields" {
+            let val = args.next().ok_or("option requires an argument -- 'f'")?;
+            let s = val.to_string_lossy().to_string();
+            fields = Some(parse_fields(&s)?);
+        } else if let Some(rest) = arg.strip_prefix("-f") {
+            if rest.is_empty() { return Err("option requires an argument -- 'f'".to_string()); }
+            fields = Some(parse_fields(rest)?);
+        } else if let Some(val) = arg.strip_prefix("--fields=") {
+            fields = Some(parse_fields(val)?);
+        } else if arg == "-s" || arg == "--only-delimited" {
+            only_delimited = true;
+        } else if arg == "--help" {
+            print!("Usage: cut OPTION... [FILE]...\n  -d, --delimiter=DELIM\n  -f, --fields=LIST\n  -s, --only-delimited\n");
+            std::process::exit(0);
+        } else if arg == "--version" {
+            println!("cut (sfc coreutils) 0.1.0");
+            std::process::exit(0);
+        } else if arg.starts_with("--") {
+            return Err(format!("unrecognized option '{}'", arg));
+        } else if arg.starts_with('-') && arg.len() > 1 {
+            // handle combined short flags like -s? none others defined
+            let mut chars = arg[1..].chars().peekable();
+            while let Some(c) = chars.next() {
+                match c {
+                    's' => only_delimited = true,
+                    'd' => {
+                        let rest: String = chars.collect();
+                        let val = if rest.is_empty() {
+                            args.next().ok_or("option requires an argument -- 'd'")?.to_string_lossy().to_string()
+                        } else { rest };
+                        let mut it = val.chars();
+                        delimiter = it.next().ok_or("delimiter must be a single character")? as u8;
+                        break;
+                    }
+                    'f' => {
+                        let rest: String = chars.collect();
+                        let val = if rest.is_empty() {
+                            args.next().ok_or("option requires an argument -- 'f'")?.to_string_lossy().to_string()
+                        } else { rest };
+                        fields = Some(parse_fields(&val)?);
+                        break;
+                    }
+                    _ => return Err(format!("invalid option -- '{}'", c)),
+                }
+            }
+        } else {
+            files.push(PathBuf::from(arg_os));
         }
     }
 
-    let mut stdout = io::stdout().lock();
+    if fields.is_none() {
+        return Err("you must specify a list of bytes, characters, or fields".to_string());
+    }
 
-    if paths.is_empty() {
-        let stdin = io::stdin();
-        process_cut(stdin.lock(), &mut stdout, delimiter, field)?;
-    } else {
-        for path in paths {
-            let file = File::open(path)?;
-            process_cut(BufReader::new(file), &mut stdout, delimiter, field)?;
+    Ok(Options { delimiter, fields, only_delimited, files })
+}
+
+fn field_selected(field_1based: usize, ranges: &[Range]) -> bool {
+    for r in ranges {
+        if field_1based < r.start {
+            return false;
         }
+        let in_range = match r.end {
+            usize::MAX => field_1based >= r.start,
+            end => field_1based >= r.start && field_1based <= end,
+        };
+        if in_range { return true; }
+        if r.end != usize::MAX && field_1based > r.end {
+            continue;
+        }
+    }
+    false
+}
+
+fn process<R: BufRead, W: Write>(mut reader: R, out: &mut W, opts: &Options) -> io::Result<()> {
+    let ranges = opts.fields.as_ref().unwrap();
+    let delim = opts.delimiter;
+    let mut line: Vec<u8> = Vec::with_capacity(1024);
+
+    loop {
+        line.clear();
+        let n = reader.read_until(b'\n', &mut line)?;
+        if n == 0 { break; }
+
+        // Determine line ending
+        let mut content_len = line.len();
+        let mut eol: &[u8] = b"";
+        if content_len > 0 && line[content_len - 1] == b'\n' {
+            content_len -= 1;
+            if content_len > 0 && line[content_len - 1] == b'\r' {
+                content_len -= 1;
+                eol = b"\r\n";
+            } else {
+                eol = b"\n";
+            }
+        }
+
+        let content = &line[..content_len];
+        let has_delim = content.iter().any(|&b| b == delim);
+        if !has_delim {
+            if opts.only_delimited {
+                // suppress
+            } else {
+                out.write_all(content)?;
+                out.write_all(eol)?;
+            }
+            continue;
+        }
+
+        // Split into fields and select
+        let mut first_out = true;
+        let mut field_idx: usize = 1;
+        let mut start: usize = 0;
+        let mut i: usize = 0;
+        while i <= content.len() {
+            let at_delim = i < content.len() && content[i] == delim;
+            let at_end = i == content.len();
+            if at_delim || at_end {
+                if field_selected(field_idx, ranges) {
+                    if !first_out {
+                        out.write_all(&[delim])?;
+                    }
+                    out.write_all(&content[start..i])?;
+                    first_out = false;
+                }
+                field_idx += 1;
+                start = i + 1;
+                if at_end { break; }
+            }
+            i += 1;
+        }
+        // If ranges include fields beyond existing, no extra delimiters (GNU behavior)
+        out.write_all(eol)?;
     }
     Ok(())
 }
 
-fn process_cut<R: BufRead, W: Write>(
-    mut reader: R,
-    writer: &mut W,
-    delim: u8,
-    field: usize,
-) -> io::Result<()> {
-    let mut line = Vec::new();
-    loop {
-        line.clear();
-        let n = reader.read_until(b'\n', &mut line)?;
-        if n == 0 {
-            break;
+fn main() -> ExitCode {
+    let opts = match parse_args() {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("cut: {}", e);
+            return ExitCode::from(1);
         }
+    };
 
-        let mut len = line.len();
-        if len > 0 && line[len - 1] == b'\n' {
-            len -= 1;
-        }
-        if len > 0 && line[len - 1] == b'\r' {
-            len -= 1;
-        }
+    let stdout = io::stdout();
+    let mut out = io::BufWriter::new(stdout.lock());
+    let mut had_error = false;
 
-        let cols: Vec<&[u8]> = line[..len].split(|&b| b == delim).collect();
-        if let Some(col) = cols.get(field) {
-            writer.write_all(col)?;
+    if opts.files.is_empty() {
+        let stdin = io::stdin();
+        if let Err(e) = process(stdin.lock(), &mut out, &opts) {
+            eprintln!("cut: {}", e);
+            had_error = true;
         }
-        writer.write_all(b"\n")?;
+    } else {
+        for path in &opts.files {
+            if path.as_os_str() == "-" {
+                let stdin = io::stdin();
+                if let Err(e) = process(stdin.lock(), &mut out, &opts) {
+                    eprintln!("cut: -: {}", e);
+                    had_error = true;
+                }
+                continue;
+            }
+            match File::open(path) {
+                Ok(f) => {
+                    if let Err(e) = process(BufReader::new(f), &mut out, &opts) {
+                        eprintln!("cut: {}: {}", path.display(), e);
+                        had_error = true;
+                    }
+                }
+                Err(e) => {
+                    eprintln!("cut: {}: {}", path.display(), e);
+                    had_error = true;
+                }
+            }
+        }
     }
-    Ok(())
+
+    if had_error { ExitCode::from(1) } else { ExitCode::from(0) }
 }

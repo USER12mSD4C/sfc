@@ -164,7 +164,10 @@ write_portage(
 write_portage(
     "/etc/portage/package.mask",
     "sfc-blocks",
-    "sys-apps/coreutils::gentoo\napp-shells/bash::gentoo\nsys-process/procps::gentoo\nsys-process/psmisc::gentoo\n"
+    "# procps and psmisc are not masked: sfc does not provide ps, top, free, kill, w,\n"
+    "# vmstat, fuser or pstree, so the Gentoo packages must stay available.\n"
+    "sys-apps/coreutils::gentoo\n"
+    "app-shells/bash::gentoo\n"
 )
 
 write_portage(

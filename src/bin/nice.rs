@@ -58,12 +58,11 @@ fn parse_args() -> Result<Options, String> {
                 continue;
             }
 
-            for c in arg.chars().skip(1) {
+            if let Some(c) = arg.chars().nth(1) {
                 match c {
                     'n' => {
                         let val = args.next().ok_or("-n requires argument")?;
                         opts.adjustment = val.parse().map_err(|_| "invalid adjustment")?;
-                        break;
                     }
                     _ => return Err(format!("invalid option -- '{}'", c)),
                 }

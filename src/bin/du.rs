@@ -38,6 +38,14 @@ fn format_size(bytes: u64, human: bool) -> String {
 }
 
 fn main() -> ExitCode {
+    // Rust ignores SIGPIPE at startup, so a write to a closed pipe turns into
+    // an EPIPE error and `println!` panics (fatal with panic=abort).  Restore
+    // the default handler so a downstream `head` simply terminates us with
+    // SIGPIPE (141), like GNU coreutils does.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
+
     let args: Vec<_> = env::args_os().collect();
     let mut targets = Vec::new();
     let mut summary = false;
