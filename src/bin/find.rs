@@ -16,9 +16,12 @@ enum Pred {
     PathPat(String, bool),
     RegexPat(String, bool),
     Type(char),
+    XType(char),
+    LName(String, bool),
     Size(char, i8, i64),
     Time(char, i8, i64),
     Newer(PathBuf),
+    NewerFile(char, PathBuf),
     NewerXY(char, i64, u32),
     SameFile(u64, u64),
     Inum(i8, i64),
@@ -27,9 +30,14 @@ enum Pred {
     Links(i8, i64),
     User(String),
     Group(String),
+    Uid(i8, i64),
+    Gid(i8, i64),
+    NoUser,
+    NoGroup,
     Prune,
     Print(bool),
     Printf(String),
+    Ls,
     Exec(Vec<String>),
     Delete,
     Quit,
@@ -49,7 +57,7 @@ enum Expr {
 
 fn has_action(e: &Expr) -> bool {
     match e {
-        Expr::Pred(Pred::Print(_) | Pred::Printf(_) | Pred::Exec(_) | Pred::Delete | Pred::Quit | Pred::Prune) => true,
+        Expr::Pred(Pred::Print(_) | Pred::Printf(_) | Pred::Exec(_) | Pred::Delete | Pred::Quit | Pred::Prune | Pred::Ls) => true,
         Expr::Pred(_) => false,
         Expr::Not(x) | Expr::And(_, x) | Expr::Or(_, x) | Expr::Comma(_, x) => {
             has_action(x) || match e {
@@ -266,6 +274,16 @@ impl ExprParser {
                 }
                 Pred::Type(c)
             }
+            "-xtype" => {
+                let v = self.need_arg(&flag);
+                let c = v.chars().next().unwrap_or('?');
+                if !"fdlbcps".contains(c) {
+                    usage(&format!("unknown argument to -xtype: {v}"));
+                }
+                Pred::XType(c)
+            }
+            "-lname" => Pred::LName(self.need_arg(&flag), false),
+            "-ilname" => Pred::LName(self.need_arg(&flag), true),
             "-size" => {
                 let v = self.need_arg(&flag);
                 parse_size(&v)
@@ -295,6 +313,14 @@ impl ExprParser {
                 Pred::Time('C', s, n)
             }
             "-newer" => Pred::Newer(PathBuf::from(self.need_arg(&flag))),
+            "-anewer" | "-cnewer" | "-mnewer" => {
+                let kind = match flag.as_str() {
+                    "-anewer" => 'a',
+                    "-cnewer" => 'c',
+                    _ => 'm',
+                };
+                Pred::NewerFile(kind, PathBuf::from(self.need_arg(&flag)))
+            }
             "-newermt" | "-newerat" | "-newerct" => {
                 let v = self.need_arg(&flag);
                 let (secs, nanos) = parse_date(&v).unwrap_or_else(|| usage(&format!("invalid date '{v}' to '{flag}'")));
@@ -325,6 +351,16 @@ impl ExprParser {
             }
             "-user" => Pred::User(self.need_arg(&flag)),
             "-group" => Pred::Group(self.need_arg(&flag)),
+            "-uid" => {
+                let (s, n) = self.need_number(&flag);
+                Pred::Uid(s, n)
+            }
+            "-gid" => {
+                let (s, n) = self.need_number(&flag);
+                Pred::Gid(s, n)
+            }
+            "-nouser" => Pred::NoUser,
+            "-nogroup" => Pred::NoGroup,
             "-prune" => Pred::Prune,
             "-print" => Pred::Print(false),
             "-print0" => Pred::Print(true),
@@ -359,7 +395,8 @@ impl ExprParser {
                 Pred::Noop
             }
             "-noleaf" | "-xdev" | "-mount" | "-follow" | "-nowarn" | "-daystart" => Pred::Noop,
-            "-ls" | "-fls" | "-fprint" | "-fprint0" | "-fprintf" | "-ok" | "-okdir" => {
+            "-ls" => Pred::Ls,
+            "-fls" | "-fprint" | "-fprint0" | "-fprintf" | "-ok" | "-okdir" => {
                 let _ = self.need_arg(&flag);
                 Pred::Noop
             }
@@ -923,6 +960,46 @@ fn passwd_name(file: &str, id: u32) -> Option<String> {
     None
 }
 
+fn mode_string(m: &fs::Metadata) -> String {
+    let mode = m.mode();
+    let ft = m.file_type();
+    let mut out = String::with_capacity(10);
+    out.push(if ft.is_symlink() {
+        'l'
+    } else if ft.is_dir() {
+        'd'
+    } else if ft.is_file() {
+        '-'
+    } else if ft.is_block_device() {
+        'b'
+    } else if ft.is_char_device() {
+        'c'
+    } else if ft.is_fifo() {
+        'p'
+    } else if ft.is_socket() {
+        's'
+    } else {
+        '?'
+    });
+    for (read, write, exec, special, special_on, special_off) in [
+        (0o400u32, 0o200u32, 0o100u32, 0o4000u32, 's', 'S'),
+        (0o040u32, 0o020u32, 0o010u32, 0o2000u32, 's', 'S'),
+        (0o004u32, 0o002u32, 0o001u32, 0o1000u32, 't', 'T'),
+    ] {
+        out.push(if mode & read != 0 { 'r' } else { '-' });
+        out.push(if mode & write != 0 { 'w' } else { '-' });
+        let x = mode & exec != 0;
+        out.push(if mode & special != 0 {
+            if x { special_on } else { special_off }
+        } else if x {
+            'x'
+        } else {
+            '-'
+        });
+    }
+    out
+}
+
 fn size_units(size: u64, unit: char) -> i64 {
     let unit_bytes = match unit {
         'c' => 1,
@@ -959,6 +1036,10 @@ fn eval_pred(p: &Pred, ctx: &mut Ctx) -> bool {
             Regex::new(&p, Mode::Ere).map(|r| r.is_match(&text)).unwrap_or(false)
         }
         Pred::Type(c) => file_type(&ctx.path) == *c,
+        Pred::XType(c) => target_type(&ctx.path) == *c,
+        Pred::LName(pat, icase) => fs::read_link(&ctx.path)
+            .map(|t| glob_match(pat, &t.to_string_lossy(), *icase))
+            .unwrap_or(false),
         Pred::Size(unit, sign, n) => match &meta {
             Some(m) => cmp_signed(size_units(m.len(), *unit), *sign, *n),
             None => false,
@@ -983,6 +1064,13 @@ fn eval_pred(p: &Pred, ctx: &mut Ctx) -> bool {
             let (Some(m), Some(o)) = (meta.as_ref(), fs::metadata(other).ok()) else { return false };
             m.modified().ok() > o.modified().ok()
         }
+        Pred::NewerFile(kind, other) => match (&meta, fs::symlink_metadata(other).ok()) {
+            (Some(m), Some(o)) => match (stat_time(m, *kind), stat_time(&o, 'm')) {
+                (Some(a), Some(b)) => a > b,
+                _ => false,
+            },
+            _ => false,
+        },
         Pred::NewerXY(kind, secs, nanos) => match &meta {
             Some(m) => stat_time(m, *kind).map(|stamp| stamp > (*secs, *nanos)).unwrap_or(false),
             None => false,
@@ -1031,6 +1119,16 @@ fn eval_pred(p: &Pred, ctx: &mut Ctx) -> bool {
             }
             None => false,
         },
+        Pred::Uid(sign, n) => meta.as_ref().map(|m| cmp_signed(m.uid() as i64, *sign, *n)).unwrap_or(false),
+        Pred::Gid(sign, n) => meta.as_ref().map(|m| cmp_signed(m.gid() as i64, *sign, *n)).unwrap_or(false),
+        Pred::NoUser => meta
+            .as_ref()
+            .map(|m| passwd_name("/etc/passwd", m.uid()).is_none())
+            .unwrap_or(false),
+        Pred::NoGroup => meta
+            .as_ref()
+            .map(|m| passwd_name("/etc/group", m.gid()).is_none())
+            .unwrap_or(false),
         Pred::Prune => {
             ctx.prune = true;
             true
@@ -1044,6 +1142,38 @@ fn eval_pred(p: &Pred, ctx: &mut Ctx) -> bool {
         Pred::Printf(fmt) => {
             let text = format_printf(fmt, &ctx.path, &ctx.root, meta.as_ref());
             let _ = ctx.out.write_all(text.as_bytes());
+            true
+        }
+        Pred::Ls => {
+            if let Some(m) = &meta {
+                let secs = stat_time(m, 'm').map(|s| s.0).unwrap_or(0);
+                let user = passwd_name("/etc/passwd", m.uid()).unwrap_or_else(|| m.uid().to_string());
+                let group = passwd_name("/etc/group", m.gid()).unwrap_or_else(|| m.gid().to_string());
+                let link = if m.file_type().is_symlink() {
+                    fs::read_link(&ctx.path)
+                        .map(|t| format!(" -> {}", t.to_string_lossy()))
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                let line = format!(
+                    " {:8} {:6} {} {:3} {:<8} {:<8} {:8} {} {} {}:{} {}{}\n",
+                    m.ino(),
+                    m.blocks() / 2,
+                    mode_string(m),
+                    m.nlink(),
+                    user,
+                    group,
+                    m.len(),
+                    strftime_field(secs, 'b'),
+                    strftime_field(secs, 'e'),
+                    strftime_field(secs, 'H'),
+                    strftime_field(secs, 'M'),
+                    ctx.path.to_string_lossy(),
+                    link,
+                );
+                let _ = ctx.out.write_all(line.as_bytes());
+            }
             true
         }
         Pred::Exec(parts) => {

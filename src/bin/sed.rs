@@ -1,4 +1,5 @@
 use sfc::regex::{char_ranges_to_bytes, Mode, Regex};
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
@@ -23,6 +24,8 @@ enum Address {
     Line(usize),
     Last,
     Regex(Regex),
+    /// `//`: reuse the most recent regular expression.
+    Reuse,
     /// `N~M`: lines N, N+M, N+2M, ... (N == 0 means every M-th line).
     Step(usize, usize),
     /// `+N`: the N-th line after the one that started the range.
@@ -57,6 +60,12 @@ enum Command {
     Append(String),
     Insert(String),
     Change(String),
+    /// `r`: queue the contents of a file to be written at end of cycle.
+    ReadFile(String),
+    /// `w`: append pattern space to a file.
+    WriteFile(String),
+    /// `W`: append pattern space up to first newline to a file.
+    WriteFirst(String),
     Transliterate(Vec<char>, Vec<char>),
     Number,
     Quit(usize),
@@ -159,7 +168,21 @@ fn parse_args() -> Options {
             "-E" | "-r" | "--regexp-extended" => o.extended = true,
             "-z" | "--null-data" => o.null_data = true,
             "-s" | "--separate" => o.separate = true,
-            "-i" | "--in-place" => o.inplace = Some(None),
+            "-i" | "--in-place" => {
+                if i + 1 < args.len() {
+                    let next = &args[i + 1];
+                    // GNU allows -i SUFFIX as a separate arg in some forms; accept
+                    // conservatively when it looks like a backup suffix.
+                    if next.starts_with('.') {
+                        i += 1;
+                        o.inplace = Some(Some(next.clone()));
+                    } else {
+                        o.inplace = Some(None);
+                    }
+                } else {
+                    o.inplace = Some(None);
+                }
+            }
             "--in-place=SUFFIX" => o.inplace = Some(Some(a[17..].to_string())),
             _ if a.starts_with("--expression=") => o.scripts.push(a[13..].to_string()),
             _ if a.starts_with("--file=") => o.script_files.push(PathBuf::from(&a[7..])),
@@ -403,6 +426,9 @@ fn parse_address(s: &str, mode: Mode) -> Result<Address, String> {
     }
     if s.starts_with('/') && s.ends_with('/') && s.len() >= 2 {
         let pat = &s[1..s.len() - 1];
+        if pat.is_empty() {
+            return Ok(Address::Reuse);
+        }
         let re = Regex::new(pat, mode).map_err(|e| format!("invalid regex: {e}"))?;
         return Ok(Address::Regex(re));
     }
@@ -595,6 +621,9 @@ fn parse_instruction(raw: &str, mode: Mode) -> Result<Instruction, String> {
         b'a' => Command::Append(unescape_text(rest.trim_start_matches('\\').trim_start())),
         b'i' => Command::Insert(unescape_text(rest.trim_start_matches('\\').trim_start())),
         b'c' => Command::Change(unescape_text(rest.trim_start_matches('\\').trim_start())),
+        b'r' => Command::ReadFile(rest.trim_start().to_string()),
+        b'w' => Command::WriteFile(rest.trim_start().to_string()),
+        b'W' => Command::WriteFirst(rest.trim_start().to_string()),
         b'y' => {
             if rest.len() < 3 {
                 return Err("missing y source".to_string());
@@ -678,11 +707,23 @@ fn reset_address_state(instructions: &mut [Instruction]) {
     }
 }
 
-fn address_matches(addr: &Address, line: usize, text: &str, last: usize) -> bool {
-    match addr {
+fn address_matches(
+    addr: &Address,
+    line: usize,
+    text: &str,
+    last: usize,
+    last_re: &Option<Regex>,
+) -> Result<bool, String> {
+    Ok(match addr {
         Address::Line(n) => line == *n,
         Address::Last => line == last,
         Address::Regex(re) => re.is_match(text),
+        Address::Reuse => {
+            let Some(re) = last_re else {
+                return Err("no previous regular expression".to_string());
+            };
+            re.is_match(text)
+        }
         // `N~M` starts at N and then advances by M.  `0~M` selects every
         // multiple of M.
         Address::Step(first, step) => {
@@ -694,7 +735,7 @@ fn address_matches(addr: &Address, line: usize, text: &str, last: usize) -> bool
         }
         // Relative/step-to addresses are only meaningful as range ends.
         Address::Relative(_) | Address::StepTo(_) => false,
-    }
+    })
 }
 
 fn range_end_matches(
@@ -703,11 +744,12 @@ fn range_end_matches(
     text: &str,
     last: usize,
     start_line: Option<usize>,
-) -> bool {
+    last_re: &Option<Regex>,
+) -> Result<bool, String> {
     match addr {
-        Address::Relative(n) => start_line.is_some_and(|start| line == start + n),
-        Address::StepTo(step) => start_line.is_some_and(|start| line > start && line % step == 0),
-        _ => address_matches(addr, line, text, last),
+        Address::Relative(n) => Ok(start_line.is_some_and(|start| line == start + n)),
+        Address::StepTo(step) => Ok(start_line.is_some_and(|start| line > start && line % step == 0)),
+        _ => address_matches(addr, line, text, last, last_re),
     }
 }
 
@@ -724,6 +766,40 @@ struct SedState {
     /// Set by `D` when the script must restart on the current pattern space.
     restart: bool,
     appended: Vec<String>,
+    /// Files opened by `r` commands; contents are appended at end of cycle.
+    read_files: Vec<String>,
+    /// Files appended to by `w`/`W` commands across the run.
+    write_files: HashMap<String, File>,
+}
+
+fn flush_reads(out: &mut impl Write, state: &mut SedState, delim: u8) -> io::Result<()> {
+    for path in state.read_files.drain(..) {
+        if let Ok(content) = std::fs::read_to_string(&path) {
+            let mut lines = split_lines(&content, delim);
+            if content.is_empty() {
+                continue;
+            }
+            for line in lines.drain(..) {
+                write_line(out, &line, delim)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn flush_cycle_end(out: &mut impl Write, state: &mut SedState, delim: u8) -> io::Result<()> {
+    for line in state.appended.drain(..) {
+        write_line(out, &line, delim)?;
+    }
+    flush_reads(out, state, delim)
+}
+
+fn open_write_file<'a>(state: &'a mut SedState, path: &str) -> io::Result<&'a mut File> {
+    if !state.write_files.contains_key(path) {
+        let f = File::create(path)?;
+        state.write_files.insert(path.to_string(), f);
+    }
+    Ok(state.write_files.get_mut(path).unwrap())
 }
 
 fn run_script(
@@ -742,34 +818,80 @@ fn run_script(
         let inst = &mut instructions[pc];
         let addr_hit = match (&inst.range.start, &inst.range.end) {
             (None, _) => true,
-            (Some(start), None) => address_matches(start, state.line, &state.pattern, last),
+            (Some(start), None) => {
+                match address_matches(start, state.line, &state.pattern, last, &state.last_re) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("sed: {e}");
+                        state.exit_code = 1;
+                        state.quit = true;
+                        return Ok(());
+                    }
+                }
+            }
             (Some(start), Some(end)) => {
                 if inst.active {
-                    if range_end_matches(end, state.line, &state.pattern, last, inst.range_start_line) {
-                        inst.active = false;
-                        inst.range_start_line = None;
-                    }
-                    true
-                } else if address_matches(start, state.line, &state.pattern, last) {
-                    inst.range_start_line = Some(state.line);
-                    let end_hit = range_end_matches(
+                    let end_hit = match range_end_matches(
                         end,
                         state.line,
                         &state.pattern,
                         last,
                         inst.range_start_line,
-                    );
+                        &state.last_re,
+                    ) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            eprintln!("sed: {e}");
+                            state.exit_code = 1;
+                            state.quit = true;
+                            return Ok(());
+                        }
+                    };
                     if end_hit {
                         inst.active = false;
                         inst.range_start_line = None;
-                    } else {
-                        inst.active = true;
                     }
-                    // The line that starts the range is also selected, even
-                    // when the end address matches it as well.
                     true
                 } else {
-                    false
+                    let start_hit = match address_matches(start, state.line, &state.pattern, last, &state.last_re) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            eprintln!("sed: {e}");
+                            state.exit_code = 1;
+                            state.quit = true;
+                            return Ok(());
+                        }
+                    };
+                    if start_hit {
+                        inst.range_start_line = Some(state.line);
+                        let end_hit = match range_end_matches(
+                            end,
+                            state.line,
+                            &state.pattern,
+                            last,
+                            inst.range_start_line,
+                            &state.last_re,
+                        ) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                eprintln!("sed: {e}");
+                                state.exit_code = 1;
+                                state.quit = true;
+                                return Ok(());
+                            }
+                        };
+                        if end_hit {
+                            inst.active = false;
+                            inst.range_start_line = None;
+                        } else {
+                            inst.active = true;
+                        }
+                        // The line that starts the range is also selected, even
+                        // when the end address matches it as well.
+                        true
+                    } else {
+                        false
+                    }
                 }
             }
         };
@@ -833,9 +955,7 @@ fn run_script(
                     }
                 }
                 Command::Delete => {
-                    for line in state.appended.drain(..) {
-                        write_line(out, &line, delim)?;
-                    }
+                    flush_cycle_end(out, state, delim)?;
                     state.auto_print = false;
                     return Ok(());
                 }
@@ -849,9 +969,7 @@ fn run_script(
                         return Ok(());
                     }
                     // With no embedded newline, `D` behaves just like `d`.
-                    for line in state.appended.drain(..) {
-                        write_line(out, &line, delim)?;
-                    }
+                    flush_cycle_end(out, state, delim)?;
                     state.auto_print = false;
                     return Ok(());
                 }
@@ -865,11 +983,23 @@ fn run_script(
                 Command::Insert(s) => write_line(out, &s, delim)?,
                 Command::Change(s) => {
                     write_line(out, &s, delim)?;
-                    for line in state.appended.drain(..) {
-                        write_line(out, &line, delim)?;
-                    }
+                    flush_cycle_end(out, state, delim)?;
                     state.auto_print = false;
                     return Ok(());
+                }
+                Command::ReadFile(path) => state.read_files.push(path),
+                Command::WriteFile(path) => {
+                    let pattern = state.pattern.clone();
+                    let f = open_write_file(state, &path)?;
+                    f.write_all(pattern.as_bytes())?;
+                    f.write_all(&[delim])?;
+                }
+                Command::WriteFirst(path) => {
+                    let end = state.pattern.find('\n').unwrap_or(state.pattern.len());
+                    let piece = state.pattern[..end].to_string();
+                    let f = open_write_file(state, &path)?;
+                    f.write_all(piece.as_bytes())?;
+                    f.write_all(&[delim])?;
                 }
                 Command::Transliterate(src, dst) => {
                     state.pattern = state
@@ -883,9 +1013,7 @@ fn run_script(
                     if !quiet && state.auto_print {
                         write_line(out, &state.pattern, delim)?;
                     }
-                    for line in state.appended.drain(..) {
-                        write_line(out, &line, delim)?;
-                    }
+                    flush_cycle_end(out, state, delim)?;
                     state.auto_print = false;
                     state.quit = true;
                 }
@@ -893,9 +1021,7 @@ fn run_script(
                     if !quiet {
                         write_line(out, &state.pattern, delim)?;
                     }
-                    for line in state.appended.drain(..) {
-                        write_line(out, &line, delim)?;
-                    }
+                    flush_cycle_end(out, state, delim)?;
                     if *idx + 1 >= lines.len() {
                         // End of the current file: stop this cycle, but keep
                         // processing any remaining input files.
@@ -1045,6 +1171,8 @@ fn new_state() -> SedState {
         auto_print: true,
         restart: false,
         appended: Vec::new(),
+        read_files: Vec::new(),
+        write_files: HashMap::new(),
     }
 }
 
@@ -1080,9 +1208,7 @@ fn process(
         if !quiet && state.auto_print {
             write_line(out, &state.pattern, delim)?;
         }
-        for line in state.appended.drain(..) {
-            write_line(out, &line, delim)?;
-        }
+        flush_cycle_end(out, state, delim)?;
         idx += 1;
     }
     Ok(())
@@ -1156,18 +1282,23 @@ fn main() {
             if delim == 0 && !input.ends_with('\0') && edited.last() == Some(&0) {
                 edited.pop();
             }
-            let target = match suffix {
-                None => PathBuf::from(name.as_deref().unwrap_or("-")),
-                Some(s) => {
-                    let mut p = PathBuf::from(name.as_deref().unwrap_or("-"));
+            let original = PathBuf::from(name.as_deref().unwrap_or("-"));
+            if let Some(s) = suffix {
+                let backup = if s.contains('*') {
+                    PathBuf::from(s.replace('*', &original.to_string_lossy()))
+                } else {
+                    let mut p = original.clone();
                     let mut file_name = p.file_name().unwrap().to_string_lossy().into_owned();
                     file_name.push_str(s);
                     p.set_file_name(file_name);
                     p
+                };
+                if let Err(e) = std::fs::write(&backup, input.as_bytes()) {
+                    eprintln!("sed: couldn't write {}: {}", backup.display(), e);
                 }
-            };
-            if let Err(e) = std::fs::write(&target, &edited) {
-                eprintln!("sed: couldn't write {}: {}", target.display(), e);
+            }
+            if let Err(e) = std::fs::write(&original, &edited) {
+                eprintln!("sed: couldn't write {}: {}", original.display(), e);
             }
         } else {
             process(
