@@ -101,15 +101,21 @@ fn parse_args() -> Result<Options, String> {
     Ok(opts)
 }
 
-/// GNU wc counts characters according to the locale: bytes in the C locale,
-/// Unicode scalar values when a UTF-8 locale is selected.  Only explicit
-/// `LC_ALL`/`LC_CTYPE` overrides are honored, so the default environment's
-/// `LANG` does not change the byte-oriented behavior expected by the C locale.
+/// Whether a locale name denotes a UTF-8 encoding (e.g. `C.UTF-8`,
+/// `en_US.utf8`).
+fn locale_is_utf8(value: &str) -> bool {
+    value.to_ascii_lowercase().contains("utf")
+}
+
+/// Resolve the effective character-classification locale the same way
+/// `setlocale(LC_CTYPE, "")` does: `LC_ALL` overrides everything, otherwise
+/// `LC_CTYPE` overrides `LANG`.  GNU wc counts Unicode scalar values in a
+/// UTF-8 locale and bytes in the C/POSIX locale.
 fn uses_utf8_locale() -> bool {
-    for key in ["LC_ALL", "LC_CTYPE"] {
+    for key in ["LC_ALL", "LC_CTYPE", "LANG"] {
         if let Ok(value) = env::var(key) {
             if !value.is_empty() {
-                return value.to_ascii_lowercase().contains("utf");
+                return locale_is_utf8(&value);
             }
         }
     }
