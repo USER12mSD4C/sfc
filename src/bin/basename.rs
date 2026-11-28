@@ -1,5 +1,6 @@
 use std::env;
 use std::ffi::OsString;
+use std::io::{self, Write};
 use std::process::ExitCode;
 
 const HELP: &str = "\
@@ -10,6 +11,7 @@ If SUFFIX is supplied, also remove it.
 
   -a, --multiple        support multiple arguments and treat each as a NAME
   -s, --suffix=SUFFIX   remove SUFFIX (implies -a when multiple NAMEs follow)
+  -z, --zero            end each output line with NUL, not newline
       --help        display this help and exit
       --version     output version information and exit
 ";
@@ -33,6 +35,13 @@ fn remove_suffix<'a>(name: &'a str, suffix: &str) -> &'a str {
     } else {
         name
     }
+}
+
+fn print_name(name: &str, zero: bool) {
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+    let _ = out.write_all(name.as_bytes());
+    let _ = out.write_all(if zero { b"\0" } else { b"\n" });
 }
 
 fn take_value(attached: &str, args: &[OsString], i: &mut usize) -> Option<String> {
@@ -69,6 +78,7 @@ fn main() -> ExitCode {
 
     let mut suffix: Option<String> = None;
     let mut multiple = false;
+    let mut zero = false;
     let mut operands: Vec<OsString> = Vec::new();
     let mut only_operands = false;
     let mut i = 1;
@@ -84,6 +94,8 @@ fn main() -> ExitCode {
             only_operands = true;
         } else if s == "-a" || s == "--multiple" {
             multiple = true;
+        } else if s == "-z" || s == "--zero" {
+            zero = true;
         } else if let Some(value) = s.strip_prefix("--suffix=") {
             suffix = Some(value.to_string());
         } else if s == "--suffix" {
@@ -101,6 +113,7 @@ fn main() -> ExitCode {
             while let Some((idx, flag)) = chars.next() {
                 match flag {
                     'a' => multiple = true,
+                    'z' => zero = true,
                     's' => {
                         let attached = &cluster[idx + flag.len_utf8()..];
                         let value = if attached.is_empty() {
@@ -143,7 +156,7 @@ fn main() -> ExitCode {
         let suffix = suffix.unwrap_or_default();
         for operand in &operands {
             let name = operand.to_string_lossy();
-            println!("{}", remove_suffix(base_name(&name), &suffix));
+            print_name(remove_suffix(base_name(&name), &suffix), zero);
         }
         return ExitCode::SUCCESS;
     }
@@ -160,6 +173,6 @@ fn main() -> ExitCode {
     let suffix = suffix
         .or_else(|| operands.get(1).map(|s| s.to_string_lossy().into_owned()))
         .unwrap_or_default();
-    println!("{}", remove_suffix(base_name(&name), &suffix));
+    print_name(remove_suffix(base_name(&name), &suffix), zero);
     ExitCode::SUCCESS
 }

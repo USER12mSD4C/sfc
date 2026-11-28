@@ -15,7 +15,14 @@ struct Options {
     double_space: bool,
     merge: bool,
     separator: Option<u8>,
+    indent: usize,
+    expand_tabs: bool,
     files: Vec<PathBuf>,
+}
+
+fn parse_margin(s: &str) -> Result<usize, String> {
+    s.parse::<usize>()
+        .map_err(|_| format!("'-o MARGIN' invalid line offset: '{s}'"))
 }
 
 fn parse_args() -> Result<Options, String> {
@@ -28,6 +35,8 @@ fn parse_args() -> Result<Options, String> {
     let mut double_space = false;
     let mut merge = false;
     let mut separator: Option<u8> = None;
+    let mut indent: usize = 0;
+    let mut expand_tabs = false;
     let mut files: Vec<PathBuf> = Vec::new();
     let mut args = env::args_os().skip(1);
 
@@ -47,6 +56,16 @@ fn parse_args() -> Result<Options, String> {
             number_lines = true;
         } else if arg == "-t" || arg == "--omit-header" {
             omit_header = true;
+        } else if arg == "-o" || arg == "--indent" {
+            let val = args.next().ok_or("option requires an argument -- 'o'")?;
+            indent = parse_margin(&val.to_string_lossy())?;
+        } else if let Some(rest) = arg.strip_prefix("-o") {
+            if rest.is_empty() { return Err("option requires an argument -- 'o'".to_string()); }
+            indent = parse_margin(rest)?;
+        } else if let Some(val) = arg.strip_prefix("--indent=") {
+            indent = parse_margin(val)?;
+        } else if arg == "-e" || arg == "--expand-tabs" {
+            expand_tabs = true;
         } else if arg == "-d" || arg == "--double-space" {
             double_space = true;
         } else if arg == "-m" || arg == "--merge" {
@@ -99,6 +118,13 @@ fn parse_args() -> Result<Options, String> {
                 match c {
                     'n' => number_lines = true,
                     't' => omit_header = true,
+                    'e' => expand_tabs = true,
+                    'o' => {
+                        let r: String = chars.collect();
+                        let val = if r.is_empty() { args.next().ok_or("option requires an argument -- 'o'")?.to_string_lossy().to_string() } else { r };
+                        indent = parse_margin(&val)?;
+                        break;
+                    }
                     'd' => double_space = true,
                     'm' => merge = true,
                     's' => {
@@ -141,6 +167,8 @@ fn parse_args() -> Result<Options, String> {
         double_space,
         merge,
         separator,
+        indent,
+        expand_tabs,
         files,
     })
 }
@@ -220,6 +248,34 @@ fn print_trailer<W: Write>(out: &mut W, lines_on_page: usize, page_len: usize) -
     Ok(())
 }
 
+fn expand_tabs(s: &str) -> String {
+    let mut result = String::with_capacity(s.len());
+    let mut col = 0usize;
+    for ch in s.chars() {
+        if ch == '\t' {
+            let pad = 8 - (col % 8);
+            for _ in 0..pad { result.push(' '); }
+            col += pad;
+        } else {
+            result.push(ch);
+            col += 1;
+        }
+    }
+    result
+}
+
+fn write_line<W: Write>(out: &mut W, line: &str, opts: &Options) -> io::Result<()> {
+    for _ in 0..opts.indent {
+        out.write_all(b" ")?;
+    }
+    if opts.expand_tabs {
+        out.write_all(expand_tabs(line).as_bytes())?;
+    } else {
+        out.write_all(line.as_bytes())?;
+    }
+    writeln!(out)
+}
+
 fn process_file<R: BufRead, W: Write>(mut reader: R, out: &mut W, opts: &Options, name: &str) -> io::Result<()> {
     let page_len = opts.page_length.unwrap_or(66);
     let body_capacity = page_len.saturating_sub(10).max(1);
@@ -246,9 +302,9 @@ fn process_file<R: BufRead, W: Write>(mut reader: R, out: &mut W, opts: &Options
         if opts.number_lines {
             // GNU pr -n uses width 5 + tab by default-ish; keep simple
             let numbered = format!("{:>5}\t{}", line_no, line_buf);
-            writeln!(out, "{}", numbered)?;
+            write_line(out, &numbered, opts)?;
         } else {
-            writeln!(out, "{}", line_buf)?;
+            write_line(out, &line_buf, opts)?;
         }
         if opts.double_space {
             writeln!(out)?;
@@ -358,9 +414,13 @@ fn process_columns<R: BufRead, W: Write>(
 
 fn write_merge_row<W: Write>(out: &mut W, cells: &[String], opts: &Options) -> io::Result<()> {
     let mut col = 0usize;
+    for _ in 0..opts.indent {
+        out.write_all(b" ")?;
+    }
     for (idx, cell) in cells.iter().enumerate() {
-        out.write_all(cell.as_bytes())?;
-        col += cell.chars().count();
+        let rendered = if opts.expand_tabs { expand_tabs(cell) } else { cell.clone() };
+        out.write_all(rendered.as_bytes())?;
+        col += rendered.chars().count();
         if idx + 1 < cells.len() {
             if let Some(s) = opts.separator {
                 out.write_all(&[s])?;

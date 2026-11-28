@@ -46,7 +46,7 @@ struct ValueType {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DumpStyle {
-    Value(ValueType),
+    Value(ValueType, bool),
     Chars,
 }
 
@@ -74,7 +74,17 @@ fn style_from_str(s: &str) -> Result<DumpStyle, String> {
     if s == "c" {
         return Ok(DumpStyle::Chars);
     }
-    let mut chars = s.chars();
+    let mut body = s;
+    let trace = if body.ends_with('z') {
+        body = &body[..body.len() - 1];
+        true
+    } else {
+        false
+    };
+    if body.is_empty() {
+        return Err(format!("od: invalid type string '{s}'"));
+    }
+    let mut chars = body.chars();
     let kind = match chars.next() {
         Some('d') => ValueKind::Signed,
         Some('u') => ValueKind::Unsigned,
@@ -98,13 +108,13 @@ fn style_from_str(s: &str) -> Result<DumpStyle, String> {
             _ => return Err(format!("od: invalid type string '{s}'")),
         }
     };
-    Ok(DumpStyle::Value(ValueType { kind, size }))
+    Ok(DumpStyle::Value(ValueType { kind, size }, trace))
 }
 
 fn style_size(style: DumpStyle) -> usize {
     match style {
         DumpStyle::Chars => 1,
-        DumpStyle::Value(t) => t.size,
+        DumpStyle::Value(t, _) => t.size,
     }
 }
 
@@ -219,14 +229,14 @@ fn parse_args(args: &[OsString]) -> Result<Config, String> {
                 b'c' | b'a' => cfg.styles.push(DumpStyle::Chars),
                 // Traditional od format flags accumulate and have their own
                 // default sizes.
-                b'b' => cfg.styles.push(DumpStyle::Value(ValueType { kind: ValueKind::Octal, size: 1 })),
-                b'd' => cfg.styles.push(DumpStyle::Value(ValueType { kind: ValueKind::Unsigned, size: 2 })),
-                b'f' => cfg.styles.push(DumpStyle::Value(ValueType { kind: ValueKind::Float, size: 4 })),
-                b'i' => cfg.styles.push(DumpStyle::Value(ValueType { kind: ValueKind::Signed, size: 4 })),
-                b'l' => cfg.styles.push(DumpStyle::Value(ValueType { kind: ValueKind::Signed, size: 8 })),
-                b'o' => cfg.styles.push(DumpStyle::Value(ValueType { kind: ValueKind::Octal, size: 2 })),
-                b's' => cfg.styles.push(DumpStyle::Value(ValueType { kind: ValueKind::Signed, size: 2 })),
-                b'x' => cfg.styles.push(DumpStyle::Value(ValueType { kind: ValueKind::Hex, size: 2 })),
+                b'b' => cfg.styles.push(DumpStyle::Value(ValueType { kind: ValueKind::Octal, size: 1 }, false)),
+                b'd' => cfg.styles.push(DumpStyle::Value(ValueType { kind: ValueKind::Unsigned, size: 2 }, false)),
+                b'f' => cfg.styles.push(DumpStyle::Value(ValueType { kind: ValueKind::Float, size: 4 }, false)),
+                b'i' => cfg.styles.push(DumpStyle::Value(ValueType { kind: ValueKind::Signed, size: 4 }, false)),
+                b'l' => cfg.styles.push(DumpStyle::Value(ValueType { kind: ValueKind::Signed, size: 8 }, false)),
+                b'o' => cfg.styles.push(DumpStyle::Value(ValueType { kind: ValueKind::Octal, size: 2 }, false)),
+                b's' => cfg.styles.push(DumpStyle::Value(ValueType { kind: ValueKind::Signed, size: 2 }, false)),
+                b'x' => cfg.styles.push(DumpStyle::Value(ValueType { kind: ValueKind::Hex, size: 2 }, false)),
                 _ => {
                     return Err(format!(
                         "od: invalid option -- '{}'",
@@ -240,7 +250,7 @@ fn parse_args(args: &[OsString]) -> Result<Config, String> {
     }
 
     if cfg.styles.is_empty() {
-        cfg.styles.push(DumpStyle::Value(ValueType { kind: ValueKind::Octal, size: 2 }));
+        cfg.styles.push(DumpStyle::Value(ValueType { kind: ValueKind::Octal, size: 2 }, false));
     }
     Ok(cfg)
 }
@@ -429,13 +439,13 @@ fn format_value(bytes: &[u8], ty: ValueType) -> String {
 fn base_field_width(style: DumpStyle) -> usize {
     match style {
         DumpStyle::Chars => 3,
-        DumpStyle::Value(ty) => decimal_width(ty.kind, ty.size),
+        DumpStyle::Value(ty, _) => decimal_width(ty.kind, ty.size),
     }
 }
 
 fn emit_style<W: Write>(out: &mut W, line: &[u8], style: DumpStyle, field_width: usize) {
     match style {
-        DumpStyle::Value(ty) => {
+        DumpStyle::Value(ty, _) => {
             let mut i = 0;
             while i < line.len() {
                 let end = (i + ty.size).min(line.len());
@@ -466,6 +476,15 @@ fn emit_style<W: Write>(out: &mut W, line: &[u8], style: DumpStyle, field_width:
     }
 }
 
+fn emit_trace<W: Write>(out: &mut W, line: &[u8]) {
+    let _ = write!(out, ">");
+    for &b in line {
+        let ch = if (0x20..=0x7e).contains(&b) { b as char } else { '.' };
+        let _ = write!(out, "{ch}");
+    }
+    let _ = write!(out, "<");
+}
+
 fn emit_line<W: Write>(
     out: &mut W,
     offset: u64,
@@ -489,6 +508,13 @@ fn emit_line<W: Write>(
         }
         let field_width = width_per_block / fields[index];
         emit_style(out, line, style, field_width);
+        if let DumpStyle::Value(_, true) = style {
+            let data_fields = if line.is_empty() { 0 } else { ((line.len() + style_size(style) - 1) / style_size(style)).max(1) };
+            let used = field_width * data_fields;
+            let spaces = width_per_block.saturating_sub(used) + 2;
+            let _ = write!(out, "{:spaces$}", "", spaces = spaces);
+            emit_trace(out, line);
+        }
         let _ = writeln!(out);
     }
 }

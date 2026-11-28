@@ -4,12 +4,20 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+#[derive(Clone, Copy)]
+enum NumberMode {
+    Lines,
+    RoundRobin,
+}
+
 struct Options {
     lines: Option<usize>,
     bytes: Option<usize>,
+    number: Option<(NumberMode, usize)>,
     suffix_len: usize,
     suffix_start: usize,
     numeric_suffixes: bool,
+    additional_suffix: String,
     prefix: String,
     file: Option<PathBuf>,
 }
@@ -28,12 +36,27 @@ fn parse_size(s: &str) -> Result<usize, String> {
     n.checked_mul(mult).ok_or_else(|| format!("size too large: '{}'", s))
 }
 
+fn parse_number(s: &str) -> Result<(NumberMode, usize), String> {
+    let (mode, num) = if let Some(rest) = s.strip_prefix("l/") {
+        (NumberMode::Lines, rest)
+    } else if let Some(rest) = s.strip_prefix("r/") {
+        (NumberMode::RoundRobin, rest)
+    } else {
+        return Err(format!("invalid number of chunks: '{}'", s));
+    };
+    let n: usize = num.parse().map_err(|_| format!("invalid number of chunks: '{}'", s))?;
+    if n == 0 { return Err(format!("invalid number of chunks: '{}'", s)); }
+    Ok((mode, n))
+}
+
 fn parse_args() -> Result<Options, String> {
     let mut lines: Option<usize> = None;
     let mut bytes: Option<usize> = None;
+    let mut number: Option<(NumberMode, usize)> = None;
     let mut suffix_len: usize = 2;
     let mut suffix_start: usize = 0;
     let mut numeric_suffixes = false;
+    let mut additional_suffix = String::new();
     let mut prefix: Option<String> = None;
     let mut file: Option<PathBuf> = None;
     let mut args = env::args_os().skip(1);
@@ -78,6 +101,29 @@ fn parse_args() -> Result<Options, String> {
             suffix_len = rest.parse().map_err(|_| format!("invalid suffix length: '{}'", rest))?;
         } else if let Some(val) = arg.strip_prefix("--suffix-length=") {
             suffix_len = val.parse().map_err(|_| format!("invalid suffix length: '{}'", val))?;
+        } else if arg == "-n" || arg == "--number" {
+            let val = args.next().ok_or("option requires an argument -- 'n'")?;
+            let s = val.to_string_lossy().to_string();
+            number = Some(parse_number(&s)?);
+            lines = None;
+            bytes = None;
+        } else if let Some(rest) = arg.strip_prefix("-n") {
+            if rest.is_empty() { return Err("option requires an argument -- 'n'".to_string()); }
+            number = Some(parse_number(rest)?);
+            lines = None;
+            bytes = None;
+        } else if let Some(val) = arg.strip_prefix("--number=") {
+            number = Some(parse_number(val)?);
+            lines = None;
+            bytes = None;
+        } else if let Some(val) = arg.strip_prefix("--additional-suffix=") {
+            if val.contains('/') { return Err(format!("invalid suffix '{}', contains directory separator", val)); }
+            additional_suffix = val.to_string();
+        } else if arg == "--additional-suffix" {
+            let val = args.next().ok_or("option requires an argument -- 'additional-suffix'")?;
+            let s = val.to_string_lossy().to_string();
+            if s.contains('/') { return Err(format!("invalid suffix '{}', contains directory separator", s)); }
+            additional_suffix = s;
         } else if arg == "-d" || arg == "--numeric-suffixes" {
             numeric_suffixes = true;
             suffix_start = 0;
@@ -93,10 +139,12 @@ fn parse_args() -> Result<Options, String> {
                 "With no FILE, or when FILE is -, read standard input.\n",
                 "\n",
                 "  -a, --suffix-length=N       generate suffixes of length N (default 2)\n",
+                "      --additional-suffix=SUFFIX  append an additional SUFFIX to file names\n",
                 "  -b, --bytes=SIZE            put SIZE bytes per output file\n",
                 "  -d                          use numeric suffixes starting at 0, not alphabetic\n",
                 "      --numeric-suffixes[=FROM]  same as -d, but allow setting the start value\n",
                 "  -l, --lines=NUMBER          put NUMBER lines per output file\n",
+                "  -n, --number=CHUNKS         generate CHUNKS output files\n",
                 "      --help                  display this help and exit\n",
                 "      --version               output version information and exit\n",
             ));
@@ -145,16 +193,18 @@ fn parse_args() -> Result<Options, String> {
 
     if lines == Some(0) { return Err("invalid number of lines: '0'".to_string()); }
     if bytes == Some(0) { return Err("invalid number of bytes: '0'".to_string()); }
-    if lines.is_none() && bytes.is_none() {
+    if lines.is_none() && bytes.is_none() && number.is_none() {
         lines = Some(1000);
     }
 
     Ok(Options {
         lines,
         bytes,
+        number,
         suffix_len,
         suffix_start,
         numeric_suffixes,
+        additional_suffix,
         prefix: prefix.unwrap_or_else(|| "x".to_string()),
         file,
     })
@@ -171,7 +221,7 @@ fn make_suffix(mut num: usize, len: usize) -> String {
     chars.into_iter().collect()
 }
 
-fn next_writer(opts: &Options, suffix_num: usize) -> io::Result<File> {
+fn next_name(opts: &Options, suffix_num: usize) -> io::Result<String> {
     let value = match opts.suffix_start.checked_add(suffix_num) {
         Some(v) => v,
         None => return Err(io::Error::new(io::ErrorKind::Other, "output file suffixes exhausted")),
@@ -186,7 +236,11 @@ fn next_writer(opts: &Options, suffix_num: usize) -> io::Result<File> {
     } else {
         make_suffix(value, opts.suffix_len)
     };
-    File::create(format!("{}{}", opts.prefix, suffix))
+    Ok(format!("{}{}{}", opts.prefix, suffix, opts.additional_suffix))
+}
+
+fn next_writer(opts: &Options, suffix_num: usize) -> io::Result<File> {
+    File::create(next_name(opts, suffix_num)?)
 }
 
 fn main() -> ExitCode {
@@ -210,7 +264,42 @@ fn main() -> ExitCode {
     let mut suffix_num: usize = 0;
     let mut had_error = false;
 
-    if let Some(bytes_limit) = opts.bytes {
+    if let Some((mode, n_chunks)) = opts.number {
+        let mut buf_reader = BufReader::new(reader);
+        let mut lines: Vec<Vec<u8>> = Vec::new();
+        loop {
+            let mut line: Vec<u8> = Vec::new();
+            let n = match buf_reader.read_until(b'\n', &mut line) { Ok(n) => n, Err(e) => { eprintln!("split: {}", e); had_error = true; break; } };
+            if n == 0 { break; }
+            lines.push(line);
+        }
+        let mut writers: Vec<Option<File>> = Vec::with_capacity(n_chunks);
+        for i in 0..n_chunks {
+            match next_writer(&opts, i) { Ok(f) => writers.push(Some(f)), Err(e) => { eprintln!("split: {}", e); return ExitCode::from(1); } }
+        }
+        match mode {
+            NumberMode::RoundRobin => {
+                for (i, line) in lines.iter().enumerate() {
+                    let idx = i % n_chunks;
+                    if let Err(e) = writers[idx].as_mut().unwrap().write_all(line) { eprintln!("split: {}", e); return ExitCode::from(1); }
+                }
+            }
+            NumberMode::Lines => {
+                let total = lines.len();
+                let base = total / n_chunks;
+                let extra = total % n_chunks;
+                let mut cursor = 0usize;
+                for i in 0..n_chunks {
+                    let take = base + if i < extra { 1 } else { 0 };
+                    for _ in 0..take {
+                        if cursor >= total { break; }
+                        if let Err(e) = writers[i].as_mut().unwrap().write_all(&lines[cursor]) { eprintln!("split: {}", e); return ExitCode::from(1); }
+                        cursor += 1;
+                    }
+                }
+            }
+        }
+    } else if let Some(bytes_limit) = opts.bytes {
         let mut buf = vec![0u8; 64 * 1024];
         let mut current_file_bytes: usize = 0;
         let mut current_writer: Option<File> = None;

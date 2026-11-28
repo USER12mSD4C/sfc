@@ -20,6 +20,14 @@ enum Round {
     Nearest,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Invalid {
+    Abort,
+    Fail,
+    Warn,
+    Ignore,
+}
+
 struct Config {
     from: Mode,
     to: Mode,
@@ -30,6 +38,8 @@ struct Config {
     format: Option<String>,
     field: Option<usize>,
     delimiter: Option<String>,
+    invalid: Invalid,
+    header: usize,
     numbers: Vec<String>,
 }
 
@@ -41,15 +51,24 @@ fn argv0() -> String {
         .into_owned()
 }
 
+// GNU uses ASCII quotes in the C/POSIX locale and typographic ones in
+// UTF-8 locales.
+fn quote(text: &str) -> String {
+    let locale = env::var("LC_ALL")
+        .or_else(|_| env::var("LC_MESSAGES"))
+        .or_else(|_| env::var("LANG"))
+        .unwrap_or_default();
+    if matches!(locale.as_str(), "C" | "POSIX" | "") {
+        format!("'{text}'")
+    } else {
+        format!("‘{text}’")
+    }
+}
+
 fn usage_error(message: &str) -> ! {
     eprintln!("{}: {}", argv0(), message);
     eprintln!("Try '{} --help' for more information.", argv0());
     std::process::exit(1)
-}
-
-fn input_error(message: &str) -> ! {
-    eprintln!("numfmt: {}", message);
-    std::process::exit(2)
 }
 
 fn parse_mode(kind: &str, value: &str) -> Mode {
@@ -58,7 +77,11 @@ fn parse_mode(kind: &str, value: &str) -> Mode {
         "si" => Mode::Si,
         "iec" => Mode::Iec,
         "iec-i" => Mode::IecI,
-        _ => usage_error(&format!("invalid argument '{}' for '--{}'", value, kind)),
+        _ => usage_error(&format!(
+            "invalid argument {} for {}",
+            quote(value),
+            quote(&format!("--{kind}"))
+        )),
     }
 }
 
@@ -69,7 +92,29 @@ fn parse_round(value: &str) -> Round {
         "down" => Round::Down,
         "towards-zero" => Round::TowardsZero,
         "nearest" => Round::Nearest,
-        _ => usage_error(&format!("invalid argument '{}' for '--round'", value)),
+        _ => usage_error(&format!(
+            "invalid argument {} for {}",
+            quote(value),
+            quote("--round")
+        )),
+    }
+}
+
+fn parse_invalid(value: &str) -> Invalid {
+    match value {
+        "abort" => Invalid::Abort,
+        "fail" => Invalid::Fail,
+        "warn" => Invalid::Warn,
+        "ignore" => Invalid::Ignore,
+        _ => usage_error(&format!(
+            "invalid argument {} for {}\nValid arguments are:\n  - {}\n  - {}\n  - {}\n  - {}",
+            quote(value),
+            quote("--invalid"),
+            quote("abort"),
+            quote("fail"),
+            quote("warn"),
+            quote("ignore")
+        )),
     }
 }
 
@@ -88,6 +133,8 @@ fn parse_args() -> Config {
         format: None,
         field: None,
         delimiter: None,
+        invalid: Invalid::Abort,
+        header: 0,
         numbers: Vec::new(),
     };
     let mut end_options = false;
@@ -107,10 +154,33 @@ fn parse_args() -> Config {
             cfg.suffix = value.to_string();
         } else if let Some(value) = arg.strip_prefix("--round=") {
             cfg.round = parse_round(value);
+        } else if let Some(value) = arg.strip_prefix("--invalid=") {
+            cfg.invalid = parse_invalid(value);
+        } else if arg == "--invalid" {
+            let value = args.get(i + 1).cloned().unwrap_or_default();
+            if value.is_empty() || value.starts_with('-') {
+                usage_error("option '--invalid' requires an argument");
+            }
+            cfg.invalid = parse_invalid(&value);
+            i += 1;
+        } else if arg == "--header" {
+            cfg.header = 1;
+        } else if let Some(value) = arg.strip_prefix("--header=") {
+            cfg.header = match value.parse() {
+                Ok(n) if n > 0 => n,
+                _ => {
+                    eprintln!("numfmt: invalid header value {}", quote(value));
+                    std::process::exit(1);
+                }
+            };
         } else if let Some(value) = arg.strip_prefix("--field=") {
             cfg.field = match value.parse() {
                 Ok(n) if n > 0 => Some(n),
-                _ => usage_error(&format!("invalid argument '{}' for '--field'", value)),
+                _ => usage_error(&format!(
+                    "invalid argument {} for {}",
+                    quote(value),
+                    quote("--field")
+                )),
             };
         } else if arg == "--field" {
             let value = args.get(i + 1).cloned().unwrap_or_default();
@@ -132,7 +202,11 @@ fn parse_args() -> Config {
         } else if let Some(value) = arg.strip_prefix("--padding=") {
             cfg.padding = match value.parse() {
                 Ok(n) => n,
-                Err(_) => usage_error(&format!("invalid argument '{}' for '--padding'", value)),
+                Err(_) => usage_error(&format!(
+                    "invalid argument {} for {}",
+                    quote(value),
+                    quote("--padding")
+                )),
             };
         } else if arg == "--grouping" || arg == "-g" {
             cfg.grouping = true;
@@ -145,7 +219,7 @@ fn parse_args() -> Config {
             println!("numfmt (sfc coreutils) 1.6.0");
             std::process::exit(0);
         } else if arg.starts_with('-') && arg.len() > 1 {
-            usage_error(&format!("unrecognized option '{}'", arg));
+            usage_error(&format!("unrecognized option {}", quote(arg)));
         } else {
             cfg.numbers.push(arg.clone());
         }
@@ -419,9 +493,9 @@ fn format_number(input: &str, cfg: &Config) -> Result<String, String> {
     } else {
         input
     };
-    let (numeric, unit) = split_number(input).ok_or_else(|| format!("invalid number: ‘{}’", input))?;
+    let (numeric, unit) = split_number(input).ok_or_else(|| format!("invalid number: {}", quote(input)))?;
     let (negative, num, den) =
-        parse_decimal(numeric).ok_or_else(|| format!("invalid number: ‘{}’", input))?;
+        parse_decimal(numeric).ok_or_else(|| format!("invalid number: {}", quote(input)))?;
 
     if cfg.from != Mode::None {
         let index = if unit.is_empty() {
@@ -429,9 +503,9 @@ fn format_number(input: &str, cfg: &Config) -> Result<String, String> {
         } else {
             unit_power(cfg.from, unit).ok_or_else(|| {
                 if cfg.from == Mode::IecI && unit_power(Mode::Iec, unit).is_some() {
-                    format!("missing 'i' suffix in input: '{}' (e.g Ki/Mi/Gi)", input)
+                    format!("missing 'i' suffix in input: {} (e.g Ki/Mi/Gi)", quote(input))
                 } else {
-                    format!("invalid suffix in input '{}': '{}'", input, unit)
+                    format!("invalid suffix in input: {}", quote(input))
                 }
             })?
         };
@@ -443,7 +517,7 @@ fn format_number(input: &str, cfg: &Config) -> Result<String, String> {
         let factor = power(base, index);
         let num = num
             .checked_mul(factor)
-            .ok_or_else(|| format!("invalid number: ‘{}’", input))?;
+            .ok_or_else(|| format!("invalid number: {}", quote(input)))?;
         let result = round_value(num, den, cfg.round, negative);
         let mut out = if negative && result != 0 {
             format!("-{result}")
@@ -459,8 +533,8 @@ fn format_number(input: &str, cfg: &Config) -> Result<String, String> {
 
     if !unit.is_empty() {
         return Err(format!(
-            "rejecting suffix in input: '{}' (consider using --from)",
-            input
+            "rejecting suffix in input: {} (consider using --from)",
+            quote(input)
         ));
     }
 
@@ -572,7 +646,8 @@ fn format_line(line: &str, cfg: &Config) -> Result<String, String> {
 fn main() -> ExitCode {
     let cfg = parse_args();
     let mut numbers = cfg.numbers.clone();
-    if numbers.is_empty() {
+    let from_stdin = numbers.is_empty();
+    if from_stdin {
         let mut input = String::new();
         if io::stdin().read_to_string(&mut input).is_err() {
             return ExitCode::FAILURE;
@@ -582,17 +657,51 @@ fn main() -> ExitCode {
 
     let stdout = io::stdout();
     let mut out = stdout.lock();
-    for number in numbers {
-        match format_line(&number, &cfg) {
+    let mut failed = false;
+    for (index, number) in numbers.iter().enumerate() {
+        // GNU applies --header only to lines read from standard input;
+        // command-line operands are always converted.
+        if from_stdin && index < cfg.header {
+            if writeln!(out, "{number}").is_err() {
+                return ExitCode::FAILURE;
+            }
+            continue;
+        }
+        match format_line(number, &cfg) {
             Ok(text) => {
                 if writeln!(out, "{text}").is_err() {
                     return ExitCode::FAILURE;
                 }
             }
-            Err(message) => {
-                input_error(&message);
-            }
+            Err(message) => match cfg.invalid {
+                Invalid::Abort => {
+                    eprintln!("numfmt: {message}");
+                    return ExitCode::from(2);
+                }
+                Invalid::Fail => {
+                    eprintln!("numfmt: {message}");
+                    if writeln!(out, "{number}").is_err() {
+                        return ExitCode::FAILURE;
+                    }
+                    failed = true;
+                }
+                Invalid::Warn => {
+                    eprintln!("numfmt: {message}");
+                    if writeln!(out, "{number}").is_err() {
+                        return ExitCode::FAILURE;
+                    }
+                }
+                Invalid::Ignore => {
+                    if writeln!(out, "{number}").is_err() {
+                        return ExitCode::FAILURE;
+                    }
+                }
+            },
         }
     }
-    ExitCode::SUCCESS
+    if failed {
+        ExitCode::from(2)
+    } else {
+        ExitCode::SUCCESS
+    }
 }
