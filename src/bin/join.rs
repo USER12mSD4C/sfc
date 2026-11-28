@@ -14,23 +14,35 @@ fn main() -> io::Result<()> {
     let file1 = BufReader::new(File::open(Path::new(&args[1]))?);
     let file2 = BufReader::new(File::open(Path::new(&args[2]))?);
 
-    let mut map = HashMap::new();
+    let mut map: HashMap<String, Vec<String>> = HashMap::new();
 
     for line in file1.lines() {
         let line = line?;
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        if let Some(&key) = parts.first() {
-            map.insert(key.to_string(), parts[1..].join(" "));
+        let parts: Vec<String> = line.split_whitespace().map(|s| s.to_string()).collect();
+        if let Some(key) = parts.first() {
+            map.insert(key.clone(), parts[1..].to_vec());
         }
     }
+
+    let stdout = io::stdout();
+    let mut out = io::BufWriter::new(stdout.lock());
+    use io::Write;
 
     for line in file2.lines() {
         let line = line?;
         let parts: Vec<&str> = line.split_whitespace().collect();
         if let Some(&key) = parts.first() {
             if let Some(val1) = map.get(key) {
-                let val2 = parts[1..].join(" ");
-                println!("{} {} {}", key, val1, val2);
+                // GNU default join: output is join field, then remaining fields of file1, then file2
+                // separated by space. If a side has no remaining fields, no extra space.
+                write!(out, "{}", key)?;
+                for f in val1 {
+                    write!(out, " {}", f)?;
+                }
+                for f in &parts[1..] {
+                    write!(out, " {}", f)?;
+                }
+                writeln!(out)?;
             }
         }
     }

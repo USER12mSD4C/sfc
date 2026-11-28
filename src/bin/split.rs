@@ -1,123 +1,221 @@
 use std::env;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::path::Path;
+use std::path::PathBuf;
+use std::process::ExitCode;
 
-fn make_suffix(mut num: usize) -> String {
-    let mut suffix = String::new();
-    for _ in 0..2 {
-        let c = ((num % 26) as u8 + b'a') as char;
-        suffix.insert(0, c);
-        num /= 26;
-    }
-    suffix
+struct Options {
+    lines: Option<usize>,
+    bytes: Option<usize>,
+    suffix_len: usize,
+    prefix: String,
+    file: Option<PathBuf>,
 }
 
-fn main() -> io::Result<()> {
-    let args: Vec<_> = env::args_os().collect();
-    let mut split_lines = Some(1000);
-    let mut split_bytes = None;
-    let mut file_path = None;
+fn parse_size(s: &str) -> Result<usize, String> {
+    if s.is_empty() { return Err("invalid size".to_string()); }
+    let bytes = s.as_bytes();
+    let (num_part, mult) = match bytes.last().copied() {
+        Some(b'k') | Some(b'K') => (&s[..s.len()-1], 1024usize),
+        Some(b'm') | Some(b'M') => (&s[..s.len()-1], 1024usize * 1024),
+        Some(b'g') | Some(b'G') => (&s[..s.len()-1], 1024usize * 1024 * 1024),
+        Some(c) if c.is_ascii_digit() => (s, 1usize),
+        _ => return Err(format!("invalid number of bytes: '{}'", s)),
+    };
+    let n: usize = num_part.parse().map_err(|_| format!("invalid size: '{}'", s))?;
+    n.checked_mul(mult).ok_or_else(|| format!("size too large: '{}'", s))
+}
 
-    let mut i = 1;
-    while i < args.len() {
-        let s = args[i].to_string_lossy();
-        if s == "-l" && i + 1 < args.len() {
-            split_lines = Some(args[i + 1].to_string_lossy().parse().unwrap_or(1000));
-            split_bytes = None;
-            i += 2;
-        } else if s == "-b" && i + 1 < args.len() {
-            let b_str = args[i + 1].to_string_lossy();
-            let bytes_count = if b_str.ends_with('k') || b_str.ends_with('K') {
-                b_str[..b_str.len() - 1].parse::<usize>().unwrap_or(1) * 1024
-            } else if b_str.ends_with('m') || b_str.ends_with('M') {
-                b_str[..b_str.len() - 1].parse::<usize>().unwrap_or(1) * 1024 * 1024
-            } else {
-                b_str.parse::<usize>().unwrap_or(1)
-            };
-            split_bytes = Some(bytes_count);
-            split_lines = None;
-            i += 2;
-        } else if s.starts_with('-') {
-            eprintln!("split: invalid option: {}", s);
-            std::process::exit(1);
+fn parse_args() -> Result<Options, String> {
+    let mut lines: Option<usize> = None;
+    let mut bytes: Option<usize> = None;
+    let mut suffix_len: usize = 2;
+    let mut prefix: Option<String> = None;
+    let mut file: Option<PathBuf> = None;
+    let mut args = env::args_os().skip(1);
+
+    while let Some(arg_os) = args.next() {
+        let arg = arg_os.to_string_lossy().to_string();
+        if arg == "--" {
+            let rest: Vec<_> = args.by_ref().collect();
+            if let Some(f) = rest.get(0) { file = Some(PathBuf::from(f)); }
+            if let Some(p) = rest.get(1) { prefix = Some(p.to_string_lossy().to_string()); }
+            break;
+        } else if arg == "-l" || arg == "--lines" {
+            let val = args.next().ok_or("option requires an argument -- 'l'")?;
+            let s = val.to_string_lossy().to_string();
+            lines = Some(s.parse().map_err(|_| format!("invalid number of lines: '{}'", s))?);
+            bytes = None;
+        } else if let Some(rest) = arg.strip_prefix("-l") {
+            if rest.is_empty() { return Err("option requires an argument -- 'l'".to_string()); }
+            lines = Some(rest.parse().map_err(|_| format!("invalid number of lines: '{}'", rest))?);
+            bytes = None;
+        } else if let Some(val) = arg.strip_prefix("--lines=") {
+            lines = Some(val.parse().map_err(|_| format!("invalid number of lines: '{}'", val))?);
+            bytes = None;
+        } else if arg == "-b" || arg == "--bytes" {
+            let val = args.next().ok_or("option requires an argument -- 'b'")?;
+            let s = val.to_string_lossy().to_string();
+            bytes = Some(parse_size(&s)?);
+            lines = None;
+        } else if let Some(rest) = arg.strip_prefix("-b") {
+            if rest.is_empty() { return Err("option requires an argument -- 'b'".to_string()); }
+            bytes = Some(parse_size(rest)?);
+            lines = None;
+        } else if let Some(val) = arg.strip_prefix("--bytes=") {
+            bytes = Some(parse_size(val)?);
+            lines = None;
+        } else if arg == "-a" || arg == "--suffix-length" {
+            let val = args.next().ok_or("option requires an argument -- 'a'")?;
+            let s = val.to_string_lossy().to_string();
+            suffix_len = s.parse().map_err(|_| format!("invalid suffix length: '{}'", s))?;
+        } else if let Some(rest) = arg.strip_prefix("-a") {
+            if rest.is_empty() { return Err("option requires an argument -- 'a'".to_string()); }
+            suffix_len = rest.parse().map_err(|_| format!("invalid suffix length: '{}'", rest))?;
+        } else if let Some(val) = arg.strip_prefix("--suffix-length=") {
+            suffix_len = val.parse().map_err(|_| format!("invalid suffix length: '{}'", val))?;
+        } else if arg == "--help" {
+            print!("Usage: split [OPTION]... [FILE [PREFIX]]\n");
+            std::process::exit(0);
+        } else if arg == "--version" {
+            println!("split (sfc coreutils) 0.1.0");
+            std::process::exit(0);
+        } else if arg.starts_with("--") {
+            return Err(format!("unrecognized option '{}'", arg));
+        } else if arg.starts_with('-') && arg.len() > 1 {
+            let mut chars = arg[1..].chars();
+            if let Some(c) = chars.next() {
+                match c {
+                    'l' => {
+                        let rest: String = chars.collect();
+                        let val = if rest.is_empty() { args.next().ok_or("option requires an argument -- 'l'")?.to_string_lossy().to_string() } else { rest };
+                        lines = Some(val.parse().map_err(|_| format!("invalid number of lines: '{}'", val))?); bytes = None;
+                    }
+                    'b' => {
+                        let rest: String = chars.collect();
+                        let val = if rest.is_empty() { args.next().ok_or("option requires an argument -- 'b'")?.to_string_lossy().to_string() } else { rest };
+                        bytes = Some(parse_size(&val)?); lines = None;
+                    }
+                    'a' => {
+                        let rest: String = chars.collect();
+                        let val = if rest.is_empty() { args.next().ok_or("option requires an argument -- 'a'")?.to_string_lossy().to_string() } else { rest };
+                        suffix_len = val.parse().map_err(|_| format!("invalid suffix length: '{}'", val))?;
+                    }
+                    _ => return Err(format!("invalid option -- '{}'", c)),
+                }
+            }
         } else {
-            file_path = Some(s.into_owned());
-            i += 1;
+            if file.is_none() {
+                file = Some(PathBuf::from(arg_os));
+            } else if prefix.is_none() {
+                prefix = Some(arg_os.to_string_lossy().to_string());
+            } else {
+                return Err(format!("extra operand '{}'", arg_os.to_string_lossy()));
+            }
         }
     }
 
-    let reader: Box<dyn Read> = if let Some(ref path) = file_path {
-        Box::new(File::open(Path::new(path))?)
-    } else {
-        Box::new(io::stdin())
+    if lines.is_none() && bytes.is_none() {
+        lines = Some(1000);
+    }
+
+    Ok(Options {
+        lines,
+        bytes,
+        suffix_len,
+        prefix: prefix.unwrap_or_else(|| "x".to_string()),
+        file,
+    })
+}
+
+fn make_suffix(mut num: usize, len: usize) -> String {
+    let mut chars: Vec<char> = Vec::with_capacity(len);
+    for _ in 0..len {
+        let c = ((num % 26) as u8 + b'a') as char;
+        chars.push(c);
+        num /= 26;
+    }
+    chars.reverse();
+    chars.into_iter().collect()
+}
+
+fn next_writer(prefix: &str, suffix_num: usize, suffix_len: usize) -> io::Result<File> {
+    let max = 26usize.saturating_pow(suffix_len as u32);
+    if suffix_num >= max {
+        return Err(io::Error::new(io::ErrorKind::Other, "output file suffixes exhausted"));
+    }
+    let name = format!("{}{}", prefix, make_suffix(suffix_num, suffix_len));
+    File::create(name)
+}
+
+fn main() -> ExitCode {
+    let opts = match parse_args() {
+        Ok(o) => o,
+        Err(e) => { eprintln!("split: {}", e); return ExitCode::from(1); }
     };
 
-    let mut suffix_num = 0;
-    if let Some(bytes_limit) = split_bytes {
-        let mut buffer = vec![0u8; 16384];
-        let mut current_file_bytes = 0;
-        let mut current_writer: Option<File> = None;
+    let reader: Box<dyn Read> = match &opts.file {
+        None => Box::new(io::stdin()),
+        Some(p) if p.as_os_str() == "-" => Box::new(io::stdin()),
+        Some(p) => match File::open(p) {
+            Ok(f) => Box::new(f),
+            Err(e) => {
+                eprintln!("split: {}: {}", p.display(), e);
+                return ExitCode::from(1);
+            }
+        },
+    };
 
+    let mut suffix_num: usize = 0;
+    let mut had_error = false;
+
+    if let Some(bytes_limit) = opts.bytes {
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut current_file_bytes: usize = 0;
+        let mut current_writer: Option<File> = None;
         let mut r = reader;
         loop {
-            let n = r.read(&mut buffer)?;
-            if n == 0 {
-                break;
-            }
-
+            let n = match r.read(&mut buf) { Ok(n) => n, Err(e) => { eprintln!("split: {}", e); had_error = true; break; } };
+            if n == 0 { break; }
             let mut offset = 0;
             while offset < n {
                 if current_writer.is_none() {
-                    let filename = format!("x{}", make_suffix(suffix_num));
-                    current_writer = Some(File::create(filename)?);
-                    suffix_num += 1;
-                    current_file_bytes = 0;
+                    match next_writer(&opts.prefix, suffix_num, opts.suffix_len) {
+                        Ok(f) => { current_writer = Some(f); suffix_num += 1; current_file_bytes = 0; }
+                        Err(e) => { eprintln!("split: {}", e); return ExitCode::from(1); }
+                    }
                 }
-
-                let remaining_in_file = bytes_limit - current_file_bytes;
+                let remaining_in_file = bytes_limit.saturating_sub(current_file_bytes);
+                if remaining_in_file == 0 { current_writer = None; continue; }
                 let to_write = std::cmp::min(n - offset, remaining_in_file);
-
-                current_writer
-                    .as_mut()
-                    .unwrap()
-                    .write_all(&buffer[offset..offset + to_write])?;
+                if let Err(e) = current_writer.as_mut().unwrap().write_all(&buf[offset..offset + to_write]) {
+                    eprintln!("split: {}", e); return ExitCode::from(1);
+                }
                 offset += to_write;
                 current_file_bytes += to_write;
-
-                if current_file_bytes >= bytes_limit {
-                    current_writer = None;
-                }
+                if current_file_bytes >= bytes_limit { current_writer = None; }
             }
         }
-    } else if let Some(lines_limit) = split_lines {
+    } else if let Some(lines_limit) = opts.lines {
         let mut buf_reader = BufReader::new(reader);
-        let mut line = Vec::new();
-        let mut current_file_lines = 0;
+        let mut line: Vec<u8> = Vec::new();
+        let mut current_file_lines: usize = 0;
         let mut current_writer: Option<File> = None;
-
         loop {
             line.clear();
-            let n = buf_reader.read_until(b'\n', &mut line)?;
-            if n == 0 {
-                break;
-            }
-
+            let n = match buf_reader.read_until(b'\n', &mut line) { Ok(n) => n, Err(e) => { eprintln!("split: {}", e); had_error = true; break; } };
+            if n == 0 { break; }
             if current_writer.is_none() {
-                let filename = format!("x{}", make_suffix(suffix_num));
-                current_writer = Some(File::create(filename)?);
-                suffix_num += 1;
-                current_file_lines = 0;
+                match next_writer(&opts.prefix, suffix_num, opts.suffix_len) {
+                    Ok(f) => { current_writer = Some(f); suffix_num += 1; current_file_lines = 0; }
+                    Err(e) => { eprintln!("split: {}", e); return ExitCode::from(1); }
+                }
             }
-
-            current_writer.as_mut().unwrap().write_all(&line)?;
+            if let Err(e) = current_writer.as_mut().unwrap().write_all(&line) { eprintln!("split: {}", e); return ExitCode::from(1); }
             current_file_lines += 1;
-
-            if current_file_lines >= lines_limit {
-                current_writer = None;
-            }
+            if current_file_lines >= lines_limit { current_writer = None; }
         }
     }
 
-    Ok(())
+    if had_error { ExitCode::from(1) } else { ExitCode::from(0) }
 }

@@ -37,6 +37,12 @@ done
 ./ln -sf touch /usr/bin/mk
 ./ln -sf id /usr/bin/whoami
 
+# Applets dispatched by sfsh through argv[0].
+for applet in true false echo printf pwd test '['; do
+    ./ln -sf /usr/bin/sfsh "/usr/bin/$applet"
+done
+
 ./ln -sf /usr/bin/sfsh /bin/sh
+./ln -sf /usr/bin/sfsh /bin/bash
 
 echo "Installation complete."

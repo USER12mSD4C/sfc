@@ -1,0 +1,338 @@
+use std::env;
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, Read};
+
+const PROGRAM: &str = "sha1sum";
+const VERSION: &str = "sha1sum (sfc coreutils) 0.1.0";
+const HELP: &str = "Usage: sha1sum [OPTION]... [FILE]...\n\
+Print SHA1 (160-bit) checksums.\n\
+\n\
+  -b, --binary      read in binary mode (no-op on this platform)\n\
+  -c, --check       read checksums from the FILEs and check them\n\
+      --help     display this help and exit\n\
+      --version  output version information and exit\n\
+\n\
+With no FILE, or when FILE is -, read standard input.";
+
+struct Sha1 {
+    state: [u32; 5],
+    buffer: [u8; 64],
+    count: u64,
+}
+
+impl Sha1 {
+    fn new() -> Self {
+        Sha1 {
+            state: [
+                0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0,
+            ],
+            buffer: [0; 64],
+            count: 0,
+        }
+    }
+
+    fn update(&mut self, data: &[u8]) {
+        let mut input = data;
+        let mut buffer_len = (self.count & 0x3f) as usize;
+        self.count += input.len() as u64;
+
+        if buffer_len > 0 {
+            let fill = 64 - buffer_len;
+            if input.len() >= fill {
+                self.buffer[buffer_len..64].copy_from_slice(&input[..fill]);
+                let block = self.buffer;
+                self.compress(&block);
+                input = &input[fill..];
+                buffer_len = 0;
+            } else {
+                self.buffer[buffer_len..buffer_len + input.len()].copy_from_slice(input);
+                return;
+            }
+        }
+
+        while input.len() >= 64 {
+            let mut block = [0u8; 64];
+            block.copy_from_slice(&input[..64]);
+            self.compress(&block);
+            input = &input[64..];
+        }
+
+        if !input.is_empty() {
+            self.buffer[..input.len()].copy_from_slice(input);
+        }
+        let _ = buffer_len;
+    }
+
+    fn finalize(mut self) -> [u8; 20] {
+        let bit_len = self.count << 3;
+        let buffer_len = (self.count & 0x3f) as usize;
+
+        let mut pad = [0u8; 128];
+        pad[0] = 0x80;
+        let pad_len = if buffer_len < 56 {
+            56 - buffer_len
+        } else {
+            120 - buffer_len
+        };
+
+        for i in 0..8 {
+            pad[pad_len + i] = (bit_len >> (56 - i * 8)) as u8;
+        }
+
+        self.update(&pad[..pad_len + 8]);
+
+        let mut hash = [0u8; 20];
+        for i in 0..5 {
+            let bytes = self.state[i].to_be_bytes();
+            hash[i * 4..i * 4 + 4].copy_from_slice(&bytes);
+        }
+        hash
+    }
+
+    fn compress(&mut self, block: &[u8; 64]) {
+        let mut w = [0u32; 80];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                block[i * 4],
+                block[i * 4 + 1],
+                block[i * 4 + 2],
+                block[i * 4 + 3],
+            ]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+
+        let mut a = self.state[0];
+        let mut b = self.state[1];
+        let mut c = self.state[2];
+        let mut d = self.state[3];
+        let mut e = self.state[4];
+
+        for i in 0..80 {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | (!b & d), 0x5a827999),
+                20..=39 => (b ^ c ^ d, 0x6ed9eba1),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8f1bbcdc),
+                _ => (b ^ c ^ d, 0xca62c1d6),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(w[i]);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+
+        self.state[0] = self.state[0].wrapping_add(a);
+        self.state[1] = self.state[1].wrapping_add(b);
+        self.state[2] = self.state[2].wrapping_add(c);
+        self.state[3] = self.state[3].wrapping_add(d);
+        self.state[4] = self.state[4].wrapping_add(e);
+    }
+}
+
+fn hex_string(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        s.push_str(&format!("{:02x}", b));
+    }
+    s
+}
+
+fn hash_reader<R: Read>(reader: &mut R) -> io::Result<String> {
+    let mut hasher = Sha1::new();
+    let mut buffer = [0u8; 16384];
+    loop {
+        let n = reader.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buffer[..n]);
+    }
+    Ok(hex_string(&hasher.finalize()))
+}
+
+fn parse_check_line(line: &str) -> Option<(String, String)> {
+    let hash = line.get(..40)?;
+    if !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let rest = &line[40..];
+    let name = rest
+        .strip_prefix("  ")
+        .or_else(|| rest.strip_prefix(" *"))?;
+    if name.is_empty() {
+        return None;
+    }
+    Some((hash.to_ascii_lowercase(), name.to_string()))
+}
+
+fn check_reader<R: BufRead>(reader: R, source: &str, failed: &mut bool) -> io::Result<()> {
+    let mut valid = 0usize;
+    let mut malformed = 0usize;
+    let mut unreadable = 0usize;
+
+    for line_res in reader.lines() {
+        let line = line_res?;
+        let Some((expected, name)) = parse_check_line(&line) else {
+            malformed += 1;
+            continue;
+        };
+        valid += 1;
+
+        let actual = if name == "-" {
+            match hash_reader(&mut io::stdin()) {
+                Ok(digest) => Some(digest),
+                Err(e) => {
+                    eprintln!("sha1sum: -: {}", e);
+                    None
+                }
+            }
+        } else {
+            match File::open(&name) {
+                Ok(mut file) => match hash_reader(&mut file) {
+                    Ok(digest) => Some(digest),
+                    Err(e) => {
+                        eprintln!("sha1sum: {}: {}", name, e);
+                        None
+                    }
+                },
+                Err(e) => {
+                    eprintln!("sha1sum: {}: {}", name, e);
+                    None
+                }
+            }
+        };
+
+        match actual {
+            Some(ref digest) if digest.eq_ignore_ascii_case(&expected) => println!("{}: OK", name),
+            None => {
+                println!("{}: FAILED open or read", name);
+                unreadable += 1;
+                *failed = true;
+            }
+            _ => {
+                println!("{}: FAILED", name);
+                *failed = true;
+            }
+        }
+    }
+
+    if valid == 0 {
+        let shown = if source == "standard input" {
+            "'standard input'".to_string()
+        } else {
+            source.to_string()
+        };
+        eprintln!("sha1sum: {}: no properly formatted checksum lines found", shown);
+        *failed = true;
+    } else if malformed > 0 {
+        eprintln!(
+            "sha1sum: WARNING: {} line{} improperly formatted",
+            malformed,
+            if malformed == 1 { " is" } else { "s are" }
+        );
+        *failed = true;
+    }
+    if unreadable > 0 {
+        eprintln!(
+            "sha1sum: WARNING: {} listed file{} could not be read",
+            unreadable,
+            if unreadable == 1 { "" } else { "s" }
+        );
+    }
+    Ok(())
+}
+
+fn main() -> io::Result<()> {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let mut check = false;
+    let mut files = Vec::new();
+    let mut end_of_opts = false;
+
+    for arg in args {
+        if !end_of_opts && arg.starts_with('-') && arg.len() > 1 {
+            match arg.as_str() {
+                "--" => end_of_opts = true,
+                "-c" | "--check" => check = true,
+                "-b" | "--binary" => {}
+                "--help" => {
+                    println!("{}", HELP);
+                    return Ok(());
+                }
+                "--version" => {
+                    println!("{}", VERSION);
+                    return Ok(());
+                }
+                _ => {
+                    eprintln!("{}: unrecognized option '{}'", PROGRAM, arg);
+                    std::process::exit(1);
+                }
+            }
+        } else {
+            files.push(arg);
+        }
+    }
+
+    let mut failed = false;
+
+    if check {
+        if files.is_empty() {
+            check_reader(BufReader::new(io::stdin()), "standard input", &mut failed)?;
+        } else {
+            for name in &files {
+                if name == "-" {
+                    check_reader(BufReader::new(io::stdin()), "standard input", &mut failed)?;
+                    continue;
+                }
+                match File::open(name) {
+                    Ok(file) => check_reader(BufReader::new(file), name, &mut failed)?,
+                    Err(e) => {
+                        eprintln!("{}: {}: {}", PROGRAM, name, e);
+                        failed = true;
+                    }
+                }
+            }
+        }
+    } else if files.is_empty() {
+        let digest = hash_reader(&mut io::stdin())?;
+        println!("{}  -", digest);
+    } else {
+        for name in &files {
+            if name == "-" {
+                match hash_reader(&mut io::stdin()) {
+                    Ok(digest) => println!("{}  -", digest),
+                    Err(e) => {
+                        eprintln!("{}: -: {}", PROGRAM, e);
+                        failed = true;
+                    }
+                }
+                continue;
+            }
+            match File::open(name) {
+                Ok(mut file) => match hash_reader(&mut file) {
+                    Ok(digest) => println!("{}  {}", digest, name),
+                    Err(e) => {
+                        eprintln!("{}: {}: {}", PROGRAM, name, e);
+                        failed = true;
+                    }
+                },
+                Err(e) => {
+                    eprintln!("{}: {}: {}", PROGRAM, name, e);
+                    failed = true;
+                }
+            }
+        }
+    }
+
+    if failed {
+        std::process::exit(1);
+    }
+    Ok(())
+}

@@ -1,6 +1,17 @@
 use std::env;
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::{self, BufRead, BufReader, Read};
+
+const VERSION: &str = "sha256sum (sfc coreutils) 0.1.0";
+const HELP: &str = "Usage: sha256sum [OPTION]... [FILE]...\n\
+Print SHA256 (256-bit) checksums.\n\
+\n\
+  -b, --binary      read in binary mode (no-op on this platform)\n\
+  -c, --check       read checksums from the FILEs and check them\n\
+      --help     display this help and exit\n\
+      --version  output version information and exit\n\
+\n\
+With no FILE, or when FILE is -, read standard input.";
 
 struct Sha256 {
     state: [u32; 8],
@@ -162,51 +173,194 @@ fn hex_string(bytes: &[u8; 32]) -> String {
     s
 }
 
-fn main() {
-    let args: Vec<String> = env::args().skip(1).collect();
-
-    if args.is_empty() {
-        let mut buffer = Vec::new();
-        if io::stdin().read_to_end(&mut buffer).is_ok() {
-            let mut hasher = Sha256::new();
-            hasher.update(&buffer);
-            let hash = hasher.finalize();
-            println!("{}  -", hex_string(&hash));
+fn hash_reader<R: Read>(reader: &mut R) -> io::Result<String> {
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 16384];
+    loop {
+        let n = reader.read(&mut buffer)?;
+        if n == 0 {
+            break;
         }
-        return;
+        hasher.update(&buffer[..n]);
     }
+    Ok(hex_string(&hasher.finalize()))
+}
 
-    for arg in args {
-        if arg == "-" {
-            let mut buffer = Vec::new();
-            if io::stdin().read_to_end(&mut buffer).is_ok() {
-                let mut hasher = Sha256::new();
-                hasher.update(&buffer);
-                let hash = hasher.finalize();
-                println!("{}  -", hex_string(&hash));
+fn parse_check_line(line: &str) -> Option<(String, String)> {
+    let hash = line.get(..64)?;
+    if !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let rest = &line[64..];
+    let name = rest
+        .strip_prefix("  ")
+        .or_else(|| rest.strip_prefix(" *"))?;
+    if name.is_empty() {
+        return None;
+    }
+    Some((hash.to_ascii_lowercase(), name.to_string()))
+}
+
+fn check_reader<R: BufRead>(reader: R, source: &str, failed: &mut bool) -> io::Result<()> {
+    let mut valid = 0usize;
+    let mut malformed = 0usize;
+    let mut unreadable = 0usize;
+
+    for line_res in reader.lines() {
+        let line = line_res?;
+        let Some((expected, name)) = parse_check_line(&line) else {
+            malformed += 1;
+            continue;
+        };
+        valid += 1;
+
+        let actual = if name == "-" {
+            match hash_reader(&mut io::stdin()) {
+                Ok(digest) => Some(digest),
+                Err(e) => {
+                    eprintln!("sha256sum: -: {}", e);
+                    None
+                }
             }
         } else {
-            match File::open(&arg) {
-                Ok(mut file) => {
-                    let mut hasher = Sha256::new();
-                    let mut buffer = [0u8; 16384];
-                    loop {
-                        match file.read(&mut buffer) {
-                            Ok(0) => break,
-                            Ok(n) => hasher.update(&buffer[..n]),
-                            Err(e) => {
-                                eprintln!("sha256sum: {}: {}", arg, e);
-                                break;
-                            }
-                        }
+            match File::open(&name) {
+                Ok(mut file) => match hash_reader(&mut file) {
+                    Ok(digest) => Some(digest),
+                    Err(e) => {
+                        eprintln!("sha256sum: {}: {}", name, e);
+                        None
                     }
-                    let hash = hasher.finalize();
-                    println!("{}  {}", hex_string(&hash), arg);
-                }
+                },
                 Err(e) => {
-                    eprintln!("sha256sum: {}: {}", arg, e);
+                    eprintln!("sha256sum: {}: {}", name, e);
+                    None
+                }
+            }
+        };
+
+        match actual {
+            Some(ref digest) if digest.eq_ignore_ascii_case(&expected) => println!("{}: OK", name),
+            None => {
+                println!("{}: FAILED open or read", name);
+                unreadable += 1;
+                *failed = true;
+            }
+            _ => {
+                println!("{}: FAILED", name);
+                *failed = true;
+            }
+        }
+    }
+
+    if valid == 0 {
+        let shown = if source == "standard input" {
+            "'standard input'".to_string()
+        } else {
+            source.to_string()
+        };
+        eprintln!("sha256sum: {}: no properly formatted checksum lines found", shown);
+        *failed = true;
+    } else if malformed > 0 {
+        eprintln!(
+            "sha256sum: WARNING: {} line{} improperly formatted",
+            malformed,
+            if malformed == 1 { " is" } else { "s are" }
+        );
+        *failed = true;
+    }
+    if unreadable > 0 {
+        eprintln!(
+            "sha256sum: WARNING: {} listed file{} could not be read",
+            unreadable,
+            if unreadable == 1 { "" } else { "s" }
+        );
+    }
+    Ok(())
+}
+
+fn main() -> io::Result<()> {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let mut check = false;
+    let mut files = Vec::new();
+    let mut end_of_opts = false;
+
+    for arg in args {
+        if !end_of_opts && arg.starts_with('-') && arg.len() > 1 {
+            match arg.as_str() {
+                "--" => end_of_opts = true,
+                "-c" | "--check" => check = true,
+                "-b" | "--binary" => {}
+                "--help" => {
+                    println!("{}", HELP);
+                    return Ok(());
+                }
+                "--version" => {
+                    println!("{}", VERSION);
+                    return Ok(());
+                }
+                _ => {
+                    eprintln!("sha256sum: unrecognized option '{}'", arg);
+                    std::process::exit(1);
+                }
+            }
+        } else {
+            files.push(arg);
+        }
+    }
+
+    let mut failed = false;
+
+    if check {
+        if files.is_empty() {
+            check_reader(BufReader::new(io::stdin()), "standard input", &mut failed)?;
+        } else {
+            for name in &files {
+                if name == "-" {
+                    check_reader(BufReader::new(io::stdin()), "standard input", &mut failed)?;
+                    continue;
+                }
+                match File::open(name) {
+                    Ok(file) => check_reader(BufReader::new(file), name, &mut failed)?,
+                    Err(e) => {
+                        eprintln!("sha256sum: {}: {}", name, e);
+                        failed = true;
+                    }
+                }
+            }
+        }
+    } else if files.is_empty() {
+        let digest = hash_reader(&mut io::stdin())?;
+        println!("{}  -", digest);
+    } else {
+        for name in &files {
+            if name == "-" {
+                match hash_reader(&mut io::stdin()) {
+                    Ok(digest) => println!("{}  -", digest),
+                    Err(e) => {
+                        eprintln!("sha256sum: -: {}", e);
+                        failed = true;
+                    }
+                }
+                continue;
+            }
+            match File::open(name) {
+                Ok(mut file) => match hash_reader(&mut file) {
+                    Ok(digest) => println!("{}  {}", digest, name),
+                    Err(e) => {
+                        eprintln!("sha256sum: {}: {}", name, e);
+                        failed = true;
+                    }
+                },
+                Err(e) => {
+                    eprintln!("sha256sum: {}: {}", name, e);
+                    failed = true;
                 }
             }
         }
     }
+
+    if failed {
+        std::process::exit(1);
+    }
+    Ok(())
 }

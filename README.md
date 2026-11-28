@@ -4,7 +4,12 @@
 
 SFC is a complete replacement for GNU Coreutils. It provides the same command-line interface and behavior, but is written in Rust for better performance and memory safety.
 
-## only nixOS and fedora is tested, try arch linux on your own risk
+## Tested on NixOS, Fedora, and Gentoo; Arch Linux is best-effort.
+
+On Gentoo, `scripts/install_gentoo.sh` installs an overlay that shadows
+`sys-apps/coreutils` and `app-shells/bash`. It deliberately leaves
+`sys-process/procps` and `sys-process/psmisc` unmasked because SFC does not
+provide `ps`, `top`, `free`, `kill`, `w`, `vmstat`, `fuser`, or `pstree`.
 
 ---
 

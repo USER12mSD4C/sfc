@@ -51,6 +51,9 @@ fn parse_args() -> Result<Options, String> {
                 println!("{}", VERSION);
                 std::process::exit(0);
             }
+            if arg.starts_with("--") {
+                return Err(format!("unrecognized option '{}'", arg));
+            }
             for c in arg.chars().skip(1) {
                 match c {
                     'c' => opts.bytes = true,
@@ -147,29 +150,49 @@ fn process<R: Read>(mut reader: R, opts: &Options) -> io::Result<Stats> {
     Ok(stats)
 }
 
+fn selected_count(opts: &Options) -> usize {
+    let mut n = 0;
+    if opts.lines { n += 1; }
+    if opts.words { n += 1; }
+    if opts.chars { n += 1; }
+    if opts.bytes { n += 1; }
+    if opts.max_line_len { n += 1; }
+    n
+}
+
 fn print_stats<W: Write>(
     w: &mut W,
     stats: &Stats,
     name: &str,
     opts: &Options,
     width: usize,
+    no_pad: bool,
 ) -> io::Result<()> {
-    let mut parts = Vec::new();
+    let mut parts: Vec<String> = Vec::new();
+    let mut first = true;
+    let push_num = |parts: &mut Vec<String>, val: usize, width: usize, first: &mut bool, no_pad: bool| {
+        if no_pad && *first {
+            parts.push(format!("{}", val));
+        } else {
+            parts.push(format!("{:>width$}", val, width = width));
+        }
+        *first = false;
+    };
 
     if opts.lines {
-        parts.push(format!("{:>width$}", stats.lines));
+        push_num(&mut parts, stats.lines, width, &mut first, no_pad);
     }
     if opts.words {
-        parts.push(format!("{:>width$}", stats.words));
+        push_num(&mut parts, stats.words, width, &mut first, no_pad);
     }
     if opts.chars {
-        parts.push(format!("{:>width$}", stats.chars));
+        push_num(&mut parts, stats.chars, width, &mut first, no_pad);
     }
     if opts.bytes {
-        parts.push(format!("{:>width$}", stats.bytes));
+        push_num(&mut parts, stats.bytes, width, &mut first, no_pad);
     }
     if opts.max_line_len {
-        parts.push(format!("{:>width$}", stats.max_line_len));
+        push_num(&mut parts, stats.max_line_len, width, &mut first, no_pad);
     }
     if !name.is_empty() {
         parts.push(name.to_string());
@@ -189,19 +212,23 @@ fn main() -> ExitCode {
     let stdout = io::stdout();
     let mut w = BufWriter::with_capacity(64 * 1024, stdout.lock());
 
-    let mut width = 7;
+    let mut width = 1usize;
     if !opts.files.is_empty() {
-        let mut total = 0;
+        let mut total: u64 = 0;
         for p in &opts.files {
             if let Ok(m) = fs::symlink_metadata(p) {
                 if m.is_file() {
-                    total += m.len();
+                    total = total.saturating_add(m.len());
                 }
             }
         }
         if total > 0 {
             width = total.to_string().len().max(1);
+        } else {
+            width = 1;
         }
+        // Ensure minimum width 7 only for the default multi-column no-file case handled elsewhere;
+        // for files, width is based on total bytes (GNU behavior).
     }
 
     let mut total_stats = Stats {
@@ -212,31 +239,33 @@ fn main() -> ExitCode {
         max_line_len: 0,
     };
     let mut had_error = false;
+    let single_file_single_count = opts.files.len() == 1 && selected_count(&opts) == 1;
 
     if opts.files.is_empty() {
         let stdin = io::stdin();
-        if let Ok(stats) = process(stdin.lock(), &opts) {
-            let max_val = stats
-                .lines
-                .max(stats.words)
-                .max(stats.bytes)
-                .max(stats.chars)
-                .max(stats.max_line_len);
-            let width = if max_val == 0 {
-                1
-            } else {
-                max_val.to_string().len()
-            };
-            let _ = print_stats(&mut w, &stats, "", &opts, width);
-        } else {
-            had_error = true;
+        match process(stdin.lock(), &opts) {
+            Ok(stats) => {
+                let no_pad = selected_count(&opts) == 1;
+                let w0 = if no_pad { 1 } else { 7 };
+                let _ = print_stats(&mut w, &stats, "", &opts, w0, no_pad);
+            }
+            Err(_) => {
+                had_error = true;
+            }
         }
     } else {
         for path in &opts.files {
             match File::open(path) {
-                Ok(f) => {
-                    if let Ok(stats) = process(f, &opts) {
-                        let _ = print_stats(&mut w, &stats, &path.to_string_lossy(), &opts, width);
+                Ok(f) => match process(f, &opts) {
+                    Ok(stats) => {
+                        let _ = print_stats(
+                            &mut w,
+                            &stats,
+                            &path.to_string_lossy(),
+                            &opts,
+                            width,
+                            single_file_single_count,
+                        );
                         total_stats.lines += stats.lines;
                         total_stats.words += stats.words;
                         total_stats.bytes += stats.bytes;
@@ -244,10 +273,12 @@ fn main() -> ExitCode {
                         if stats.max_line_len > total_stats.max_line_len {
                             total_stats.max_line_len = stats.max_line_len;
                         }
-                    } else {
+                    }
+                    Err(e) => {
+                        eprintln!("wc: {}: {}", path.display(), e);
                         had_error = true;
                     }
-                }
+                },
                 Err(e) => {
                     eprintln!("wc: {}: {}", path.display(), e);
                     had_error = true;
@@ -255,7 +286,7 @@ fn main() -> ExitCode {
             }
         }
         if opts.files.len() > 1 {
-            let _ = print_stats(&mut w, &total_stats, "total", &opts, width);
+            let _ = print_stats(&mut w, &total_stats, "total", &opts, width, false);
         }
     }
     if had_error {

@@ -1,84 +1,318 @@
 use std::env;
+use std::ffi::OsString;
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::{self, BufWriter, Read, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
-fn main() -> ExitCode {
-    let args: Vec<_> = env::args_os().collect();
-    let mut path_arg = None;
-    let mut char_mode = false;
+const HELP: &str = "\
+Usage: od [OPTION]... [FILE]...
+Dump FILEs (or standard input) in octal, decimal, hexadecimal, or ASCII.
 
-    for arg in args.iter().skip(1) {
-        let s = arg.to_string_lossy();
-        if s.starts_with('-') && s.len() > 1 {
-            if s == "-c" {
-                char_mode = true;
-            } else if s == "--help" || s == "--version" {
-                return ExitCode::from(0);
+  -A RADIX   select the address radix: n (none), o (octal), d, x
+  -N COUNT   read at most COUNT bytes
+  -t TYPE    select the output format: x1, c, o2
+  -c         same as -t c
+      --help        display this help and exit
+      --version     output version information and exit
+";
+const VERSION: &str = "od (sfc) 0.1.0\n";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AddressRadix {
+    Octal,
+    Decimal,
+    Hex,
+    None,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DumpStyle {
+    OctalWords,
+    HexBytes,
+    Chars,
+}
+
+struct Config {
+    files: Vec<OsString>,
+    style: DumpStyle,
+    radix: AddressRadix,
+    limit: Option<u64>,
+}
+
+fn radix_from_str(s: &str) -> Result<AddressRadix, String> {
+    match s {
+        "n" => Ok(AddressRadix::None),
+        "o" => Ok(AddressRadix::Octal),
+        "d" => Ok(AddressRadix::Decimal),
+        "x" => Ok(AddressRadix::Hex),
+        _ => Err(format!("od: invalid address radix '{s}'")),
+    }
+}
+
+fn style_from_str(s: &str) -> Result<DumpStyle, String> {
+    match s {
+        "o2" | "o" => Ok(DumpStyle::OctalWords),
+        "x1" | "x" => Ok(DumpStyle::HexBytes),
+        "c" => Ok(DumpStyle::Chars),
+        _ => Err(format!("od: invalid type string '{s}'")),
+    }
+}
+
+fn option_value(attached: &str, args: &[OsString], i: &mut usize) -> Result<String, String> {
+    if !attached.is_empty() {
+        return Ok(attached.to_string());
+    }
+    if *i < args.len() {
+        let value = args[*i].to_string_lossy().into_owned();
+        *i += 1;
+        Ok(value)
+    } else {
+        Err("od: option requires an argument".to_string())
+    }
+}
+
+fn parse_args(args: &[OsString]) -> Result<Config, String> {
+    let mut cfg = Config {
+        files: Vec::new(),
+        style: DumpStyle::OctalWords,
+        radix: AddressRadix::Octal,
+        limit: None,
+    };
+    let mut only_files = false;
+    let mut i = 1;
+
+    while i < args.len() {
+        let current = args[i].clone();
+        let s = current.to_string_lossy().into_owned();
+        i += 1;
+
+        if only_files {
+            cfg.files.push(current);
+        } else if s == "--" {
+            only_files = true;
+        } else if let Some(value) = s.strip_prefix("--address-radix=") {
+            cfg.radix = radix_from_str(value)?;
+        } else if let Some(value) = s.strip_prefix("--read-bytes=") {
+            cfg.limit = Some(
+                value
+                    .parse()
+                    .map_err(|_| format!("od: invalid number of bytes '{value}'"))?,
+            );
+        } else if let Some(value) = s.strip_prefix("--format=") {
+            cfg.style = style_from_str(value)?;
+        } else if s.starts_with('-') && s.len() > 1 {
+            let body = &s[1..];
+            match body.as_bytes()[0] {
+                b'A' => {
+                    let value = option_value(&body[1..], args, &mut i)?;
+                    cfg.radix = radix_from_str(&value)?;
+                }
+                b'N' => {
+                    let value = option_value(&body[1..], args, &mut i)?;
+                    cfg.limit = Some(
+                        value
+                            .parse()
+                            .map_err(|_| format!("od: invalid number of bytes '{value}'"))?,
+                    );
+                }
+                b't' => {
+                    let value = option_value(&body[1..], args, &mut i)?;
+                    cfg.style = style_from_str(&value)?;
+                }
+                b'c' => cfg.style = DumpStyle::Chars,
+                _ => {
+                    return Err(format!(
+                        "od: invalid option -- '{}'",
+                        body.chars().next().unwrap()
+                    ));
+                }
             }
         } else {
-            path_arg = Some(arg.clone());
+            cfg.files.push(current);
         }
     }
 
-    let reader: Box<dyn Read> = if let Some(p) = path_arg {
-        match File::open(Path::new(&p)) {
-            Ok(f) => Box::new(f),
-            Err(e) => {
-                eprintln!("od: {}: {}", p.to_string_lossy(), e);
-                return ExitCode::from(1);
+    Ok(cfg)
+}
+
+fn format_offset(offset: u64, radix: AddressRadix) -> String {
+    match radix {
+        AddressRadix::Octal => format!("{offset:07o}"),
+        AddressRadix::Decimal => format!("{offset:07}"),
+        AddressRadix::Hex => format!("{offset:06x}"),
+        AddressRadix::None => String::new(),
+    }
+}
+
+fn emit_line(
+    out: &mut impl Write,
+    offset: u64,
+    line: &[u8],
+    style: DumpStyle,
+    radix: AddressRadix,
+) {
+    if radix != AddressRadix::None {
+        let _ = write!(out, "{}", format_offset(offset, radix));
+    }
+
+    match style {
+        DumpStyle::OctalWords => {
+            let mut i = 0;
+            while i < line.len() {
+                let b0 = line[i];
+                let b1 = if i + 1 < line.len() { line[i + 1] } else { 0 };
+                let word = u16::from_ne_bytes([b0, b1]);
+                let _ = write!(out, " {word:06o}");
+                i += 2;
             }
         }
-    } else {
-        Box::new(io::stdin())
+        DumpStyle::HexBytes => {
+            for &b in line {
+                let _ = write!(out, " {b:02x}");
+            }
+        }
+        DumpStyle::Chars => {
+            for &b in line {
+                // Each character occupies a four-column field, as in GNU od.
+                match b {
+                    b'\\' => {
+                        let _ = write!(out, "  \\\\");
+                    }
+                    b'\n' => {
+                        let _ = write!(out, "  \\n");
+                    }
+                    b'\r' => {
+                        let _ = write!(out, "  \\r");
+                    }
+                    b'\t' => {
+                        let _ = write!(out, "  \\t");
+                    }
+                    0x20..=0x7e => {
+                        let _ = write!(out, "   {}", b as char);
+                    }
+                    _ => {
+                        let _ = write!(out, " {b:03o}");
+                    }
+                }
+            }
+        }
+    }
+    let _ = writeln!(out);
+}
+
+fn main() -> ExitCode {
+    // Restore the default SIGPIPE disposition: Rust ignores it, which turns a
+    // write into a closed pipe into an EPIPE panic (fatal with panic=abort).
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
+
+    let args: Vec<OsString> = env::args_os().collect();
+    if args
+        .iter()
+        .skip(1)
+        .any(|a| a.to_string_lossy() == "--help")
+    {
+        print!("{HELP}");
+        return ExitCode::SUCCESS;
+    }
+    if args
+        .iter()
+        .skip(1)
+        .any(|a| a.to_string_lossy() == "--version")
+    {
+        print!("{VERSION}");
+        return ExitCode::SUCCESS;
+    }
+
+    let cfg = match parse_args(&args) {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(1);
+        }
     };
 
-    let mut reader = reader;
-    let mut buffer = [0u8; 16];
-    let mut address = 0;
+    let stdout = io::stdout();
+    let mut out = BufWriter::new(stdout.lock());
+    let mut pending: Vec<u8> = Vec::with_capacity(16);
+    let mut offset: u64 = 0;
+    let mut failed = false;
 
-    loop {
-        let n = match reader.read(&mut buffer) {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(e) => {
-                eprintln!("od: read error: {}", e);
-                return ExitCode::from(1);
+    let no_files = cfg.files.is_empty();
+    let files: Vec<OsString> = if no_files {
+        vec![OsString::from("-")]
+    } else {
+        cfg.files.clone()
+    };
+
+    for file in &files {
+        if let Some(limit) = cfg.limit {
+            if offset >= limit {
+                break;
+            }
+        }
+
+        let mut reader: Box<dyn Read> = if file.to_string_lossy() == "-" {
+            Box::new(io::stdin())
+        } else {
+            match File::open(Path::new(file)) {
+                Ok(f) => Box::new(f),
+                Err(e) => {
+                    eprintln!("od: {}: {e}", Path::new(file).display());
+                    failed = true;
+                    continue;
+                }
             }
         };
 
-        print!("{:07o}", address);
-
-        if char_mode {
-            for i in 0..n {
-                let b = buffer[i];
-                match b {
-                    b'\\' => print!("  \\\\"),
-                    b'\n' => print!("  \\n"),
-                    b'\r' => print!("  \\r"),
-                    b'\t' => print!("  \\t"),
-                    0x00..=0x07 | 0x0e..=0x1f | 0x7f => print!(" {:03o}", b),
-                    _ => print!("   {}", b as char),
+        let mut chunk = [0u8; 8192];
+        loop {
+            let max = match cfg.limit {
+                Some(limit) => (limit - offset).min(usize::MAX as u64) as usize,
+                None => chunk.len(),
+            };
+            if max == 0 {
+                break;
+            }
+            let want = chunk.len().min(max);
+            match reader.read(&mut chunk[..want]) {
+                Ok(0) => break,
+                Ok(n) => {
+                    pending.extend_from_slice(&chunk[..n]);
+                    while pending.len() >= 16 {
+                        let mut line = [0u8; 16];
+                        line.copy_from_slice(&pending[..16]);
+                        pending.drain(..16);
+                        emit_line(&mut out, offset, &line, cfg.style, cfg.radix);
+                        offset += 16;
+                    }
+                }
+                Err(e) => {
+                    eprintln!("od: read error: {e}");
+                    failed = true;
+                    break;
                 }
             }
-            println!();
-        } else {
-            let mut i = 0;
-            while i < n {
-                let b0 = buffer[i];
-                let b1 = if i + 1 < n { buffer[i + 1] } else { 0 };
-                let word = u16::from_ne_bytes([b0, b1]);
-                print!(" {:06o}", word);
-                i += 2;
-            }
-            println!();
         }
-        address += n;
     }
 
-    if address > 0 {
-        println!("{:07o}", address);
+    if !pending.is_empty() {
+        let mut line = [0u8; 16];
+        line[..pending.len()].copy_from_slice(&pending);
+        emit_line(&mut out, offset, &line[..pending.len()], cfg.style, cfg.radix);
+        offset += pending.len() as u64;
     }
-    ExitCode::from(0)
+
+    if cfg.radix != AddressRadix::None {
+        let _ = writeln!(out, "{}", format_offset(offset, cfg.radix));
+    }
+    let _ = out.flush();
+
+    if failed {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    }
 }

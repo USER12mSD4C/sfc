@@ -1,19 +1,140 @@
 use std::env;
-use std::path::Path;
+use std::ffi::OsString;
 use std::process::ExitCode;
 
+const HELP: &str = "\
+Usage: basename NAME [SUFFIX]
+  or:  basename OPTION... NAME...
+Print NAME with any leading directory components removed.
+If SUFFIX is supplied, also remove it.
+
+  -a, --multiple        support multiple arguments and treat each as a NAME
+  -s, --suffix=SUFFIX   remove SUFFIX (implies -a when multiple NAMEs follow)
+      --help        display this help and exit
+      --version     output version information and exit
+";
+const VERSION: &str = "basename (sfc) 0.1.0\n";
+
+fn base_name(path: &str) -> &str {
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return if path.starts_with('/') { "/" } else { "" };
+    }
+    trimmed.rsplit('/').next().unwrap_or(trimmed)
+}
+
+fn remove_suffix<'a>(name: &'a str, suffix: &str) -> &'a str {
+    if suffix.is_empty() {
+        name
+    } else if name == suffix {
+        ""
+    } else if name.ends_with(suffix) {
+        &name[..name.len() - suffix.len()]
+    } else {
+        name
+    }
+}
+
+fn take_value(attached: &str, args: &[OsString], i: &mut usize) -> Option<String> {
+    if !attached.is_empty() {
+        return Some(attached.to_string());
+    }
+    if *i < args.len() {
+        let value = args[*i].to_string_lossy().into_owned();
+        *i += 1;
+        Some(value)
+    } else {
+        None
+    }
+}
+
 fn main() -> ExitCode {
-    let args: Vec<_> = env::args_os().collect();
-    if args.len() < 2 {
+    let args: Vec<OsString> = env::args_os().collect();
+    if args
+        .iter()
+        .skip(1)
+        .any(|a| a.to_string_lossy() == "--help")
+    {
+        print!("{HELP}");
+        return ExitCode::SUCCESS;
+    }
+    if args
+        .iter()
+        .skip(1)
+        .any(|a| a.to_string_lossy() == "--version")
+    {
+        print!("{VERSION}");
+        return ExitCode::SUCCESS;
+    }
+
+    let mut suffix: Option<String> = None;
+    let mut multiple = false;
+    let mut operands: Vec<OsString> = Vec::new();
+    let mut only_operands = false;
+    let mut i = 1;
+
+    while i < args.len() {
+        let current = args[i].clone();
+        let s = current.to_string_lossy().into_owned();
+        i += 1;
+
+        if only_operands {
+            operands.push(current);
+        } else if s == "--" {
+            only_operands = true;
+        } else if s == "-a" || s == "--multiple" {
+            multiple = true;
+        } else if let Some(value) = s.strip_prefix("--suffix=") {
+            suffix = Some(value.to_string());
+        } else if s == "--suffix" || s == "-s" {
+            match take_value("", &args, &mut i) {
+                Some(value) => suffix = Some(value),
+                None => {
+                    eprintln!("basename: option '{s}' requires an argument");
+                    return ExitCode::from(1);
+                }
+            }
+        } else if let Some(value) = s.strip_prefix("-s") {
+            if !value.is_empty() {
+                suffix = Some(value.to_string());
+            }
+        } else if s.starts_with('-') && s.len() > 1 {
+            eprintln!("basename: invalid option: {s}");
+            return ExitCode::from(1);
+        } else {
+            operands.push(current);
+        }
+    }
+
+    if operands.is_empty() {
         eprintln!("basename: missing operand");
         return ExitCode::from(1);
     }
-    let path = Path::new(&args[1]);
-    println!(
-        "{}",
-        path.file_name()
-            .map(|n| n.to_string_lossy())
-            .unwrap_or_default()
-    );
-    ExitCode::from(0)
+
+    // GNU treats -s/--suffix as implying --multiple when several NAMEs follow.
+    let multiple = multiple || (suffix.is_some() && operands.len() > 1);
+
+    if multiple {
+        let suffix = suffix.unwrap_or_default();
+        for operand in &operands {
+            let name = operand.to_string_lossy();
+            println!("{}", remove_suffix(base_name(&name), &suffix));
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    if operands.len() > 2 {
+        eprintln!(
+            "basename: extra operand '{}'",
+            operands[2].to_string_lossy()
+        );
+        return ExitCode::from(1);
+    }
+
+    let name = operands[0].to_string_lossy();
+    let suffix = suffix
+        .or_else(|| operands.get(1).map(|s| s.to_string_lossy().into_owned()))
+        .unwrap_or_default();
+    println!("{}", remove_suffix(base_name(&name), &suffix));
+    ExitCode::SUCCESS
 }

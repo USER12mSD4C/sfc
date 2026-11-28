@@ -35,11 +35,19 @@ for bin in *; do
     fi
 done
 
-./rm -f /usr/bin/dir /usr/bin/vdir /usr/bin/mk /usr/bin/whoami /bin/sh
+./rm -f /usr/bin/dir /usr/bin/vdir /usr/bin/mk /usr/bin/whoami /bin/sh /bin/bash \
+      /usr/bin/true /usr/bin/false /usr/bin/echo /usr/bin/printf /usr/bin/pwd /usr/bin/test '/usr/bin/['
 ./ln -s ls /usr/bin/dir
 ./ln -s ls /usr/bin/vdir
 ./ln -s touch /usr/bin/mk
 ./ln -s id /usr/bin/whoami
+
+# Applets dispatched by sfsh through argv[0].
+for applet in true false echo printf pwd test '['; do
+    ./ln -s /usr/bin/sfsh "/usr/bin/$applet"
+done
+
 ./ln -s /usr/bin/sfsh /bin/sh
+./ln -s /usr/bin/sfsh /bin/bash
 
 echo "Installation complete."

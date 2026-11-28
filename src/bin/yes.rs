@@ -1,10 +1,33 @@
 use std::env;
 use std::io::{self, Write};
 
+const VERSION: &str = "yes (sfc coreutils) 0.1.0";
+const HELP: &str = "Usage: yes [STRING]...\n  or:  yes OPTION\n\
+Repeatedly output a line with all specified STRING(s), or 'y'.\n\
+\n\
+      --help     display this help and exit\n\
+      --version  output version information and exit";
+
 fn main() {
     let args: Vec<_> = env::args_os().collect();
-    let string_to_print = if args.len() > 1 {
-        let mut s = args[1].to_string_lossy().into_owned();
+    let mut index = 1;
+    if let Some(first) = args.get(index) {
+        match first.to_string_lossy().as_ref() {
+            "--help" => {
+                println!("{}", HELP);
+                return;
+            }
+            "--version" => {
+                println!("{}", VERSION);
+                return;
+            }
+            "--" => index += 1,
+            _ => {}
+        }
+    }
+
+    let string_to_print = if let Some(arg) = args.get(index) {
+        let mut s = arg.to_string_lossy().into_owned();
         s.push('\n');
         s
     } else {
