@@ -12,6 +12,7 @@ and output each piece's byte size to standard output.\n\
   -f, --prefix=PREFIX         use PREFIX instead of 'xx'\n\
   -n, --digits=DIGITS         use DIGITS instead of 2\n\
   -s, --silent                do not print sizes of files\n\
+  -k, --keep-files            do not remove output files on errors\n\
   -z, --elide-empty-files     remove empty output files\n\
       --help     display this help and exit\n\
       --version  output version information and exit";
@@ -21,6 +22,7 @@ struct Options {
     format: String,
     silent: bool,
     elide_empty: bool,
+    keep_files: bool,
     file: PathBuf,
     patterns: Vec<String>,
 }
@@ -31,6 +33,7 @@ fn parse_args() -> Result<Options, String> {
     let mut digits = 2usize;
     let mut silent = false;
     let mut elide_empty = false;
+    let mut keep_files = false;
     let mut positional: Vec<String> = Vec::new();
     let mut args = env::args_os().skip(1).peekable();
     while let Some(arg_os) = args.next() {
@@ -41,6 +44,7 @@ fn parse_args() -> Result<Options, String> {
                 "--help" => { println!("{}", HELP); std::process::exit(0); }
                 "--version" => { println!("{}", VERSION); std::process::exit(0); }
                 "-s" | "--silent" => { silent = true; continue; }
+                "-k" | "--keep-files" => { keep_files = true; continue; }
                 "-z" | "--elide-empty-files" => { elide_empty = true; continue; }
                 _ => {}
             }
@@ -68,7 +72,7 @@ fn parse_args() -> Result<Options, String> {
     if positional.len() < 2 { return Err("missing pattern".to_string()); }
     let file = PathBuf::from(&positional[0]);
     let fmt = format.unwrap_or_else(|| format!("%0{}d", digits));
-    Ok(Options { prefix, format: fmt, silent, elide_empty, file, patterns: positional[1..].to_vec() })
+    Ok(Options { prefix, format: fmt, silent, elide_empty, keep_files, file, patterns: positional[1..].to_vec() })
 }
 
 #[derive(Clone)]
@@ -369,7 +373,9 @@ fn main() {
         start = end;
     }
     if let Some(msg) = error {
-        for name in &created { let _ = std::fs::remove_file(name); }
+        if !opts.keep_files {
+            for name in &created { let _ = std::fs::remove_file(name); }
+        }
         eprintln!("csplit: {}", msg);
         let _ = stdout.flush();
         std::process::exit(1);

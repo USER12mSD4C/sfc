@@ -397,7 +397,7 @@ fn offset_string(tm: &libc::tm, colons: usize) -> String {
 }
 
 /// Replace the GNU-only conversions that glibc's strftime does not handle.
-fn expand_format(fmt: &str, tm: &libc::tm, nanos: u32) -> Vec<u8> {
+fn expand_format(fmt: &str, tm: &libc::tm, nanos: u32, secs: i64) -> Vec<u8> {
     let bytes = fmt.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -455,6 +455,12 @@ fn expand_format(fmt: &str, tm: &libc::tm, nanos: u32) -> Vec<u8> {
             b'z' if colons > 0 => {
                 out.extend_from_slice(offset_string(tm, colons).as_bytes());
             }
+            // GNU date's %s is the absolute Unix timestamp; glibc strftime
+            // recomputes it from tm fields in local time, which shifts it by
+            // the timezone offset when -u was used.
+            b's' => {
+                out.extend_from_slice(secs.to_string().as_bytes());
+            }
             _ => out.extend_from_slice(&bytes[start..i]),
         }
     }
@@ -463,7 +469,7 @@ fn expand_format(fmt: &str, tm: &libc::tm, nanos: u32) -> Vec<u8> {
 
 fn format_time(fmt: &str, dt: DateTime, utc: bool) -> io::Result<Vec<u8>> {
     let tm = to_tm(dt, utc);
-    let expanded = expand_format(fmt, &tm, dt.nanos);
+    let expanded = expand_format(fmt, &tm, dt.nanos, dt.secs);
     let c_fmt = CString::new(expanded)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "format contains a NUL byte"))?;
 
