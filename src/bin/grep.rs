@@ -38,6 +38,9 @@ Search for PATTERNS in each FILE.\n\
   -Z, --null                output a NUL after file names\n\
   -I                        ignore binary files\n\
   -a, --text                process binary files as text\n\
+  -T                        treat binary files as text\n\
+      --binary-files=TYPE   assume binary files are TYPE;\n\
+                            TYPE is 'binary', 'text', or 'without-match'\n\
       --help                display this help and exit\n\
       --version             output version information and exit\n";
 
@@ -46,6 +49,13 @@ enum Kind {
     Bre,
     Ere,
     Fixed,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum BinaryMode {
+    Binary,
+    Text,
+    WithoutMatch,
 }
 
 struct Options {
@@ -60,8 +70,7 @@ struct Options {
     quiet: bool,
     max_count: Option<usize>,
     null_filename: bool,
-    binary_as_text: bool,
-    ignore_binary: bool,
+    binary_mode: BinaryMode,
     line_number: bool,
     byte_offset: bool,
     only_matching: bool,
@@ -93,8 +102,7 @@ impl Default for Options {
             quiet: false,
             max_count: None,
             null_filename: false,
-            binary_as_text: false,
-            ignore_binary: false,
+            binary_mode: BinaryMode::Binary,
             line_number: false,
             byte_offset: false,
             only_matching: false,
@@ -118,6 +126,15 @@ fn usage(msg: &str) -> ! {
     eprintln!("grep: {msg}");
     eprintln!("Try 'grep --help' for more information.");
     std::process::exit(2);
+}
+
+fn parse_binary_mode(v: &str) -> BinaryMode {
+    match v {
+        "binary" => BinaryMode::Binary,
+        "text" => BinaryMode::Text,
+        "without-match" => BinaryMode::WithoutMatch,
+        _ => usage(&format!("invalid argument '{v}' for '--binary-files'")),
+    }
 }
 
 fn parse_args() -> Options {
@@ -170,11 +187,9 @@ fn parse_args() -> Options {
                 o.max_count = Some(v.parse().unwrap_or_else(|_| usage("invalid max count")));
             }
             "-Z" | "--null" => o.null_filename = true,
-            "-I" => {
-                o.ignore_binary = true;
-                o.binary_as_text = false;
-            }
-            "-a" | "--text" => o.binary_as_text = true,
+            "-I" => o.binary_mode = BinaryMode::WithoutMatch,
+            "-a" | "--text" => o.binary_mode = BinaryMode::Text,
+            "-T" => o.binary_mode = BinaryMode::Text,
             "-n" | "--line-number" => o.line_number = true,
             "-b" | "--byte-offset" => o.byte_offset = true,
             "-o" | "--only-matching" => o.only_matching = true,
@@ -204,6 +219,14 @@ fn parse_args() -> Options {
             "--exclude" => o.excludes.push(val!()),
             "--exclude-dir" => o.exclude_dirs.push(val!()),
             "--color" | "--color=auto" | "--colour" => {}
+            "--binary-files" => {
+                let v = val!();
+                o.binary_mode = parse_binary_mode(&v);
+            }
+            _ if a.starts_with("--binary-files=") => {
+                let v = &a[15..];
+                o.binary_mode = parse_binary_mode(v);
+            }
             _ if a.starts_with("--regexp=") => o.patterns.push(a[9..].to_string()),
             _ if a.starts_with("--file=") => o.pattern_files.push(PathBuf::from(&a[7..])),
             _ if a.starts_with("--include=") => o.includes.push(a[10..].to_string()),
@@ -236,14 +259,8 @@ fn parse_args() -> Options {
                             break;
                         }
                         'Z' => o.null_filename = true,
-                        'I' => {
-                            o.ignore_binary = true;
-                            o.binary_as_text = false;
-                        }
-                        'a' => {
-                            o.binary_as_text = true;
-                            o.ignore_binary = false;
-                        }
+                        'I' => o.binary_mode = BinaryMode::WithoutMatch,
+                        'a' | 'T' => o.binary_mode = BinaryMode::Text,
                         'n' => o.line_number = true,
                         'b' => o.byte_offset = true,
                         'o' => o.only_matching = true,
@@ -670,8 +687,8 @@ fn main() -> ExitCode {
             eprintln!("grep: {e}");
             return ExitCode::from(2);
         }
-        let binary = !opts.null_data && is_binary(&data) && !opts.binary_as_text;
-        if binary && opts.ignore_binary {
+        let binary = !opts.null_data && is_binary(&data) && opts.binary_mode != BinaryMode::Text;
+        if binary && opts.binary_mode == BinaryMode::WithoutMatch {
             return ExitCode::from(1);
         }
         let hits = match scan(Cursor::new(&data), &matcher, if opts.null_data { 0 } else { b'\n' }) {
@@ -708,10 +725,7 @@ fn main() -> ExitCode {
                 }
             };
             let name = path.to_string_lossy().into_owned();
-            let binary = !opts.null_data && is_binary(&data) && !opts.binary_as_text;
-            if binary && opts.ignore_binary {
-                continue;
-            }
+            let binary = !opts.null_data && is_binary(&data) && opts.binary_mode != BinaryMode::Text;
             let hits = match scan(Cursor::new(&data), &matcher, if opts.null_data { 0 } else { b'\n' }) {
                 Ok(h) => h,
                 Err(e) => {
@@ -721,6 +735,17 @@ fn main() -> ExitCode {
                 }
             };
             let matched = !hits.iter().all(|h| h.ranges.is_empty());
+            if binary && opts.binary_mode == BinaryMode::WithoutMatch {
+                if opts.files_without {
+                    if opts.null_filename {
+                        out.write_all(name.as_bytes()).ok();
+                        out.write_all(&[0]).ok();
+                    } else {
+                        writeln!(out, "{name}").ok();
+                    }
+                }
+                continue;
+            }
             any |= matched;
             if opts.quiet && any {
                 return ExitCode::SUCCESS;

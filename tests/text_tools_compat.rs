@@ -414,6 +414,74 @@ fn awk_printf_zero_padding_and_match_operators() {
 }
 
 #[test]
+fn awk_ofmt_system_exit_and_array_operations() {
+    assert_eq!(
+        out(&run(
+            "awk",
+            &["BEGIN{print sqrt(9), exp(0), log(1), atan2(0,-1)}"],
+            b"",
+            None
+        )),
+        "3 1 0 3.14159\n"
+    );
+    assert_eq!(
+        out(&run("awk", &["BEGIN{print system(\"exit 3\")}"], b"", None)),
+        "3\n"
+    );
+    assert_eq!(
+        out(&run(
+            "awk",
+            &["BEGIN{a[1]=1;a[2]=2; print length(a)}"],
+            b"",
+            None
+        )),
+        "2\n"
+    );
+    assert_eq!(
+        out(&run(
+            "awk",
+            &["BEGIN{a[1]=1; delete a; print (1 in a)}"],
+            b"",
+            None
+        )),
+        "0\n"
+    );
+}
+
+#[test]
+fn sed_quit_status_and_null_data_delimiter() {
+    let dir = tmp("sed-q");
+    fs::write(dir.join("a"), "alpha 1\nalpha 2\nbeta 3\n").unwrap();
+    let quit = run("sed", &["2q5", "a"], b"", Some(&dir));
+    assert_eq!(quit.status.code(), Some(5));
+    assert_eq!(String::from_utf8_lossy(&quit.stdout), "alpha 1\nalpha 2\n");
+
+    let null = run("sed", &["-z", "s/\\n/-/g"], b"alpha 1\nalpha 2\n", None);
+    assert_eq!(String::from_utf8_lossy(&null.stdout), "alpha 1-alpha 2-");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn grep_binary_files_modes() {
+    let dir = tmp("grep-binary-mode");
+    fs::write(dir.join("bin"), b"foo\0bar\nfoo\n").unwrap();
+
+    let without = run(
+        "grep",
+        &["--binary-files=without-match", "foo", "bin"],
+        b"",
+        Some(&dir),
+    );
+    assert_eq!(without.status.code(), Some(1));
+    assert!(without.stdout.is_empty());
+
+    let text = run("grep", &["-T", "foo", "bin"], b"", Some(&dir));
+    assert_eq!(String::from_utf8_lossy(&text.stdout), "foo\0bar\nfoo\n");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn find_printf_directives_and_samefile() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -432,6 +500,61 @@ fn find_printf_directives_and_samefile() {
 
     let same = run("find", &[".", "-samefile", "a", "-print"], b"", Some(&dir));
     assert_eq!(sorted(&String::from_utf8_lossy(&same.stdout)), vec!["./a"]);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn find_round4_printf_and_time_predicates() {
+    use std::os::unix::fs::MetadataExt;
+
+    let dir = tmp("find-round4");
+    fs::write(dir.join("a"), "abc\n").unwrap();
+    std::os::unix::fs::symlink("a", dir.join("link")).unwrap();
+    let meta = fs::metadata(dir.join("a")).unwrap();
+
+    let formatted = run(
+        "find",
+        &[".", "-maxdepth", "1", "-printf", "%D|%i|%n|%u|%g|%k|%b|%l\n"],
+        b"",
+        Some(&dir),
+    );
+    let lines = sorted(&String::from_utf8_lossy(&formatted.stdout));
+    let a_line = lines
+        .iter()
+        .find(|l| l.split('|').nth(1) == Some(meta.ino().to_string().as_str()))
+        .unwrap();
+    let fields: Vec<&str> = a_line.split('|').collect();
+    assert_eq!(fields[0], meta.dev().to_string());
+    assert_eq!(fields[2], meta.nlink().to_string());
+    assert_eq!(fields[5], (meta.blocks() / 2).to_string());
+    assert_eq!(fields[6], meta.blocks().to_string());
+    assert_eq!(fields[7], "");
+    assert!(lines.iter().any(|l| l.ends_with("|a")));
+
+    let times = run("find", &[".", "-name", "a", "-printf", "%T@ %A@ %C@\n"], b"", Some(&dir));
+    let tline = String::from_utf8_lossy(&times.stdout).trim().to_string();
+    let stamp = tline.split_whitespace().next().unwrap();
+    let secs: f64 = stamp.parse().unwrap();
+    let expected = meta
+        .modified()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64();
+    assert!((secs - expected).abs() < 1.0);
+    assert_eq!(stamp.split('.').nth(1).unwrap().len(), 10);
+
+    let target_types = run(
+        "find",
+        &[".", "-maxdepth", "1", "-printf", "%y %Y %f\n"],
+        b"",
+        Some(&dir),
+    );
+    assert!(String::from_utf8_lossy(&target_types.stdout).contains("l f link"));
+
+    let ctime = run("find", &[".", "-newerct", "1 hour ago", "-print"], b"", Some(&dir));
+    assert!(sorted(&String::from_utf8_lossy(&ctime.stdout)).contains(&"./a".to_string()));
 
     let _ = fs::remove_dir_all(&dir);
 }
