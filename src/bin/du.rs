@@ -255,7 +255,7 @@ fn main() -> ExitCode {
             println!("Usage: du [OPTION]... [FILE]...\n  -a, --all\n  -s, --summarize\n  -h, --human-readable\n  -d, --max-depth=N\n  -x, --one-file-system\n      --help     display this help and exit\n      --version  output version information and exit");
             return ExitCode::SUCCESS;
         } else if s == "--version" {
-            println!("du (sfc coreutils) 0.1.0");
+            println!("du (sfc coreutils) 1.6.0");
             return ExitCode::SUCCESS;
         } else if s == "--all" {
             opts.all = true;

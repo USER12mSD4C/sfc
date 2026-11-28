@@ -4,7 +4,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::time::UNIX_EPOCH;
 
-const VERSION: &str = "date (sfc coreutils) 0.1.0";
+const VERSION: &str = "date (sfc coreutils) 1.6.0";
 const HELP: &str = "Usage: date [OPTION]... [+FORMAT]\n\
   or:  date [-u|--utc|--universal] [MMDDhhmm[[CC]YY][.ss]]\n\
 Display the current time in the given FORMAT, or set the system date.\n\

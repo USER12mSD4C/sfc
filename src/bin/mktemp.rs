@@ -24,7 +24,7 @@ fn get_random_string(len: usize) -> String {
         .collect()
 }
 
-const VERSION: &str = "mktemp (sfc coreutils) 0.1.0";
+const VERSION: &str = "mktemp (sfc coreutils) 1.6.0";
 const HELP: &str = "Usage: mktemp [OPTION]... [TEMPLATE]\nCreate a temporary file or directory, safely, and print its name.\n\n  -d, --directory     create a directory, not a file\n  -u, --dry-run       do not create anything; merely print a name\n  -q, --quiet         suppress diagnostics about file/dir-creation failure\n  -p DIR, --tmpdir[=DIR]  interpret TEMPLATE relative to DIR\n  -t                  interpret TEMPLATE as a single file name component\n      --suffix=SUFF   append SUFF to TEMPLATE; SUFF must not contain a slash\n      --help     display this help and exit\n      --version  output version information and exit";
 
 fn count_trailing_x(s: &str) -> usize {

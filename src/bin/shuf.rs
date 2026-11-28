@@ -49,7 +49,7 @@ fn parse_args() -> Result<Options, String> {
             print!("Usage: shuf [OPTION]... [FILE]\n");
             std::process::exit(0);
         } else if arg == "--version" {
-            println!("shuf (sfc coreutils) 0.1.0");
+            println!("shuf (sfc coreutils) 1.6.0");
             std::process::exit(0);
         } else if arg.starts_with("--") {
             return Err(format!("unrecognized option '{}'", arg));

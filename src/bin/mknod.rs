@@ -34,7 +34,7 @@ fn main() -> ExitCode {
                     return ExitCode::from(0);
                 }
                 "--version" => {
-                    println!("mknod (sfc coreutils) 0.1.0");
+                    println!("mknod (sfc coreutils) 1.6.0");
                     return ExitCode::from(0);
                 }
                 "-m" | "--mode" => {

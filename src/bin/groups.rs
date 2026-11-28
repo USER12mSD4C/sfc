@@ -1,7 +1,7 @@
 use std::env;
 use std::ffi::{CStr, CString};
 
-const VERSION: &str = "groups (sfc coreutils) 0.1.0";
+const VERSION: &str = "groups (sfc coreutils) 1.6.0";
 const HELP: &str = "Usage: groups [OPTION]... [USERNAME]...\n\
 Print group memberships for each USERNAME or, if no USERNAME is specified, for\n\
 the current process (which may differ if the groups database has changed).\n\

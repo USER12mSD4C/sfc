@@ -6,7 +6,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 use std::process::ExitCode;
 
-const VERSION: &str = "chmod (sfc coreutils) 0.1.0";
+const VERSION: &str = "chmod (sfc coreutils) 1.6.0";
 const HELP: &str = "Usage: chmod [OPTION]... MODE[,MODE]... FILE...\n\
        or:  chmod [OPTION]... OCTAL-MODE FILE...\n\
        or:  chmod [OPTION]... --reference=RFILE FILE...\n\

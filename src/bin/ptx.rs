@@ -4,7 +4,7 @@ use std::io::{self, BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-const VERSION: &str = "ptx (sfc coreutils) 0.1.0";
+const VERSION: &str = "ptx (sfc coreutils) 1.6.0";
 const HELP: &str = "Usage: ptx [OPTION]... [FILE]...\n\
 Produce a permuted index of the words on each input line.\n\
 \n\

@@ -1,7 +1,7 @@
 use std::env;
 use std::process::{Command, ExitCode};
 
-const VERSION: &str = "runcon (sfc coreutils) 0.1.0";
+const VERSION: &str = "runcon (sfc coreutils) 1.6.0";
 const HELP: &str = "Usage: runcon [CONTEXT] COMMAND [ARG]...\n\
 Run COMMAND in the given SELinux context.\n\
 \n\

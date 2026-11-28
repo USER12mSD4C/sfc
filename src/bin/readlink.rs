@@ -19,7 +19,7 @@ Print the value of a symbolic link or canonical file name.
       --help        display this help and exit
       --version     output version information and exit
 ";
-const VERSION: &str = "readlink (sfc) 0.1.0\n";
+const VERSION: &str = "readlink (sfc) 1.6.0\n";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {

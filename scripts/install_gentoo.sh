@@ -73,7 +73,7 @@ write(
 )
 
 write(
-    os.path.join(overlay, "sys-apps", "sfc", "sfc-0.1.0.ebuild"),
+    os.path.join(overlay, "sys-apps", "sfc", "sfc-1.6.0.ebuild"),
     '''EAPI=8
 DESCRIPTION="SFC coreutils and sfsh"
 HOMEPAGE="https://github.com/user12msd4c/sfc"
@@ -128,7 +128,7 @@ LICENSE="MIT"
 SLOT="0"
 KEYWORDS="~amd64"
 IUSE="+acl +caps +gmp +hostname +kill +nls +openssl +selinux +split-usr +static +test +verify-sig +xattr"
-RDEPEND=">=sys-apps/sfc-0.1.0"
+RDEPEND=">=sys-apps/sfc-1.6.0"
 S="${WORKDIR}"
 
 src_install() {
@@ -146,7 +146,7 @@ LICENSE="MIT"
 SLOT="0"
 KEYWORDS="~amd64"
 IUSE="+net +nls +readline +plugins +pgo +mem-scramble +verify-sig"
-RDEPEND=">=sys-apps/sfc-0.1.0"
+RDEPEND=">=sys-apps/sfc-1.6.0"
 S="${WORKDIR}"
 
 src_install() {
@@ -178,7 +178,7 @@ write_portage(
 PY
 
 cd "$OVERLAY"
-ebuild sys-apps/sfc/sfc-0.1.0.ebuild manifest
+ebuild sys-apps/sfc/sfc-1.6.0.ebuild manifest
 ebuild sys-apps/coreutils/coreutils-9999.ebuild manifest
 ebuild app-shells/bash/bash-9999.ebuild manifest
 

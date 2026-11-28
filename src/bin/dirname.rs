@@ -49,7 +49,7 @@ fn main() {
                     return;
                 }
                 "--version" => {
-                    println!("dirname (sfc) 0.1.0");
+                    println!("dirname (sfc) 1.6.0");
                     return;
                 }
                 "--zero" | "-z" => zero = true,

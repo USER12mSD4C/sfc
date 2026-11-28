@@ -1,7 +1,7 @@
 use std::env;
 use std::io::{self, Write};
 
-const VERSION: &str = "yes (sfc coreutils) 0.1.0";
+const VERSION: &str = "yes (sfc coreutils) 1.6.0";
 const HELP: &str = "Usage: yes [STRING]...\n  or:  yes OPTION\n\
 Repeatedly output a line with all specified STRING(s), or 'y'.\n\
 \n\

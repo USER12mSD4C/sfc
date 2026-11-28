@@ -20,7 +20,7 @@ fn main() -> io::Result<()> {
             return Ok(());
         }
         if arg == "--version" {
-            println!("uname (sfc coreutils) 0.1.0");
+            println!("uname (sfc coreutils) 1.6.0");
             return Ok(());
         }
         if arg.starts_with('-') && arg.len() > 1 {

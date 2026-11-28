@@ -34,7 +34,7 @@ fn main() -> ExitCode {
                     return ExitCode::from(0);
                 }
                 "--version" => {
-                    println!("mkfifo (sfc coreutils) 0.1.0");
+                    println!("mkfifo (sfc coreutils) 1.6.0");
                     return ExitCode::from(0);
                 }
                 "--mode" => {

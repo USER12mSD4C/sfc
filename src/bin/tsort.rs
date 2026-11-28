@@ -3,7 +3,7 @@ use std::env;
 use std::fs;
 use std::io::{self, Read, Write};
 
-const VERSION: &str = "tsort (sfc coreutils) 0.1.0";
+const VERSION: &str = "tsort (sfc coreutils) 1.6.0";
 const HELP: &str = "Usage: tsort [OPTION] [FILE]\n\
 Write totally ordered list consistent with the partial ordering in FILE.\n\
 \n\

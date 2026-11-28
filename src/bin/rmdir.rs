@@ -5,7 +5,7 @@ use std::io;
 use std::path::Path;
 use std::process::ExitCode;
 
-const VERSION: &str = "rmdir (sfc coreutils) 0.1.0";
+const VERSION: &str = "rmdir (sfc coreutils) 1.6.0";
 const HELP: &str = "Usage: rmdir [OPTION]... DIRECTORY...\n\
 Remove the DIRECTORY(ies), if they are empty.\n\
 \n\

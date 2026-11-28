@@ -1,7 +1,7 @@
 use std::env;
 use std::io::{self, Write};
 
-const VERSION: &str = "seq (sfc coreutils) 0.1.0";
+const VERSION: &str = "seq (sfc coreutils) 1.6.0";
 const HELP: &str = "Usage: seq [OPTION]... LAST\n  or:  seq [OPTION]... FIRST LAST\n  or:  seq [OPTION]... FIRST INCREMENT LAST\nPrint numbers from FIRST to LAST, in steps of INCREMENT.\n\n  -f, --format=FORMAT      use printf style floating-point FORMAT\n  -s, --separator=STRING   use STRING to separate numbers (default: \\n)\n  -w, --equal-width        equalize width by padding with leading zeroes\n      --help     display this help and exit\n      --version  output version information and exit";
 
 fn parse_num(s: &str) -> Result<f64, ()> {

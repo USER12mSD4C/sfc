@@ -3,7 +3,7 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 
-const VERSION: &str = "csplit (sfc coreutils) 0.1.0";
+const VERSION: &str = "csplit (sfc coreutils) 1.6.0";
 const HELP: &str = "Usage: csplit [OPTION]... FILE PATTERN...\n\
 Output pieces of FILE separated by PATTERN(s) to files 'xx00', 'xx01', ...\n\
 and output each piece's byte size to standard output.\n\

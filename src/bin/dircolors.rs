@@ -3,7 +3,7 @@ use std::fs;
 use std::io::{self, Read};
 use std::process;
 
-const VERSION: &str = "dircolors (sfc coreutils) 0.1.0";
+const VERSION: &str = "dircolors (sfc coreutils) 1.6.0";
 const HELP: &str = "Usage: dircolors [OPTION]... [FILE]\n\
 Output commands to set the LS_COLORS environment variable.\n\
 \n\

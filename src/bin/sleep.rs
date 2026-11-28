@@ -3,7 +3,7 @@ use std::process::ExitCode;
 use std::thread;
 use std::time::Duration;
 
-const VERSION: &str = "sleep (sfc coreutils) 0.1.0";
+const VERSION: &str = "sleep (sfc coreutils) 1.6.0";
 const HELP: &str = "Usage: sleep NUMBER[SUFFIX]...\n  or:  sleep OPTION\nPause for NUMBER seconds.  SUFFIX may be 's' for seconds (the default),\n'm' for minutes, 'h' for hours or 'd' for days.  NUMBER need not be an\ninteger.  Given two or more arguments, pause for the amount of time\nspecified by the sum of their values.\n\n      --help     display this help and exit\n      --version  output version information and exit";
 
 fn parse_duration(s: &str) -> Result<f64, ()> {

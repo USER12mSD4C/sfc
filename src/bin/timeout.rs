@@ -5,7 +5,7 @@ use std::process::Command;
 use std::thread;
 use std::time::Duration;
 
-const VERSION: &str = "timeout (sfc coreutils) 0.1.0";
+const VERSION: &str = "timeout (sfc coreutils) 1.6.0";
 const HELP: &str = "Usage: timeout [OPTION] DURATION COMMAND [ARG]...\n  or:  timeout [OPTION]\nStart COMMAND, and kill it if still running after DURATION.\n\n  -k, --kill-after=DURATION  also send a KILL signal if COMMAND is still\n                             running this long after the initial signal\n  -s, --signal=SIGNAL        specify the signal to be sent on timeout;\n                             SIGNAL may be a name like 'HUP' or a number\n  -f, --foreground           when not running timeout directly from a shell\n                             prompt, allow COMMAND to read from the TTY\n  -p, --preserve-status      exit with the same status as COMMAND, even when\n                             the command times out\n      --help     display this help and exit\n      --version  output version information and exit";
 
 fn parse_duration(s: &str) -> Result<Duration, String> {

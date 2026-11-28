@@ -8,7 +8,7 @@ use std::os::unix::io::AsRawFd;
 use std::process::ExitCode;
 use std::time::SystemTime;
 
-const VERSION: &str = "touch (sfc coreutils) 0.1.0";
+const VERSION: &str = "touch (sfc coreutils) 1.6.0";
 const HELP: &str = "Usage: touch [OPTION]... FILE...\n\
 Update the access and modification times of each FILE to the current time.\n\
 \n\

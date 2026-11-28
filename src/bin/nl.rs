@@ -115,7 +115,7 @@ fn parse_args() -> Result<Options, String> {
             print!("Usage: nl [OPTION]... [FILE]...\n");
             std::process::exit(0);
         } else if arg == "--version" {
-            println!("nl (sfc coreutils) 0.1.0");
+            println!("nl (sfc coreutils) 1.6.0");
             std::process::exit(0);
         } else if arg.starts_with("--") {
             return Err(format!("unrecognized option '{}'", arg));

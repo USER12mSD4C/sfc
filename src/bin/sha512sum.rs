@@ -3,7 +3,7 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read};
 
 const PROGRAM: &str = "sha512sum";
-const VERSION: &str = "sha512sum (sfc coreutils) 0.1.0";
+const VERSION: &str = "sha512sum (sfc coreutils) 1.6.0";
 const HELP: &str = "Usage: sha512sum [OPTION]... [FILE]...\n\
 Print SHA512 (512-bit) checksums.\n\
 \n\

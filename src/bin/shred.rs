@@ -35,7 +35,7 @@ fn parse_args() -> Result<Options, String> {
                     std::process::exit(0);
                 }
                 "--version" => {
-                    println!("shred (sfc coreutils) 0.1.0");
+                    println!("shred (sfc coreutils) 1.6.0");
                     std::process::exit(0);
                 }
                 "--iterations" => {

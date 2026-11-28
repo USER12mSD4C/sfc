@@ -3,7 +3,7 @@ use std::env;
 use std::process::Command;
 use std::process::ExitCode;
 
-const VERSION: &str = "nice (sfc coreutils) 0.1.0";
+const VERSION: &str = "nice (sfc coreutils) 1.6.0";
 const HELP: &str = "Usage: nice [OPTION] [COMMAND [ARG]...]\n\
 Run COMMAND with an adjusted niceness, which affects process scheduling.\n\
 With no COMMAND, print the current niceness.  Niceness values range from\n\

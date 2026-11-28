@@ -1,6 +1,6 @@
 use std::env;
 
-const VERSION: &str = "kill (sfc coreutils) 0.1.0";
+const VERSION: &str = "kill (sfc coreutils) 1.6.0";
 const HELP: &str = "Usage: kill [-s SIGNAL | -SIGNAL] PID...\n\
   or:  kill -l [SIGNAL]...\n\
   or:  kill -t [SIGNAL]...\n\

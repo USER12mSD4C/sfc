@@ -3,7 +3,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const VERSION: &str = "stdbuf (sfc coreutils) 0.1.0";
+const VERSION: &str = "stdbuf (sfc coreutils) 1.6.0";
 const HELP: &str = "Usage: stdbuf OPTION... COMMAND\n\
 Run COMMAND, with modified buffering operations for its standard streams.\n\
 \n\

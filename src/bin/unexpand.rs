@@ -61,7 +61,7 @@ fn parse_args() -> Result<Options, String> {
             println!("Usage: unexpand [OPTION]... [FILE]...");
             std::process::exit(0);
         } else if arg == "--version" {
-            println!("unexpand (sfc coreutils) 0.1.0");
+            println!("unexpand (sfc coreutils) 1.6.0");
             std::process::exit(0);
         } else if arg.starts_with('-') && arg.len() > 1 {
             let mut chars = arg[1..].chars();

@@ -9,7 +9,7 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-const VERSION: &str = "ls (sfc coreutils) 0.1.0";
+const VERSION: &str = "ls (sfc coreutils) 1.6.0";
 const HELP: &str = "Usage: ls [OPTION]... [FILE]...\n\
 List information about the FILEs (the current directory by default).\n\
 \n\
