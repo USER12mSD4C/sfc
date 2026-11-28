@@ -61,6 +61,13 @@ enum BinaryMode {
     WithoutMatch,
 }
 
+/// Glob filters in command-line order; GNU lets the last matching filter
+/// decide whether a file is searched.
+enum Filter {
+    Include(String),
+    Exclude(String),
+}
+
 struct Options {
     kind: Kind,
     patterns: Vec<String>,
@@ -88,6 +95,7 @@ struct Options {
     includes: Vec<String>,
     excludes: Vec<String>,
     exclude_dirs: Vec<String>,
+    filters: Vec<Filter>,
     null_data: bool,
     files: Vec<PathBuf>,
 }
@@ -121,6 +129,7 @@ impl Default for Options {
             includes: Vec::new(),
             excludes: Vec::new(),
             exclude_dirs: Vec::new(),
+            filters: Vec::new(),
             null_data: false,
             files: Vec::new(),
         }
@@ -222,8 +231,16 @@ fn parse_args() -> Options {
             }
             "--group-separator" => o.group_separator = Some(val!()),
             "--no-group-separator" => o.group_separator = None,
-            "--include" => o.includes.push(val!()),
-            "--exclude" => o.excludes.push(val!()),
+            "--include" => {
+                let v = val!();
+                o.includes.push(v.clone());
+                o.filters.push(Filter::Include(v));
+            }
+            "--exclude" => {
+                let v = val!();
+                o.excludes.push(v.clone());
+                o.filters.push(Filter::Exclude(v));
+            }
             "--exclude-dir" => o.exclude_dirs.push(val!()),
             "--color" | "--color=auto" | "--colour" => {}
             "--binary-files" => {
@@ -239,8 +256,16 @@ fn parse_args() -> Options {
             }
             _ if a.starts_with("--regexp=") => o.patterns.push(a[9..].to_string()),
             _ if a.starts_with("--file=") => o.pattern_files.push(PathBuf::from(&a[7..])),
-            _ if a.starts_with("--include=") => o.includes.push(a[10..].to_string()),
-            _ if a.starts_with("--exclude=") => o.excludes.push(a[10..].to_string()),
+            _ if a.starts_with("--include=") => {
+                let v = a[10..].to_string();
+                o.includes.push(v.clone());
+                o.filters.push(Filter::Include(v));
+            }
+            _ if a.starts_with("--exclude=") => {
+                let v = a[10..].to_string();
+                o.excludes.push(v.clone());
+                o.filters.push(Filter::Exclude(v));
+            }
             _ if a.starts_with("--exclude-dir=") => o.exclude_dirs.push(a[14..].to_string()),
             _ if a.starts_with("--color=") || a.starts_with("--colour=") => {}
             _ if a.starts_with("--max-count=") => {
@@ -446,6 +471,22 @@ fn glob_match(pat: &str, text: &str) -> bool {
     go(&p, &s)
 }
 
+/// GNU applies `--include`/`--exclude` to the base name of every candidate,
+/// including files named explicitly on the command line (but not stdin).
+fn file_selected(opts: &Options, name: &str) -> bool {
+    // Without --include every file starts out selected; with one, files must
+    // be explicitly included. Later filters override earlier matches.
+    let mut selected = opts.includes.is_empty();
+    for filter in &opts.filters {
+        match filter {
+            Filter::Include(g) if glob_match(g, name) => selected = true,
+            Filter::Exclude(g) if glob_match(g, name) => selected = false,
+            _ => {}
+        }
+    }
+    selected
+}
+
 fn collect_files(opts: &Options) -> Vec<PathBuf> {
     fn walk(dir: &Path, opts: &Options, out: &mut Vec<PathBuf>) {
         let rd = match fs::read_dir(dir) {
@@ -465,15 +506,7 @@ fn collect_files(opts: &Options) -> Vec<PathBuf> {
                 if opts.recursive {
                     walk(&path, opts, out);
                 }
-            } else {
-                if !opts.includes.is_empty()
-                    && !opts.includes.iter().any(|g| glob_match(g, &name))
-                {
-                    continue;
-                }
-                if opts.excludes.iter().any(|g| glob_match(g, &name)) {
-                    continue;
-                }
+            } else if file_selected(opts, &name) {
                 out.push(path);
             }
         }
@@ -486,7 +519,14 @@ fn collect_files(opts: &Options) -> Vec<PathBuf> {
                 walk(p, opts, &mut out);
             }
         } else {
-            out.push(p.clone());
+            let name = p
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| p.to_string_lossy().into_owned());
+            // A lone `-` denotes stdin, which glob options never filter.
+            if p.as_os_str() == "-" || file_selected(opts, &name) {
+                out.push(p.clone());
+            }
         }
     }
     out
@@ -685,12 +725,25 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     }
 
+    let had_file_args = !opts.files.is_empty();
     let files = collect_files(&opts);
-    let multi = files.len() > 1 || opts.with_filename == Some(true);
+    // GNU prefixes matches with the file name whenever a directory is
+    // searched recursively, even if only one file ends up being scanned.
+    let searched_dir = opts.recursive && opts.files.iter().any(|p| p.is_dir());
+    let multi = files.len() > 1
+        || opts.files.len() > 1
+        || opts.with_filename == Some(true)
+        || searched_dir;
     let stdout = io::stdout();
     let mut out = io::BufWriter::new(stdout.lock());
     let mut any = false;
     let mut had_error = false;
+
+    if files.is_empty() && had_file_args {
+        // Explicit operands were filtered out by --include/--exclude; GNU
+        // does not fall back to stdin in that case.
+        return ExitCode::from(1);
+    }
 
     if files.is_empty() {
         let name = "";
