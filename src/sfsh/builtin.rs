@@ -937,6 +937,19 @@ fn builtin_test(args: &[String]) -> i32 {
     test_expr(&test_args)
 }
 
+fn test_find_infix(args: &[String], op: &str) -> Option<usize> {
+    let mut depth = 0i32;
+    for (i, arg) in args.iter().enumerate().skip(1) {
+        match arg.as_str() {
+            "(" => depth += 1,
+            ")" => depth -= 1,
+            s if depth == 0 && s == op => return Some(i),
+            _ => {}
+        }
+    }
+    None
+}
+
 fn test_expr(args: &[String]) -> i32 {
     if args.is_empty() {
         return 1;
@@ -945,6 +958,22 @@ fn test_expr(args: &[String]) -> i32 {
     if args[0] == "!" {
         let r = test_expr(&args[1..]);
         return if r == 0 { 1 } else { 0 };
+    }
+
+    // -o binds more loosely than -a.
+    if let Some(i) = test_find_infix(args, "-o") {
+        return if test_expr(&args[..i]) == 0 || test_expr(&args[i + 1..]) == 0 {
+            0
+        } else {
+            1
+        };
+    }
+    if let Some(i) = test_find_infix(args, "-a") {
+        return if test_expr(&args[..i]) == 0 && test_expr(&args[i + 1..]) == 0 {
+            0
+        } else {
+            1
+        };
     }
 
     if args[0] == "(" {
@@ -2935,16 +2964,37 @@ fn builtin_declare(args: &[String], vars: &mut ShellVars) -> i32 {
                 value = value.to_lowercase();
             }
             if attrs.contains(&'a') || attrs.contains(&'A') {
-                if !vars.arrays.contains_key(&name) {
+                if attrs.contains(&'A') {
+                    vars.assoc.entry(name.clone()).or_default();
+                } else if !vars.arrays.contains_key(&name) {
                     vars.set_array(&name, Vec::new());
                 }
                 if value.starts_with('(') && value.ends_with(')') {
-                    // `declare -a name=(elem elem ...)`
+                    // `declare -a name=(elem ...)`, `declare -A m=([k]=v ...)`
                     let inner = &value[1..value.len() - 1];
-                    let elems: Vec<String> = inner.split_whitespace().map(|s| s.to_string()).collect();
-                    vars.set_array(&name, elems);
+                    if attrs.contains(&'A') {
+                        for elem in inner.split_whitespace() {
+                            if let Some(rest) = elem.strip_prefix('[') {
+                                if let Some((key, val)) = rest.split_once("]=") {
+                                    vars.set_assoc_elem(
+                                        &name,
+                                        key,
+                                        val.trim_end_matches(')').trim_matches('"'),
+                                    );
+                                }
+                            }
+                        }
+                    } else {
+                        let elems: Vec<String> =
+                            inner.split_whitespace().map(|s| s.to_string()).collect();
+                        vars.set_array(&name, elems);
+                    }
                 } else if !value.is_empty() {
-                    vars.set_array_elem(&name, 0, &value);
+                    if attrs.contains(&'A') {
+                        vars.set_assoc_elem(&name, "0", &value);
+                    } else {
+                        vars.set_array_elem(&name, 0, &value);
+                    }
                 }
             } else if !attrs.contains(&'n') {
                 if arg.contains('=') || vars.get(&name).is_none() {

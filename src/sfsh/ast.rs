@@ -19,6 +19,7 @@ pub enum ParamOp {
     LowerFirst,
     LowerAll,
     Indirect,
+    Indices,
     PrefixNames(char),
     Transform(char),
 }

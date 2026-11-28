@@ -5,6 +5,7 @@ pub struct ShellVars {
     pub vars: HashMap<String, String>,
     pub exported: HashMap<String, String>,
     pub arrays: HashMap<String, Vec<String>>,
+    pub assoc: HashMap<String, HashMap<String, String>>,
     pub positional: Vec<String>,
     pub last_status: i32,
     /// Set when an unbound variable is expanded with `set -u`.
@@ -45,6 +46,7 @@ impl ShellVars {
             vars: HashMap::new(),
             exported,
             arrays: HashMap::new(),
+            assoc: HashMap::new(),
             positional: Vec::new(),
             last_status: 0,
             nounset_error: false,
@@ -66,6 +68,15 @@ impl ShellVars {
     }
 
     pub fn get(&self, name: &str) -> Option<String> {
+        if let Some(start) = name.find('[') {
+            if name.ends_with(']') {
+                let base = &name[..start];
+                let key = &name[start + 1..name.len() - 1];
+                if let Some(map) = self.assoc.get(base) {
+                    return Some(map.get(key).cloned().unwrap_or_default());
+                }
+            }
+        }
         match name {
             "?" => Some(self.last_status.to_string()),
             "$" => Some(self.shell_pid.to_string()),
@@ -162,6 +173,13 @@ impl ShellVars {
                 let idx_str = &name[start + 1..name.len() - 1];
 
                 if idx_str != "@" && idx_str != "*" && is_var_name(base) {
+                    if self.assoc.contains_key(base) {
+                        self.assoc
+                            .entry(base.to_string())
+                            .or_default()
+                            .insert(idx_str.to_string(), val.to_string());
+                        return;
+                    }
                     let idx = if let Ok(n) = idx_str.parse::<usize>() {
                         n
                     } else {
@@ -222,6 +240,7 @@ impl ShellVars {
         self.vars.remove(name);
         self.exported.remove(name);
         self.arrays.remove(name);
+        self.assoc.remove(name);
         self.namerefs.remove(name);
         self.var_attrs.remove(name);
         env::remove_var(name);
@@ -304,6 +323,21 @@ impl ShellVars {
 
     pub fn get_array(&self, name: &str) -> Option<&Vec<String>> {
         self.arrays.get(name)
+    }
+
+    pub fn get_assoc(&self, name: &str) -> Option<&HashMap<String, String>> {
+        self.assoc.get(name)
+    }
+
+    pub fn get_assoc_elem(&self, name: &str, key: &str) -> Option<String> {
+        self.assoc.get(name).and_then(|m| m.get(key).cloned())
+    }
+
+    pub fn set_assoc_elem(&mut self, name: &str, key: &str, val: &str) {
+        self.assoc
+            .entry(name.to_string())
+            .or_default()
+            .insert(key.to_string(), val.to_string());
     }
 
     pub fn get_array_elem(&self, name: &str, idx: usize) -> Option<String> {

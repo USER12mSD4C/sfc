@@ -753,6 +753,15 @@ fn match_glob_chars(pc: &[char], sc: &[char]) -> bool {
                 end += 1;
             }
             while end < pc.len() && pc[end] != ']' {
+                if pc[end] == '[' && pc.get(end + 1) == Some(&':') {
+                    // POSIX character class [:name:] inside a bracket expression.
+                    end += 2;
+                    while end + 1 < pc.len() && !(pc[end] == ':' && pc[end + 1] == ']') {
+                        end += 1;
+                    }
+                    end += 2;
+                    continue;
+                }
                 end += 1;
             }
             if end >= pc.len() {
@@ -782,6 +791,30 @@ fn match_glob_chars(pc: &[char], sc: &[char]) -> bool {
 }
 
 fn match_char_class(class: &[char], c: char) -> bool {
+    if class.len() >= 5
+        && class[0] == '['
+        && class[1] == ':'
+        && class[class.len() - 2] == ':'
+        && class[class.len() - 1] == ']'
+    {
+        let name: String = class[2..class.len() - 2].iter().collect();
+        return match name.as_str() {
+            "digit" => c.is_ascii_digit(),
+            "alpha" => c.is_ascii_alphabetic(),
+            "alnum" => c.is_ascii_alphanumeric(),
+            "lower" => c.is_ascii_lowercase(),
+            "upper" => c.is_ascii_uppercase(),
+            "space" => c.is_ascii_whitespace(),
+            "blank" => c == ' ' || c == '\t',
+            "punct" => c.is_ascii_punctuation(),
+            "print" => c.is_ascii_graphic() || c == ' ',
+            "graph" => c.is_ascii_graphic(),
+            "cntrl" => c.is_ascii_control(),
+            "xdigit" => c.is_ascii_hexdigit(),
+            "word" => c.is_ascii_alphanumeric() || c == '_',
+            _ => false,
+        };
+    }
     let mut i = 0;
     while i < class.len() {
         if i + 2 < class.len() && class[i + 1] == '-' {
@@ -892,13 +925,29 @@ fn expand_part(
             }
         }
         WordPart::Param(name, op) => {
+            if matches!(op, Some(ParamOp::Indices)) {
+                let base = name.split('[').next().unwrap_or(name);
+                let keys: Vec<String> = if let Some(map) = vars.get_assoc(base) {
+                    let mut keys: Vec<String> = map.keys().cloned().collect();
+                    keys.sort();
+                    keys
+                } else {
+                    (0..vars.get_array_len(base)).map(|i| i.to_string()).collect()
+                };
+                out.push_str(&keys.join(" "));
+                return;
+            }
             if let Some((base, index)) = parse_array_subscript(name) {
                 if matches!(op, Some(ParamOp::Len)) {
                     if index == "@" || index == "*" {
                         out.push_str(&vars.get_array_len(base).to_string());
                     } else {
-                        let idx = array_index(index, vars);
-                        let elem = vars.get_array_elem(base, idx).unwrap_or_default();
+                        let elem = if let Some(v) = vars.get_assoc_elem(base, index) {
+                            v
+                        } else {
+                            let idx = array_index(index, vars);
+                            vars.get_array_elem(base, idx).unwrap_or_default()
+                        };
                         out.push_str(&elem.chars().count().to_string());
                     }
 
@@ -939,7 +988,11 @@ fn expand_part(
                 }
 
                 let idx = array_index(index, vars);
-                let mut val = vars.get_array_elem(base, idx).unwrap_or_default();
+                let mut val = if let Some(v) = vars.get_assoc_elem(base, index) {
+                    v
+                } else {
+                    vars.get_array_elem(base, idx).unwrap_or_default()
+                };
 
                 if let Some(o) = op {
                     match o {
@@ -1026,6 +1079,17 @@ fn expand_part(
                         }
                         ParamOp::PrefixNames(_) => {
                             val = prefix_names(name, vars);
+                        }
+                        ParamOp::Indices => {
+                            let base = name.split('[').next().unwrap_or(name);
+                            let keys: Vec<String> = if let Some(map) = vars.get_assoc(base) {
+                                let mut keys: Vec<String> = map.keys().cloned().collect();
+                                keys.sort();
+                                keys
+                            } else {
+                                (0..vars.get_array_len(base)).map(|i| i.to_string()).collect()
+                            };
+                            val = keys.join(" ");
                         }
                         ParamOp::Transform(kind) => {
                             val = transform_parameter(&val, *kind, name, vars);
@@ -1240,6 +1304,17 @@ fn expand_part(
                     }
                     ParamOp::PrefixNames(_) => {
                         val = prefix_names(name, vars);
+                    }
+                    ParamOp::Indices => {
+                        let base = name.split('[').next().unwrap_or(name);
+                        let keys: Vec<String> = if let Some(map) = vars.get_assoc(base) {
+                            let mut keys: Vec<String> = map.keys().cloned().collect();
+                            keys.sort();
+                            keys
+                        } else {
+                            (0..vars.get_array_len(base)).map(|i| i.to_string()).collect()
+                        };
+                        val = keys.join(" ");
                     }
                     ParamOp::Transform(kind) => {
                         val = transform_parameter(&val, *kind, name, vars);
