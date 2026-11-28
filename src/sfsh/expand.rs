@@ -84,14 +84,200 @@ pub fn expand_word(
             continue;
         }
 
-        if quoted || noglob {
-            result.push(text);
+        let variants = if quoted {
+            vec![text]
         } else {
-            result.extend(glob_word(&text));
+            expand_braces(&text)
+        };
+
+        for variant in variants {
+            if quoted || noglob {
+                result.push(variant);
+            } else {
+                result.extend(glob_word(&variant));
+            }
         }
     }
 
     result
+}
+
+/// Expand `{a,b}` and `{1..3}` expressions in an unquoted word. Quoted
+/// fields (including `${...}` parameter references) are left alone.
+fn expand_braces(text: &str) -> Vec<String> {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    let mut found = None;
+
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => {
+                i += 2;
+                continue;
+            }
+            b'\'' | b'"' => {
+                let quote = bytes[i];
+                i += 1;
+                while i < bytes.len() && bytes[i] != quote {
+                    if bytes[i] == b'\\' {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+            }
+            b'{' if i == 0 || bytes[i - 1] != b'$' => {
+                if let Some(end) = brace_close(bytes, i) {
+                    if brace_has_sep(&text[i + 1..end]) {
+                        found = Some((i, end));
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    let Some((start, end)) = found else {
+        return vec![text.to_string()];
+    };
+
+    let prefix = &text[..start];
+    let inner = &text[start + 1..end];
+    let suffix = &text[end + 1..];
+    let options = brace_range(inner).unwrap_or_else(|| split_brace_options(inner));
+
+    let mut out = Vec::new();
+    for option in options {
+        let candidate = format!("{}{}", option, suffix);
+        for tail in expand_braces(&candidate) {
+            out.push(format!("{}{}", prefix, tail));
+        }
+    }
+    out
+}
+
+fn brace_close(bytes: &[u8], open: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut i = open;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => {
+                i += 2;
+                continue;
+            }
+            b'\'' | b'"' => {
+                let quote = bytes[i];
+                i += 1;
+                while i < bytes.len() && bytes[i] != quote {
+                    i += 1;
+                }
+            }
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn brace_has_sep(inner: &str) -> bool {
+    let bytes = inner.as_bytes();
+    let mut depth = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => {
+                i += 2;
+                continue;
+            }
+            b'\'' | b'"' => {
+                let quote = bytes[i];
+                i += 1;
+                while i < bytes.len() && bytes[i] != quote {
+                    i += 1;
+                }
+            }
+            b'{' => depth += 1,
+            b'}' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => return true,
+            b'.' if depth == 0 && bytes.get(i + 1) == Some(&b'.') => return true,
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+fn split_brace_options(inner: &str) -> Vec<String> {
+    let bytes = inner.as_bytes();
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut depth = 0usize;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => {
+                i += 2;
+                continue;
+            }
+            b'\'' | b'"' => {
+                let quote = bytes[i];
+                i += 1;
+                while i < bytes.len() && bytes[i] != quote {
+                    i += 1;
+                }
+            }
+            b'{' => depth += 1,
+            b'}' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => {
+                out.push(inner[start..i].to_string());
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    out.push(inner[start..].to_string());
+    out
+}
+
+fn brace_range(inner: &str) -> Option<Vec<String>> {
+    let parts: Vec<&str> = inner.split("..").collect();
+    if parts.len() != 2 && parts.len() != 3 {
+        return None;
+    }
+    let start: i64 = parts[0].parse().ok()?;
+    let end: i64 = parts[1].parse().ok()?;
+    let step: i64 = if parts.len() == 3 {
+        parts[2].parse().ok()?
+    } else if start <= end {
+        1
+    } else {
+        -1
+    };
+    if step == 0 {
+        return None;
+    }
+
+    let width = parts[0].trim_start_matches('-').len();
+    let mut out = Vec::new();
+    let mut value = start;
+    loop {
+        if (step > 0 && value > end) || (step < 0 && value < end) {
+            break;
+        }
+        out.push(format!("{:0width$}", value, width = width));
+        value = value.checked_add(step)?;
+    }
+    Some(out)
 }
 
 pub fn expand_assignment(
@@ -1047,6 +1233,7 @@ enum ArithToken {
     Plus,
     Minus,
     Star,
+    Power,
     Slash,
     Percent,
     Not,
@@ -1161,7 +1348,10 @@ fn tokenize_arith(s: &str) -> Result<Vec<ArithToken>, ()> {
             }
             '*' => {
                 chars.next();
-                if let Some(&'=') = chars.peek() {
+                if let Some(&'*') = chars.peek() {
+                    chars.next();
+                    tokens.push(ArithToken::Power);
+                } else if let Some(&'=') = chars.peek() {
                     chars.next();
                     tokens.push(ArithToken::MulAssign);
                 } else {
@@ -1649,20 +1839,36 @@ impl<'a> ArithParser<'a> {
         Ok(left)
     }
 
+    /// `**` binds tighter than `*`, `/`, `%` and is right-associative.
+    fn parse_power(&mut self) -> Result<(i64, Option<String>), ()> {
+        let base = self.parse_unary()?;
+        if matches!(self.peek(), ArithToken::Power) {
+            self.next();
+            let (exp, _) = self.parse_power()?;
+            if exp < 0 {
+                return Err(());
+            }
+            let val = base.0.checked_pow(exp as u32).ok_or(())?;
+            Ok((val, None))
+        } else {
+            Ok(base)
+        }
+    }
+
     fn parse_multiplicative(&mut self) -> Result<(i64, Option<String>), ()> {
-        let mut left = self.parse_unary()?;
+        let mut left = self.parse_power()?;
 
         loop {
             match self.peek() {
                 ArithToken::Star => {
                     self.next();
-                    let right = self.parse_unary()?;
+                    let right = self.parse_power()?;
                     let val = left.0.checked_mul(right.0).ok_or(())?;
                     left = (val, None);
                 }
                 ArithToken::Slash => {
                     self.next();
-                    let right = self.parse_unary()?;
+                    let right = self.parse_power()?;
                     if right.0 == 0 {
                         return Err(());
                     }
@@ -1671,7 +1877,7 @@ impl<'a> ArithParser<'a> {
                 }
                 ArithToken::Percent => {
                     self.next();
-                    let right = self.parse_unary()?;
+                    let right = self.parse_power()?;
                     if right.0 == 0 {
                         return Err(());
                     }

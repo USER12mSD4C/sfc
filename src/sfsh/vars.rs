@@ -14,6 +14,8 @@ pub struct ShellVars {
     pub opts: HashMap<char, bool>,
     pub readonly: HashSet<String>,
     pub local_stack: Vec<HashMap<String, String>>,
+    /// Number of function calls on the stack; `local` is only valid inside one.
+    pub func_depth: usize,
     pub argv0: String,
     pub dir_stack: Vec<String>,
 }
@@ -45,6 +47,7 @@ impl ShellVars {
             opts,
             readonly: HashSet::new(),
             local_stack: Vec::new(),
+            func_depth: 0,
             argv0: std::env::args()
                 .next()
                 .unwrap_or_else(|| "sfsh".to_string()),

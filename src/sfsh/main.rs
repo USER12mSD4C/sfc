@@ -1,6 +1,8 @@
 use crate::sfsh::ast::Command as AstCommand;
 use crate::sfsh::builtin::run_builtin;
-use crate::sfsh::exec::{execute_script, run_exit_trap_once, shell_exit, ExecResult};
+use crate::sfsh::exec::{
+    execute_script, run_exit_trap_once, run_pending_traps, shell_exit, ExecResult,
+};
 use crate::sfsh::job::JobTable;
 use crate::sfsh::signal::{drain_signal_pipe, setup_signals};
 use crate::sfsh::vars::ShellVars;
@@ -1608,6 +1610,7 @@ pub fn sfsh_main() -> Result<(), ReadlineError> {
 
         drain_signal_pipe(sigchld_fd);
         jobs.poll();
+        run_pending_traps(&mut vars, &mut aliases, &mut funcs, &mut jobs, shell_pgid);
 
         let prompt = if is_continuation {
             format!("{}>>{} ", blue_fg(), reset_code())
