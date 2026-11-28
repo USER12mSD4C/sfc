@@ -15,7 +15,7 @@ Run COMMAND with root directory set to NEWROOT.\n\
       --help                 display this help and exit\n\
       --version              output version information and exit\n\
 \n\
-If no command is given, run '\"$SHELL\" -i' (default: '/bin/sh -i').";
+If no command is given, run the sfsh shell interactively.";
 
 fn main() -> ExitCode {
     let args: Vec<OsString> = env::args_os().skip(1).collect();
@@ -262,7 +262,11 @@ fn main() -> ExitCode {
     }
 
     let cmd = if command.is_empty() {
-        vec![OsString::from("/bin/sh"), OsString::from("-i")]
+        let sfsh = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|dir| dir.join("sfsh").into_os_string()))
+            .unwrap_or_else(|| OsString::from("sfsh"));
+        vec![sfsh, OsString::from("-i")]
     } else {
         command
     };

@@ -13,6 +13,8 @@ Filter adjacent matching lines from INPUT (or standard input), writing to OUTPUT
   -d, --repeated                 only print duplicate lines, one for each group\n\
   -D, --all-repeated[=METHOD]    print all duplicate lines\n\
                                  METHOD=none|prepend|separate\n\
+  -g, --group[=METHOD]           show all items, separating groups with an empty line\n\
+                                 METHOD=separate|prepend|append|both\n\
   -f, --skip-fields=N            avoid comparing the first N fields\n\
   -i, --ignore-case              ignore differences in case when comparing\n\
   -s, --skip-chars=N             avoid comparing the first N characters\n\
@@ -29,10 +31,36 @@ enum AllRepeated {
     Separate,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GroupMethod {
+    Separate,
+    Prepend,
+    Append,
+    Both,
+}
+
+impl GroupMethod {
+    fn blank_before(self, printed_group: bool) -> bool {
+        match self {
+            GroupMethod::Separate => printed_group,
+            GroupMethod::Prepend => true,
+            GroupMethod::Append => false,
+            // "both" emits the boundary blank after the preceding group, so
+            // only the very first group needs one before it.
+            GroupMethod::Both => !printed_group,
+        }
+    }
+
+    fn blank_after(self) -> bool {
+        matches!(self, GroupMethod::Append | GroupMethod::Both)
+    }
+}
+
 struct Options {
     count: bool,
     repeated: bool,
     all_repeated: Option<AllRepeated>,
+    group: Option<GroupMethod>,
     unique_only: bool,
     ignore_case: bool,
     skip_fields: usize,
@@ -43,11 +71,24 @@ struct Options {
     output: Option<PathBuf>,
 }
 
+fn parse_group_method(value: &str) -> Result<GroupMethod, String> {
+    match value {
+        "" | "separate" => Ok(GroupMethod::Separate),
+        "prepend" => Ok(GroupMethod::Prepend),
+        "append" => Ok(GroupMethod::Append),
+        "both" => Ok(GroupMethod::Both),
+        _ => Err(format!(
+            "invalid argument '{value}' for '--group'\nValid arguments are:\n  - 'separate'\n  - 'prepend'\n  - 'append'\n  - 'both'\nTry 'uniq --help' for more information."
+        )),
+    }
+}
+
 fn parse_args() -> Result<Options, String> {
     let mut opts = Options {
         count: false,
         repeated: false,
         all_repeated: None,
+        group: None,
         unique_only: false,
         ignore_case: false,
         skip_fields: 0,
@@ -68,6 +109,22 @@ fn parse_args() -> Result<Options, String> {
             if arg == "--help" { println!("{}", HELP); std::process::exit(0); }
             if arg == "--version" { println!("{}", VERSION); std::process::exit(0); }
             if arg == "--zero-terminated" { opts.zero_terminated = true; continue; }
+            if arg == "--group" {
+                opts.group = Some(GroupMethod::Separate);
+                continue;
+            }
+            if let Some(value) = arg.strip_prefix("--group=") {
+                opts.group = Some(parse_group_method(value)?);
+                continue;
+            }
+            if arg == "-g" {
+                opts.group = Some(GroupMethod::Separate);
+                continue;
+            }
+            if let Some(value) = arg.strip_prefix("-g") {
+                opts.group = Some(parse_group_method(value.strip_prefix('=').unwrap_or(value))?);
+                continue;
+            }
             if arg == "--all-repeated" {
                 opts.all_repeated = Some(AllRepeated::None);
                 continue;
@@ -134,6 +191,12 @@ fn parse_args() -> Result<Options, String> {
     }
 
     if positional.len() > 2 { return Err("extra operand".into()); }
+    if opts.group.is_some()
+        && (opts.count || opts.repeated || opts.all_repeated.is_some() || opts.unique_only)
+    {
+        return Err("--group is mutually exclusive with -c/-d/-D/-u\n\
+Try 'uniq --help' for more information.".into());
+    }
     if opts.count && opts.all_repeated.is_some() {
         return Err("printing all duplicated lines and repeat counts is meaningless\n\
 Try 'uniq --help' for more information.".into());
@@ -207,6 +270,7 @@ fn main() -> ExitCode {
 
     let mut group: Vec<Vec<u8>> = Vec::new();
     let mut printed_duplicate = false;
+    let mut printed_group = false;
     let mut read_error = false;
     loop {
         let mut line = Vec::new();
@@ -222,13 +286,13 @@ fn main() -> ExitCode {
         if group.is_empty() || lines_equal(group.last().unwrap(), &line, &opts) {
             group.push(line);
         } else {
-            emit_group(&group, &opts, &mut writer, &mut printed_duplicate);
+            emit_group(&group, &opts, &mut writer, &mut printed_duplicate, &mut printed_group);
             group.clear();
             group.push(line);
         }
     }
     if !group.is_empty() {
-        emit_group(&group, &opts, &mut writer, &mut printed_duplicate);
+        emit_group(&group, &opts, &mut writer, &mut printed_duplicate, &mut printed_group);
     }
     if read_error { return ExitCode::from(1); }
     ExitCode::from(0)
@@ -239,6 +303,7 @@ fn emit_group<W: Write>(
     opts: &Options,
     writer: &mut W,
     printed_duplicate: &mut bool,
+    printed_group: &mut bool,
 ) {
     let count = group.len();
     let duplicate = count > 1;
@@ -250,6 +315,11 @@ fn emit_group<W: Write>(
         }
         Ok(())
     };
+    if let Some(method) = opts.group {
+        if method.blank_before(*printed_group) {
+            let _ = writer.write_all(&[delim]);
+        }
+    }
     if let Some(method) = opts.all_repeated {
         if duplicate {
             let blank = match method {
@@ -276,6 +346,19 @@ fn emit_group<W: Write>(
         if opts.count {
             let _ = write!(writer, "{:>7} ", count);
         }
-        let _ = write_line(writer, &group[0]);
+        if opts.group.is_some() {
+            // --group shows every item, not just the first of each run.
+            for line in group {
+                let _ = write_line(writer, line);
+            }
+        } else {
+            let _ = write_line(writer, &group[0]);
+        }
+    }
+    if let Some(method) = opts.group {
+        if method.blank_after() {
+            let _ = writer.write_all(&[delim]);
+        }
+        *printed_group = true;
     }
 }

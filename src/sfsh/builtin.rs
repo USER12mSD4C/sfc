@@ -1,11 +1,12 @@
 use crate::sfsh::ast::Command as AstCommand;
-use crate::sfsh::exec::{execute_command, execute_script, ExecResult};
+use crate::sfsh::exec::{enter_source, execute_command, execute_script, leave_source, ExecResult};
 use crate::sfsh::job::JobTable;
 use crate::sfsh::vars::ShellVars;
 use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
 use nix::unistd::Pid;
 use std::collections::{HashMap, HashSet};
 use std::env;
+use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
@@ -46,6 +47,26 @@ fn shell_quote(s: &str) -> String {
 fn disabled_builtins() -> &'static Mutex<HashSet<String>> {
     static DISABLED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
     DISABLED.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// The pid of the shell that owns the job table. Forged pipeline/subshell
+/// children inherit a copy of the table but cannot wait for its jobs, so job
+/// listing must not poll there.
+static SHELL_PID: OnceLock<u32> = OnceLock::new();
+
+pub fn init_shell_pid() {
+    let _ = SHELL_PID.set(std::process::id());
+}
+
+fn is_job_table_owner() -> bool {
+    SHELL_PID.get().copied().unwrap_or(std::process::id()) == std::process::id()
+}
+
+/// Registrations made through `complete` (best effort: only the names are
+/// remembered, as the interactive line editor has its own completer).
+fn completions() -> &'static Mutex<HashSet<String>> {
+    static COMPLETIONS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    COMPLETIONS.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
 /// `enable -n` can turn a builtin off so that a command of the same name is
@@ -147,6 +168,9 @@ pub fn run_builtin(
         "pushd" => Some(ExecResult::Value(builtin_pushd(args, vars))),
         "popd" => Some(ExecResult::Value(builtin_popd(args, vars))),
         "dirs" => Some(ExecResult::Value(builtin_dirs(args, vars))),
+        "compgen" => Some(ExecResult::Value(builtin_compgen(args, vars, aliases, funcs))),
+        "complete" => Some(ExecResult::Value(builtin_complete(args))),
+        "help" => Some(ExecResult::Value(builtin_help(args))),
         _ => None,
     }
 }
@@ -412,7 +436,9 @@ fn builtin_source(
     if args.len() > 2 {
         vars.set_positional(args[2..].to_vec());
     }
+    enter_source();
     let status = execute_script(&content, vars, aliases, funcs, jobs, shell_pgid);
+    leave_source();
     if args.len() > 2 {
         vars.set_positional(old_pos);
     }
@@ -558,6 +584,45 @@ fn builtin_set(args: &[String], vars: &mut ShellVars) -> i32 {
                 .and_then(|c| vars.opts.get(&c).copied())
                 .unwrap_or(false);
             println!("{:<15}\t{}", name, if on { "on" } else { "off" });
+        }
+        return 0;
+    }
+    if args.len() == 2 && args[1] == "+o" {
+        // `set +o` prints the reusable `set` form, one line per option.
+        let names = [
+            "allexport",
+            "braceexpand",
+            "emacs",
+            "errexit",
+            "errtrace",
+            "functrace",
+            "hashall",
+            "histexpand",
+            "history",
+            "ignoreeof",
+            "interactive-comments",
+            "keyword",
+            "monitor",
+            "noclobber",
+            "noexec",
+            "noglob",
+            "nolog",
+            "notify",
+            "nounset",
+            "onecmd",
+            "physical",
+            "pipefail",
+            "posix",
+            "privileged",
+            "verbose",
+            "vi",
+            "xtrace",
+        ];
+        for name in names {
+            let on = set_option_char(name)
+                .and_then(|c| vars.opts.get(&c).copied())
+                .unwrap_or(false);
+            println!("set {}o {}", if on { '-' } else { '+' }, name);
         }
         return 0;
     }
@@ -1653,11 +1718,12 @@ fn builtin_type(
                 continue;
             }
         }
-        if funcs.contains_key(arg) {
+        if let Some(body) = funcs.get(arg) {
             if terse {
                 println!("function");
             } else {
-                println!("{} is a shell function", arg);
+                println!("{} is a function", arg);
+                println!("{}", format_function(arg, body));
             }
             found = true;
             if !all {
@@ -1795,11 +1861,18 @@ fn builtin_umask(args: &[String]) -> i32 {
         let u = ((mask >> 6) & 0o7) ^ 0o7;
         let g = ((mask >> 3) & 0o7) ^ 0o7;
         let o = (mask & 0o7) ^ 0o7;
+        // Bash's symbolic umask omits denied permissions entirely.
         let perm_str = |val: u32| -> String {
             let mut s = String::new();
-            s.push(if val & 4 != 0 { 'r' } else { '-' });
-            s.push(if val & 2 != 0 { 'w' } else { '-' });
-            s.push(if val & 1 != 0 { 'x' } else { '-' });
+            if val & 4 != 0 {
+                s.push('r');
+            }
+            if val & 2 != 0 {
+                s.push('w');
+            }
+            if val & 1 != 0 {
+                s.push('x');
+            }
             s
         };
         println!("u={},g={},o={}", perm_str(u), perm_str(g), perm_str(o));
@@ -2112,11 +2185,16 @@ fn builtin_bg(args: &[String], jobs: &mut JobTable) -> i32 {
 }
 
 fn builtin_jobs(jobs: &mut JobTable) -> i32 {
-    jobs.poll();
-    jobs.reap();
+    // A pipeline/subshell inherits a copy of the job table but is not the
+    // parent of those children; polling there would wrongly mark them done.
+    if is_job_table_owner() {
+        jobs.poll();
+        jobs.reap();
+    }
 
     let mut ids: Vec<usize> = jobs.jobs.keys().copied().collect();
     ids.sort();
+    let current = ids.last().copied().unwrap_or(0);
 
     for id in ids {
         if let Some(job) = jobs.jobs.get(&id) {
@@ -2127,7 +2205,10 @@ fn builtin_jobs(jobs: &mut JobTable) -> i32 {
             } else {
                 "Running"
             };
-            println!("[{}] {} {}", id, status, job.cmd);
+            let marker = if id == current { '+' } else { '-' };
+            // Bash pads the state column so the command starts at a fixed
+            // column (27 characters after the `[n]+` marker).
+            println!("[{}]{}  {:<27}{} &", id, marker, status, job.cmd);
         }
     }
 
@@ -2151,6 +2232,210 @@ fn builtin_disown(args: &[String], jobs: &mut JobTable) -> i32 {
         jobs.jobs.remove(&id);
     }
     0
+}
+
+/// `compgen`: generate completion matches. Word lists (`-W`) are filtered by
+/// the optional prefix; the other generators are best-effort.
+fn builtin_compgen(
+    args: &[String],
+    vars: &ShellVars,
+    aliases: &HashMap<String, String>,
+    funcs: &HashMap<String, AstCommand>,
+) -> i32 {
+    let mut i = 1usize;
+    let mut wordlist: Option<String> = None;
+    let mut sources: Vec<char> = Vec::new();
+
+    while i < args.len() {
+        let arg = args[i].as_str();
+        match arg {
+            "--" => {
+                i += 1;
+                break;
+            }
+            "-W" => {
+                wordlist = args.get(i + 1).cloned();
+                i += 2;
+            }
+            "-a" | "-b" | "-c" | "-v" | "-f" => {
+                sources.push(arg.as_bytes()[1] as char);
+                i += 1;
+            }
+            _ if arg.starts_with('-') && arg.len() > 1 => {
+                // Other bash generation options are accepted silently.
+                i += 1;
+            }
+            _ => break,
+        }
+    }
+
+    let prefix = args.get(i).cloned().unwrap_or_default();
+    let mut candidates: Vec<String> = Vec::new();
+
+    if let Some(words) = wordlist {
+        candidates.extend(words.split_whitespace().map(|s| s.to_string()));
+    }
+    for source in sources {
+        match source {
+            'a' => candidates.extend(aliases.keys().cloned()),
+            'v' => candidates.extend(vars.vars.keys().cloned()),
+            'c' => {
+                candidates.extend(funcs.keys().cloned());
+                if let Ok(path) = env::var("PATH") {
+                    for dir in env::split_paths(&path) {
+                        if let Ok(entries) = fs::read_dir(dir) {
+                            for entry in entries.flatten() {
+                                if let Ok(meta) = entry.metadata() {
+                                    if meta.is_file()
+                                        && meta.permissions().mode() & 0o111 != 0
+                                    {
+                                        candidates.push(entry.file_name().to_string_lossy().into());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            'f' => {
+                if let Ok(entries) = fs::read_dir(".") {
+                    for entry in entries.flatten() {
+                        candidates.push(entry.file_name().to_string_lossy().into());
+                    }
+                }
+            }
+            // `-b` (readline bindings) has no equivalent here.
+            _ => {}
+        }
+    }
+
+    candidates.sort();
+    candidates.dedup();
+    for candidate in candidates {
+        if candidate.starts_with(&prefix) {
+            println!("{}", candidate);
+        }
+    }
+    0
+}
+
+/// `complete`: registration is remembered by name only; bash-style query and
+/// removal are supported.
+fn builtin_complete(args: &[String]) -> i32 {
+    let mut i = 1usize;
+    let mut list = false;
+    let mut remove = false;
+    let mut names: Vec<String> = Vec::new();
+
+    while i < args.len() {
+        let arg = args[i].as_str();
+        match arg {
+            "-p" => list = true,
+            "-r" => remove = true,
+            "--" => {
+                i += 1;
+                while i < args.len() {
+                    names.push(args[i].clone());
+                    i += 1;
+                }
+                break;
+            }
+            _ if arg.starts_with('-') && arg.len() > 1 => {}
+            _ => names.push(arg.to_string()),
+        }
+        i += 1;
+    }
+
+    let mut set = completions().lock().unwrap();
+    if list {
+        if names.is_empty() {
+            let mut known: Vec<String> = set.iter().cloned().collect();
+            known.sort();
+            for name in known {
+                println!("complete {}", name);
+            }
+            return 0;
+        }
+        return if names.iter().all(|n| set.contains(n)) { 0 } else { 1 };
+    }
+
+    for name in names {
+        if remove {
+            set.remove(&name);
+        } else {
+            set.insert(name);
+        }
+    }
+    0
+}
+
+/// Short descriptions for the builtins users most often ask about. The first
+/// line matches bash's `help <name>` output.
+fn builtin_help(args: &[String]) -> i32 {
+    let entries: &[(&str, &str)] = &[
+        ("alias", "alias: alias [-p] [name[=value] ...]\n    Define or display aliases."),
+        ("bg", "bg: bg [job_spec ...]\n    Move jobs to the background."),
+        ("break", "break: break [n]\n    Exit from within a FOR, WHILE, or UNTIL loop."),
+        ("builtin", "builtin: builtin [shell-builtin [arg ...]]\n    Execute shell builtins."),
+        ("caller", "caller: caller [EXPR]\n    Return the context of the current subroutine call."),
+        ("cd", "cd: cd [-L|[-P [-e]]] [-@] [dir]\n    Change the shell working directory."),
+        ("command", "command: command [-pVv] command [arg ...]\n    Execute a command, suppressing shell function lookup."),
+        ("compgen", "compgen: compgen [-abcdefgjksuv] [-o option] [-W wordlist] [word]\n    Display possible completions."),
+        ("complete", "complete: complete [-abcdefgjksuv] [-pr] [-DEI] [-o option] [-A action] [-G globpat] [-W wordlist] [-F function] [-C command] [-X filterpat] [-P prefix] [-S suffix] [name ...]\n    Specify how arguments are completed."),
+        ("continue", "continue: continue [n]\n    Resume the next iteration of a loop."),
+        ("declare", "declare: declare [-aAfFgiIlnrtux] [name[=value] ...] or declare -p [-aAfFilnrtux] [name ...]\n    Set variable values and attributes."),
+        ("dirs", "dirs: dirs [-clpv] [+N] [-N]\n    Display the directory stack."),
+        ("echo", "echo: echo [-neE] [arg ...]\n    Write arguments to the standard output."),
+        ("eval", "eval: eval [arg ...]\n    Execute arguments as a shell command."),
+        ("exec", "exec: exec [-cl] [-a name] [command [arguments ...]]\n    Replace the shell with the given command."),
+        ("exit", "exit: exit [n]\n    Exit the shell."),
+        ("export", "export: export [-fn] [-p] [name[=value] ...]\n    Mark each name to be passed to child processes."),
+        ("false", "false: false\n    Return an unsuccessful result."),
+        ("fg", "fg: fg [job_spec]\n    Move job to the foreground."),
+        ("getopts", "getopts: getopts optstring name [arg ...]\n    Parse option arguments."),
+        ("hash", "hash: hash [-lr] [-p pathname] [-dt] [name ...]\n    Remember or display program locations."),
+        ("help", "help: help [-dms] [pattern ...]\n    Display information about builtin commands."),
+        ("jobs", "jobs: jobs [-lnprs] [jobspec ...] or jobs -x command [args]\n    List active jobs."),
+        ("kill", "kill: kill [-s sigspec | -n signum | -sigspec] pid | jobspec ... or kill -l [sigspec]\n    Send a signal to a job."),
+        ("local", "local: local [option] name[=value] ...\n    Define local variables."),
+        ("mapfile", "mapfile: mapfile [-d delim] [-n count] [-O origin] [-s count] [-t] [-u fd] [-C callback] [-c quantum] [array]\n    Read lines from the standard input into an indexed array."),
+        ("printf", "printf: printf [-v var] format [arguments]\n    Formatted output."),
+        ("pwd", "pwd: pwd [-LP]\n    Print the absolute pathname of the current working directory."),
+        ("read", "read: read [-ers] [-a array] [-d delim] [-n nchars] [-N nchars] [-p prompt] [-t timeout] [-u fd] [name ...]\n    Read a line from the standard input."),
+        ("readonly", "readonly: readonly [-aAf] [-p] [name[=value] ...]\n    Mark variables as readonly."),
+        ("return", "return: return [n]\n    Return from a shell function."),
+        ("set", "set: set [-abefhkmnptuvxBCEHPT] [-o option-name] [-] [arg ...]\n    Set or unset shell options and positional parameters."),
+        ("shift", "shift: shift [n]\n    Shift positional parameters."),
+        ("shopt", "shopt: shopt [-pqsu] [-o] [optname ...]\n    Toggle the values of settings controlling optional shell behavior."),
+        ("source", "source: source filename [arguments]\n    Execute commands from a file in the current shell."),
+        ("test", "test: test [expr]\n    Evaluate a conditional expression."),
+        ("times", "times: times\n    Print process time totals."),
+        ("trap", "trap: trap [-lp] [[arg] signal_spec ...]\n    Trap signals and other events."),
+        ("true", "true: true\n    Return a successful result."),
+        ("type", "type: type [-afptP] name [name ...]\n    Display information about command type."),
+        ("typeset", "typeset: typeset [-aAfFgiIlnrtux] [name[=value] ...]\n    Set variable values and attributes."),
+        ("umask", "umask: umask [-p] [-S] [mode]\n    Display or set the file mode creation mask."),
+        ("unalias", "unalias: unalias [-a] name [name ...]\n    Remove aliases."),
+        ("unset", "unset: unset [-f] [-v] [-n] [name ...]\n    Remove values or functions."),
+        ("wait", "wait: wait [-fn] [-p var] [id ...]\n    Wait for job completion."),
+    ];
+
+    if args.len() == 1 {
+        println!("These shell commands are defined internally.  Type `help' to see this list.");
+        return 0;
+    }
+
+    let mut rc = 0;
+    for name in &args[1..] {
+        match entries.iter().find(|(cmd, _)| *cmd == name.as_str()) {
+            Some((_, text)) => println!("{}", text),
+            None => {
+                eprintln!("sfsh: help: no help topics match `{}'", name);
+                rc = 1;
+            }
+        }
+    }
+    rc
 }
 
 fn builtin_echo(args: &[String]) -> i32 {
@@ -2332,10 +2617,16 @@ fn printf_format_time(format: &str, epoch: i64) -> String {
 
 fn builtin_printf(args: &[String], vars: &mut ShellVars) -> i32 {
     let mut idx = 1usize;
+    if args.get(idx).map(|s| s.as_str()) == Some("--") {
+        idx += 1;
+    }
     let mut target: Option<String> = None;
     if args.get(idx).map(|s| s.as_str()) == Some("-v") {
         target = args.get(idx + 1).cloned();
         idx += 2;
+        if args.get(idx).map(|s| s.as_str()) == Some("--") {
+            idx += 1;
+        }
     }
     if idx >= args.len() {
         eprintln!("printf: usage: printf [-v var] format [arguments...]");
@@ -3085,8 +3376,9 @@ fn builtin_command(
             if verbose_verbose {
                 if let Some(alias) = aliases.get(name) {
                     println!("{} is aliased to {}", name, shell_quote(alias));
-                } else if funcs.contains_key(name) {
+                } else if let Some(body) = funcs.get(name) {
                     println!("{} is a function", name);
+                    println!("{}", format_function(name, body));
                 } else if is_shell_builtin(name) {
                     println!("{} is a shell builtin", name);
                 } else if let Ok(path) = which(name) {
@@ -3501,6 +3793,9 @@ fn declare_repr(name: &str, vars: &ShellVars) -> String {
     if vars.has_attr(name, 'c') {
         attrs.push('c');
     }
+    if vars.has_attr(name, 't') {
+        attrs.push('t');
+    }
     if vars.namerefs.contains_key(name) {
         attrs.push('n');
     }
@@ -3801,7 +4096,7 @@ fn builtin_declare(args: &[String], vars: &mut ShellVars, funcs: &HashMap<String
             }
             for c in &attrs {
                 match c {
-                    'a' | 'A' | 'c' | 'i' | 'l' | 'u' | 'n' | 'r' | 'x' => {
+                    'a' | 'A' | 'c' | 'i' | 'l' | 'u' | 'n' | 'r' | 't' | 'x' => {
                         vars.add_attr(&name, *c)
                     }
                     _ => {}

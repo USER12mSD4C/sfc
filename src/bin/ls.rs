@@ -25,6 +25,7 @@ List information about the FILEs (the current directory by default).\n\
   -R, --recursive            list subdirectories recursively\n\
   -S                         sort by file size, largest first\n\
   -t                         sort by time, newest first\n\
+      --time=WORD            with -l, show time as WORD instead of mtime\n\
   -1                         list one file per line\n\
       --color[=WHEN]         colorize the output\n\
       --help     display this help and exit\n\
@@ -50,6 +51,41 @@ enum SortBy {
     None,
     Version,
     Extension,
+}
+
+#[derive(Clone, Copy)]
+enum TimeField {
+    Mtime,
+    Atime,
+    Ctime,
+    Birth,
+}
+
+impl TimeField {
+    fn stamp(self, meta: &Metadata) -> (i64, i64) {
+        match self {
+            TimeField::Mtime => (meta.mtime(), meta.mtime_nsec()),
+            TimeField::Atime => (meta.atime(), meta.atime_nsec()),
+            TimeField::Ctime => (meta.ctime(), meta.ctime_nsec()),
+            TimeField::Birth => match meta.created() {
+                Ok(time) => match time.duration_since(std::time::UNIX_EPOCH) {
+                    Ok(d) => (d.as_secs() as i64, d.subsec_nanos() as i64),
+                    Err(_) => (meta.ctime(), meta.ctime_nsec()),
+                },
+                Err(_) => (meta.ctime(), meta.ctime_nsec()),
+            },
+        }
+    }
+}
+
+fn parse_time_field(value: &str) -> Result<TimeField, String> {
+    match value {
+        "mtime" | "modify" | "modification" => Ok(TimeField::Mtime),
+        "atime" | "access" | "use" => Ok(TimeField::Atime),
+        "ctime" | "status" => Ok(TimeField::Ctime),
+        "birth" | "creation" => Ok(TimeField::Birth),
+        _ => Err(format!("invalid argument '{value}' for '--time'")),
+    }
 }
 
 struct Options {
@@ -81,6 +117,7 @@ struct Options {
     dereference: bool,
     show_dir_itself: bool,
     time_style: Option<String>,
+    time_field: TimeField,
     colors: Colors,
     color_pending: Cell<bool>,
     paths: Vec<PathBuf>,
@@ -187,6 +224,7 @@ fn parse_args() -> Result<Options, String> {
         dereference: false,
         show_dir_itself: false,
         time_style: None,
+        time_field: TimeField::Mtime,
         colors: Colors::from_env(),
         color_pending: Cell::new(true),
         paths: Vec::new(),
@@ -309,6 +347,17 @@ fn parse_args() -> Result<Options, String> {
                 continue;
             }
 
+            if arg == "--time" {
+                let value = args
+                    .next()
+                    .ok_or("option requires an argument -- '--time'")?;
+                opts.time_field = parse_time_field(&value)?;
+                continue;
+            }
+            if let Some(value) = arg.strip_prefix("--time=") {
+                opts.time_field = parse_time_field(value)?;
+                continue;
+            }
             if arg == "--time-style" {
                 match args.next() {
                     Some(value) => opts.time_style = Some(value),
@@ -692,9 +741,11 @@ fn collect_entries(path: &Path, opts: &Options) -> io::Result<Vec<Entry>> {
         SortBy::Time => entries.sort_by(|a, b| {
             let am = a.metadata.as_ref().unwrap();
             let bm = b.metadata.as_ref().unwrap();
-            bm.mtime()
-                .cmp(&am.mtime())
-                .then_with(|| bm.mtime_nsec().cmp(&am.mtime_nsec()))
+            let (a_secs, a_nsecs) = opts.time_field.stamp(am);
+            let (b_secs, b_nsecs) = opts.time_field.stamp(bm);
+            b_secs
+                .cmp(&a_secs)
+                .then_with(|| b_nsecs.cmp(&a_nsecs))
                 .then_with(|| a.name.cmp(&b.name))
         }),
         SortBy::None => {}
@@ -1397,7 +1448,8 @@ fn print_long<W: Write>(
 
     for (links, user, group, size_str, meta, e) in rows {
         let perms = format_perms(meta.mode());
-        let time = format_time(meta.mtime(), meta.mtime_nsec(), opts.time_style.as_deref());
+        let (secs, nsecs) = opts.time_field.stamp(meta);
+        let time = format_time(secs, nsecs, opts.time_style.as_deref());
         let formatted = format_name(e, opts);
 
         let mut fields = vec![

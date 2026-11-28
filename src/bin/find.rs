@@ -46,6 +46,7 @@ enum Pred {
     Ls,
     Access(u32),
     Exec(Vec<String>),
+    ExecPlus(Vec<String>),
     Delete,
     Quit,
     True,
@@ -62,6 +63,12 @@ enum Expr {
     Pred(Pred),
 }
 
+/// Accumulated arguments for a deferred `-exec ... {} +` action.
+struct ExecBatch {
+    args: Vec<String>,
+    paths: Vec<PathBuf>,
+}
+
 fn has_action(e: &Expr) -> bool {
     match e {
         Expr::Pred(
@@ -71,6 +78,7 @@ fn has_action(e: &Expr) -> bool {
             | Pred::Fprintf(_, _)
             | Pred::Fls(_)
             | Pred::Exec(_)
+            | Pred::ExecPlus(_)
             | Pred::Delete
             | Pred::Quit
             | Pred::Prune
@@ -104,6 +112,8 @@ struct Ctx<'a> {
     now: (i64, u32),
     out: &'a mut dyn Write,
     files: HashMap<PathBuf, BufWriter<File>>,
+    exec_batches: Vec<ExecBatch>,
+    exec_failed: bool,
 }
 
 impl Ctx<'_> {
@@ -308,8 +318,8 @@ impl ExprParser {
         let pred = match flag.as_str() {
             "-name" => Pred::Name(self.need_arg(&flag), false),
             "-iname" => Pred::Name(self.need_arg(&flag), true),
-            "-path" => Pred::PathPat(self.need_arg(&flag), false),
-            "-ipath" => Pred::PathPat(self.need_arg(&flag), true),
+            "-path" | "-wholename" => Pred::PathPat(self.need_arg(&flag), false),
+            "-ipath" | "-iwholename" => Pred::PathPat(self.need_arg(&flag), true),
             "-regex" => Pred::RegexPat(self.need_arg(&flag), false),
             "-iregex" => Pred::RegexPat(self.need_arg(&flag), true),
             "-type" => {
@@ -423,8 +433,10 @@ impl ExprParser {
             }
             "-exec" | "-execdir" => {
                 let mut parts = Vec::new();
+                let mut plus = false;
                 while let Some(a) = self.next() {
                     if a == ";" || a == "+" {
+                        plus = a == "+";
                         break;
                     }
                     parts.push(a);
@@ -432,7 +444,11 @@ impl ExprParser {
                 if parts.is_empty() {
                     usage("missing command after -exec");
                 }
-                Pred::Exec(parts)
+                if plus {
+                    Pred::ExecPlus(parts)
+                } else {
+                    Pred::Exec(parts)
+                }
             }
             "-delete" => Pred::Delete,
             "-quit" => Pred::Quit,
@@ -1345,11 +1361,30 @@ fn eval_pred(p: &Pred, ctx: &mut Ctx) -> bool {
             for part in parts {
                 args.push(part.replace("{}", ctx.path.as_os_str().to_string_lossy().as_ref()));
             }
-            Command::new(&args[0])
+            let ok = Command::new(&args[0])
                 .args(&args[1..])
                 .status()
                 .map(|s| s.success())
-                .unwrap_or(false)
+                .unwrap_or(false);
+            if !ok {
+                ctx.exec_failed = true;
+            }
+            ok
+        }
+        Pred::ExecPlus(parts) => {
+            // GNU find defers -exec ... {} + until the end of the traversal
+            // batch: every matching path becomes one additional argument to a
+            // single invocation of the command.
+            let path = ctx.path.to_path_buf();
+            if let Some(batch) = ctx.exec_batches.iter_mut().find(|b| b.args.as_slice() == parts.as_slice()) {
+                batch.paths.push(path);
+            } else {
+                ctx.exec_batches.push(ExecBatch {
+                    args: parts.clone(),
+                    paths: vec![path],
+                });
+            }
+            true
         }
         Pred::Delete => {
             let ft = file_type(&ctx.path);
@@ -1506,6 +1541,44 @@ fn eval(expr: &Expr, ctx: &mut Ctx) -> bool {
     }
 }
 
+/// Run the deferred `-exec ... {} +` commands after the traversal.
+fn run_exec_batches(ctx: &mut Ctx) {
+    let mut failed = false;
+    for batch in &ctx.exec_batches {
+        if batch.paths.is_empty() {
+            // GNU find does not invoke the command when nothing matched.
+            continue;
+        }
+        let mut args = Vec::new();
+        let mut substituted = false;
+        for part in &batch.args {
+            if part.contains("{}") {
+                for path in &batch.paths {
+                    args.push(part.replace("{}", path.to_string_lossy().as_ref()));
+                }
+                substituted = true;
+            } else {
+                args.push(part.clone());
+            }
+        }
+        if !substituted {
+            args.extend(batch.paths.iter().map(|p| p.to_string_lossy().into_owned()));
+        }
+        let ok = Command::new(&args[0])
+            .args(&args[1..])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !ok {
+            failed = true;
+        }
+    }
+    ctx.exec_batches.clear();
+    if failed {
+        ctx.exec_failed = true;
+    }
+}
+
 fn visit(path: &Path, depth: i32, opts: &Options, ctx: &mut Ctx) {
     if ctx.quit {
         return;
@@ -1585,6 +1658,8 @@ fn main() {
         now,
         out: &mut out,
         files,
+        exec_batches: Vec::new(),
+        exec_failed: false,
     };
     for path in &opts.paths {
         ctx.root = path.clone();
@@ -1594,4 +1669,9 @@ fn main() {
         }
     }
     let _ = ctx.out.flush();
+    run_exec_batches(&mut ctx);
+    let _ = ctx.out.flush();
+    if ctx.exec_failed {
+        std::process::exit(1);
+    }
 }
