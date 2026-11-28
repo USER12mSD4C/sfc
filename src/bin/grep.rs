@@ -1,6 +1,6 @@
 use sfc::regex::{char_ranges_to_bytes, Mode, Regex};
-use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::fs;
+use std::io::{self, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -34,6 +34,10 @@ Search for PATTERNS in each FILE.\n\
       --exclude=GLOB        skip files whose name matches GLOB\n\
       --exclude-dir=GLOB    skip directories whose name matches GLOB\n\
   -z, --null-data           separate lines by NUL bytes\n\
+  -m, --max-count=NUM       stop after NUM matching lines\n\
+  -Z, --null                output a NUL after file names\n\
+  -I                        ignore binary files\n\
+  -a, --text                process binary files as text\n\
       --help                display this help and exit\n\
       --version             output version information and exit\n";
 
@@ -54,6 +58,10 @@ struct Options {
     files_with: bool,
     files_without: bool,
     quiet: bool,
+    max_count: Option<usize>,
+    null_filename: bool,
+    binary_as_text: bool,
+    ignore_binary: bool,
     line_number: bool,
     byte_offset: bool,
     only_matching: bool,
@@ -83,6 +91,10 @@ impl Default for Options {
             files_with: false,
             files_without: false,
             quiet: false,
+            max_count: None,
+            null_filename: false,
+            binary_as_text: false,
+            ignore_binary: false,
             line_number: false,
             byte_offset: false,
             only_matching: false,
@@ -153,6 +165,16 @@ fn parse_args() -> Options {
             "-l" | "--files-with-matches" => o.files_with = true,
             "-L" | "--files-without-match" => o.files_without = true,
             "-q" | "--quiet" | "--silent" => o.quiet = true,
+            "-m" | "--max-count" => {
+                let v = val!();
+                o.max_count = Some(v.parse().unwrap_or_else(|_| usage("invalid max count")));
+            }
+            "-Z" | "--null" => o.null_filename = true,
+            "-I" => {
+                o.ignore_binary = true;
+                o.binary_as_text = false;
+            }
+            "-a" | "--text" => o.binary_as_text = true,
             "-n" | "--line-number" => o.line_number = true,
             "-b" | "--byte-offset" => o.byte_offset = true,
             "-o" | "--only-matching" => o.only_matching = true,
@@ -188,6 +210,10 @@ fn parse_args() -> Options {
             _ if a.starts_with("--exclude=") => o.excludes.push(a[10..].to_string()),
             _ if a.starts_with("--exclude-dir=") => o.exclude_dirs.push(a[14..].to_string()),
             _ if a.starts_with("--color=") || a.starts_with("--colour=") => {}
+            _ if a.starts_with("--max-count=") => {
+                let v = &a[12..];
+                o.max_count = Some(v.parse().unwrap_or_else(|_| usage("invalid max count")));
+            }
             _ if a.starts_with('-') && a.len() > 1 => {
                 let mut chars = a[1..].chars().peekable();
                 while let Some(c) = chars.next() {
@@ -202,6 +228,22 @@ fn parse_args() -> Options {
                         'l' => o.files_with = true,
                         'L' => o.files_without = true,
                         'q' => o.quiet = true,
+                        'm' => {
+                            let rest: String = chars.clone().collect();
+                            let v = if rest.is_empty() { val!() } else { rest };
+                            o.max_count =
+                                Some(v.parse().unwrap_or_else(|_| usage("invalid max count")));
+                            break;
+                        }
+                        'Z' => o.null_filename = true,
+                        'I' => {
+                            o.ignore_binary = true;
+                            o.binary_as_text = false;
+                        }
+                        'a' => {
+                            o.binary_as_text = true;
+                            o.ignore_binary = false;
+                        }
                         'n' => o.line_number = true,
                         'b' => o.byte_offset = true,
                         'o' => o.only_matching = true,
@@ -465,8 +507,13 @@ fn scan<R: Read>(reader: R, matcher: &Matcher, delim: u8) -> io::Result<Vec<Hit>
 fn prefix(opts: &Options, name: &str, hit: &Hit, multi: bool) -> String {
     let mut p = String::new();
     if opts.with_filename.unwrap_or(multi) && !name.is_empty() {
-        p.push_str(name);
-        p.push(':');
+        if opts.null_filename {
+            p.push_str(name);
+            p.push('\0');
+        } else {
+            p.push_str(name);
+            p.push(':');
+        }
     }
     if opts.line_number {
         p.push_str(&hit.line.to_string());
@@ -492,7 +539,11 @@ fn emit_hits<W: Write>(
             out,
             "{}{}",
             if opts.with_filename.unwrap_or(multi) && !name.is_empty() {
-                format!("{name}:")
+                if opts.null_filename {
+                    format!("{name}\0")
+                } else {
+                    format!("{name}:")
+                }
             } else {
                 String::new()
             },
@@ -506,6 +557,7 @@ fn emit_hits<W: Write>(
         .iter()
         .enumerate()
         .filter_map(|(i, h)| (!h.ranges.is_empty()).then_some(i))
+        .take(opts.max_count.unwrap_or(usize::MAX))
         .collect();
     let mut printed: Vec<usize> = Vec::new();
     for &idx in &matches {
@@ -536,6 +588,11 @@ fn emit_hits<W: Write>(
         }
     }
     Ok(())
+}
+
+fn is_binary(data: &[u8]) -> bool {
+    let limit = data.len().min(8192);
+    data[..limit].contains(&0)
 }
 
 fn lower_pattern(p: &str) -> String {
@@ -608,7 +665,16 @@ fn main() -> ExitCode {
 
     if files.is_empty() {
         let name = "";
-        let hits = match scan(io::stdin().lock(), &matcher, if opts.null_data { 0 } else { b'\n' }) {
+        let mut data = Vec::new();
+        if let Err(e) = io::stdin().lock().read_to_end(&mut data) {
+            eprintln!("grep: {e}");
+            return ExitCode::from(2);
+        }
+        let binary = !opts.null_data && is_binary(&data) && !opts.binary_as_text;
+        if binary && opts.ignore_binary {
+            return ExitCode::from(1);
+        }
+        let hits = match scan(Cursor::new(&data), &matcher, if opts.null_data { 0 } else { b'\n' }) {
             Ok(h) => h,
             Err(e) => {
                 eprintln!("grep: {e}");
@@ -626,13 +692,15 @@ fn main() -> ExitCode {
             } else if opts.files_without && !matched {
                 writeln!(out, "(standard input)").ok();
             }
+        } else if binary && matched {
+            eprintln!("grep: (standard input): binary file matches");
         } else {
             emit_hits(&mut out, &opts, name, &hits, multi).ok();
         }
     } else {
         for path in &files {
-            let file = match File::open(path) {
-                Ok(f) => f,
+            let data = match fs::read(path) {
+                Ok(d) => d,
                 Err(e) => {
                     eprintln!("grep: {}: {}", path.display(), e);
                     had_error = true;
@@ -640,7 +708,11 @@ fn main() -> ExitCode {
                 }
             };
             let name = path.to_string_lossy().into_owned();
-            let hits = match scan(file, &matcher, if opts.null_data { 0 } else { b'\n' }) {
+            let binary = !opts.null_data && is_binary(&data) && !opts.binary_as_text;
+            if binary && opts.ignore_binary {
+                continue;
+            }
+            let hits = match scan(Cursor::new(&data), &matcher, if opts.null_data { 0 } else { b'\n' }) {
                 Ok(h) => h,
                 Err(e) => {
                     eprintln!("grep: {}: {}", path.display(), e);
@@ -655,12 +727,24 @@ fn main() -> ExitCode {
             }
             if opts.files_with {
                 if matched {
-                    writeln!(out, "{name}").ok();
+                    if opts.null_filename {
+                        out.write_all(name.as_bytes()).ok();
+                        out.write_all(&[0]).ok();
+                    } else {
+                        writeln!(out, "{name}").ok();
+                    }
                 }
             } else if opts.files_without {
                 if !matched {
-                    writeln!(out, "{name}").ok();
+                    if opts.null_filename {
+                        out.write_all(name.as_bytes()).ok();
+                        out.write_all(&[0]).ok();
+                    } else {
+                        writeln!(out, "{name}").ok();
+                    }
                 }
+            } else if binary && matched {
+                eprintln!("grep: {name}: binary file matches");
             } else {
                 emit_hits(&mut out, &opts, &name, &hits, multi).ok();
             }

@@ -19,6 +19,8 @@ enum Pred {
     Size(char, i8, i64),
     Time(char, i8, i64),
     Newer(PathBuf),
+    NewerMt(i64, u32),
+    Inum(i8, i64),
     Perm(u32, u8),
     Empty,
     Links(i8, i64),
@@ -291,6 +293,15 @@ impl ExprParser {
                 Pred::Time('C', s, n)
             }
             "-newer" => Pred::Newer(PathBuf::from(self.need_arg(&flag))),
+            "-newermt" => {
+                let v = self.need_arg(&flag);
+                let (secs, nanos) = parse_date(&v).unwrap_or_else(|| usage(&format!("invalid date '{v}' to '{flag}'")));
+                Pred::NewerMt(secs, nanos)
+            }
+            "-inum" => {
+                let (s, n) = self.need_number(&flag);
+                Pred::Inum(s, n)
+            }
             "-perm" => {
                 let v = self.need_arg(&flag);
                 parse_perm(&v)
@@ -346,6 +357,309 @@ impl ExprParser {
     }
 }
 
+fn now_time() -> (i64, u32) {
+    match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(d) => (d.as_secs() as i64, d.subsec_nanos()),
+        Err(_) => (0, 0),
+    }
+}
+
+#[repr(C)]
+struct Tm {
+    tm_sec: i32,
+    tm_min: i32,
+    tm_hour: i32,
+    tm_mday: i32,
+    tm_mon: i32,
+    tm_year: i32,
+    tm_wday: i32,
+    tm_yday: i32,
+    tm_isdst: i32,
+    tm_gmtoff: i64,
+    tm_zone: *const u8,
+}
+
+extern "C" {
+    fn localtime_r(timep: *const i64, result: *mut Tm) -> *mut Tm;
+}
+
+fn local_offset(secs: i64) -> i64 {
+    unsafe {
+        let t = secs;
+        let mut tm: Tm = std::mem::zeroed();
+        if localtime_r(&t, &mut tm).is_null() {
+            0
+        } else {
+            tm.tm_gmtoff
+        }
+    }
+}
+
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = y - if m <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = m + if m > 2 { -3 } else { 9 };
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+fn civil_from_days(z: i64) -> (i64, i64, i64) {
+    let z = z + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    (y + if m <= 2 { 1 } else { 0 }, m, d)
+}
+
+fn days_in_month(y: i64, m: i64) -> i64 {
+    match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) => 29,
+        2 => 28,
+        _ => 0,
+    }
+}
+
+fn local_parts(secs: i64) -> (i64, i64, i64, i64, i64, i64) {
+    let local = secs + local_offset(secs);
+    let days = local.div_euclid(86400);
+    let rem = local.rem_euclid(86400);
+    let (y, m, d) = civil_from_days(days);
+    (y, m, d, rem / 3600, (rem % 3600) / 60, rem % 60)
+}
+
+fn epoch_from_parts(y: i64, m: i64, d: i64, h: i64, mi: i64, s: i64, nano: u32, tz: Option<i64>) -> Option<(i64, u32)> {
+    if !(1..=12).contains(&m) || d < 1 || d > days_in_month(y, m) || !(0..=23).contains(&h)
+        || !(0..=59).contains(&mi) || !(0..=60).contains(&s)
+    {
+        return None;
+    }
+    let local = days_from_civil(y, m, d) * 86400 + h * 3600 + mi * 60 + s.min(59);
+    let epoch = match tz {
+        Some(off) => local - off,
+        None => {
+            let off = local_offset(now_time().0);
+            let mut e = local - off;
+            let off2 = local_offset(e);
+            if off2 != off {
+                e = local - off2;
+            }
+            e
+        }
+    };
+    Some((epoch, nano))
+}
+
+fn read_digits(b: &[u8], i: &mut usize, max: Option<usize>) -> Option<i64> {
+    let start = *i;
+    while *i < b.len() && b[*i].is_ascii_digit() && max.map_or(true, |n| *i - start < n) {
+        *i += 1;
+    }
+    if *i == start {
+        return None;
+    }
+    std::str::from_utf8(&b[start..*i]).ok()?.parse().ok()
+}
+
+fn parse_rel_date(s: &str, now: (i64, u32)) -> Option<(i64, u32)> {
+    let (secs, nanos) = now;
+    let lower = s.to_ascii_lowercase();
+    let mut words: Vec<&str> = lower.split_whitespace().collect();
+    if words.first() == Some(&"in") {
+        words.remove(0);
+    }
+    let n: i64 = match words.first()? {
+        &"a" | &"an" | &"one" => 1,
+        &"two" => 2,
+        &"three" => 3,
+        &"four" => 4,
+        &"five" => 5,
+        &"six" => 6,
+        &"seven" => 7,
+        &"eight" => 8,
+        &"nine" => 9,
+        &"ten" => 10,
+        v => v.parse().ok()?,
+    };
+    let unit = match words.get(1)?.trim_end_matches('s') {
+        "s" | "sec" | "second" => 0,
+        "min" | "minute" => 1,
+        "h" | "hr" | "hour" => 2,
+        "d" | "day" => 3,
+        "w" | "wk" | "week" => 4,
+        "m" | "mon" | "month" => 5,
+        "y" | "yr" | "year" => 6,
+        _ => return None,
+    };
+    let ago = matches!(words.get(2).copied(), Some("ago") | Some("before"));
+    let signed = if ago { -n } else { n };
+    if unit <= 4 {
+        let mult = [1i64, 60, 3600, 86400, 604800][unit];
+        Some((secs.saturating_add(signed.saturating_mul(mult)), nanos))
+    } else {
+        let (y, m, d, h, mi, se) = local_parts(secs);
+        let months = y * 12 + (m - 1) + signed.saturating_mul(if unit == 6 { 12 } else { 1 });
+        let ny = months.div_euclid(12);
+        let nm = months.rem_euclid(12) + 1;
+        epoch_from_parts(ny, nm, d.min(days_in_month(ny, nm)), h, mi, se, nanos, None)
+    }
+}
+
+fn parse_iso_date(s: &str) -> Option<(i64, u32)> {
+    let b = s.as_bytes();
+    if !b.first().map(|c| c.is_ascii_digit()).unwrap_or(false) {
+        return None;
+    }
+    let mut i = 0;
+    let (y, m, d) = if s.len() == 8 && b.iter().all(|c| c.is_ascii_digit()) {
+        (
+            read_digits(b, &mut i, Some(4))?,
+            read_digits(b, &mut i, Some(2))?,
+            read_digits(b, &mut i, Some(2))?,
+        )
+    } else {
+        let y = read_digits(b, &mut i, Some(4))?;
+        let sep = if i < b.len() && (b[i] == b'-' || b[i] == b'/') {
+            let c = b[i];
+            i += 1;
+            Some(c)
+        } else {
+            None
+        };
+        let m = read_digits(b, &mut i, None)?;
+        if let Some(c) = sep {
+            if i >= b.len() || b[i] != c {
+                return None;
+            }
+            i += 1;
+        }
+        let d = read_digits(b, &mut i, None)?;
+        if sep.is_some() && d > 31 && (1..=12).contains(&y) {
+            (d, y, m)
+        } else {
+            (y, m, d)
+        }
+    };
+    let mut h = 0;
+    let mut mi = 0;
+    let mut sec = 0;
+    let mut nano = 0u32;
+    let mut tz = None;
+    if i < b.len() && matches!(b[i], b'T' | b't' | b' ') {
+        i += 1;
+    }
+    if i < b.len() && b[i].is_ascii_digit() {
+        h = read_digits(b, &mut i, Some(2))?;
+        if i < b.len() && b[i] == b':' {
+            i += 1;
+            mi = read_digits(b, &mut i, Some(2))?;
+            if i < b.len() && b[i] == b':' {
+                i += 1;
+                sec = read_digits(b, &mut i, Some(2))?;
+            }
+        }
+        if i < b.len() && b[i] == b'.' {
+            i += 1;
+            let start = i;
+            while i < b.len() && b[i].is_ascii_digit() {
+                i += 1;
+            }
+            let mut factor = 100_000_000u32;
+            for ch in s.as_bytes()[start..i].iter().take(9) {
+                nano += (ch - b'0') as u32 * factor;
+                factor /= 10;
+            }
+        }
+    }
+    if i < b.len() {
+        match b[i] {
+            b'Z' | b'z' => {
+                tz = Some(0);
+                i += 1;
+            }
+            b'+' | b'-' => {
+                let neg = b[i] == b'-';
+                i += 1;
+                let oh = read_digits(b, &mut i, Some(2))?;
+                let om = if i < b.len() && b[i] == b':' {
+                    i += 1;
+                    read_digits(b, &mut i, Some(2))?
+                } else if i < b.len() && b[i].is_ascii_digit() {
+                    read_digits(b, &mut i, Some(2))?
+                } else {
+                    0
+                };
+                let off = oh * 3600 + om * 60;
+                tz = Some(if neg { -off } else { off });
+            }
+            b' ' => i += 1,
+            _ => return None,
+        }
+    }
+    if i != b.len() {
+        return None;
+    }
+    epoch_from_parts(y, m, d, h, mi, sec, nano, tz)
+}
+
+fn parse_text_date(s: &str, now: (i64, u32)) -> Option<(i64, u32)> {
+    const MONTHS: [&str; 12] = [
+        "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+    ];
+    let clean = s.replace(',', " ");
+    let lower = clean.to_ascii_lowercase();
+    let words: Vec<&str> = lower.split_whitespace().collect();
+    let pos = words.iter().position(|w| MONTHS.iter().any(|m| m.starts_with(w) && w.len() >= 3))?;
+    let month = MONTHS.iter().position(|m| m.starts_with(words[pos])).unwrap_or(0) as i64 + 1;
+    let nums: Vec<i64> = words.iter().filter_map(|w| w.parse::<i64>().ok()).collect();
+    let (day, year) = match nums.len() {
+        0 => (1, local_parts(now.0).0),
+        1 => {
+            if nums[0] > 31 {
+                (1, nums[0])
+            } else {
+                (nums[0], local_parts(now.0).0)
+            }
+        }
+        _ => {
+            if nums[0] > 31 {
+                (nums[1], nums[0])
+            } else {
+                (nums[0], nums[1])
+            }
+        }
+    };
+    epoch_from_parts(year, month, day, 0, 0, 0, 0, None)
+}
+
+fn parse_date(s: &str) -> Option<(i64, u32)> {
+    let s = s.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(rest) = s.strip_prefix('@') {
+        return rest.parse::<i64>().ok().map(|v| (v, 0));
+    }
+    let now = now_time();
+    match s.to_ascii_lowercase().as_str() {
+        "now" | "today" => return Some(now),
+        "yesterday" => return Some((now.0 - 86400, now.1)),
+        "tomorrow" => return Some((now.0 + 86400, now.1)),
+        _ => {}
+    }
+    parse_rel_date(s, now)
+        .or_else(|| parse_iso_date(s))
+        .or_else(|| parse_text_date(s, now))
+}
+
 fn parse_size(s: &str) -> Pred {
     let (sign, body) = match s.as_bytes().first() {
         Some(b'+') => (1i8, &s[1..]),
@@ -360,13 +674,106 @@ fn parse_size(s: &str) -> Pred {
     Pred::Size(unit, sign, n)
 }
 
+fn symbolic_perm_bits(c: u8, who: u32) -> Option<u32> {
+    let mut out = 0u32;
+    if who & 0o400 != 0 {
+        out |= match c {
+            b'r' => 0o400,
+            b'w' => 0o200,
+            b'x' | b'X' => 0o100,
+            b's' | b'u' => 0o400,
+            b'g' => 0o040,
+            b'o' => 0o004,
+            _ => 0,
+        };
+    }
+    if who & 0o040 != 0 {
+        out |= match c {
+            b'r' => 0o040,
+            b'w' => 0o020,
+            b'x' | b'X' => 0o010,
+            b's' | b'g' => 0o040,
+            b'u' => 0o400,
+            b'o' => 0o004,
+            _ => 0,
+        };
+    }
+    if who & 0o004 != 0 {
+        out |= match c {
+            b'r' => 0o004,
+            b'w' => 0o002,
+            b'x' | b'X' => 0o001,
+            b't' => 0o001,
+            b'u' => 0o400,
+            b'g' => 0o040,
+            _ => 0,
+        };
+    }
+    if c == b's' && who & 0o400 != 0 {
+        out |= 0o4000;
+    }
+    if c == b's' && who & 0o040 != 0 {
+        out |= 0o2000;
+    }
+    if c == b't' && who & 0o004 != 0 {
+        out |= 0o1000;
+    }
+    if out == 0 && !matches!(c, b't' | b's' | b'u' | b'g' | b'o') {
+        return None;
+    }
+    Some(out)
+}
+
+fn symbolic_perm(s: &str) -> Option<u32> {
+    let mut mask = 0u32;
+    for clause in s.split(',') {
+        let b = clause.as_bytes();
+        let mut i = 0;
+        let mut who = 0u32;
+        while i < b.len() && matches!(b[i], b'u' | b'g' | b'o' | b'a') {
+            who |= match b[i] {
+                b'u' => 0o400,
+                b'g' => 0o040,
+                b'o' => 0o004,
+                _ => 0o777,
+            };
+            i += 1;
+        }
+        if who == 0 {
+            who = 0o777;
+        }
+        let op = *b.get(i)?;
+        if !matches!(op, b'+' | b'-' | b'=') {
+            return None;
+        }
+        i += 1;
+        let mut bits = 0u32;
+        let mut count = 0;
+        while i < b.len() {
+            bits |= symbolic_perm_bits(b[i], who)?;
+            count += 1;
+            i += 1;
+        }
+        if count == 0 {
+            return None;
+        }
+        if op != b'-' {
+            mask |= bits;
+        }
+    }
+    Some(mask & 0o7777)
+}
+
 fn parse_perm(s: &str) -> Pred {
-    if let Some(rest) = s.strip_prefix('-') {
-        Pred::Perm(u32::from_str_radix(rest, 8).unwrap_or(0), 1)
-    } else if let Some(rest) = s.strip_prefix('/') {
-        Pred::Perm(u32::from_str_radix(rest, 8).unwrap_or(0), 2)
+    let (how, body) = match s.as_bytes().first() {
+        Some(b'-') => (1, &s[1..]),
+        Some(b'/') => (2, &s[1..]),
+        _ => (0, s),
+    };
+    if body.as_bytes().first().map(|b| b.is_ascii_digit()).unwrap_or(false) {
+        Pred::Perm(u32::from_str_radix(body, 8).unwrap_or(0), how)
     } else {
-        Pred::Perm(u32::from_str_radix(s, 8).unwrap_or(0), 0)
+        Pred::Perm(symbolic_perm(body).unwrap_or(0), how)
     }
 }
 
@@ -508,6 +915,17 @@ fn eval_pred(p: &Pred, ctx: &mut Ctx) -> bool {
             let (Some(m), Some(o)) = (meta.as_ref(), fs::metadata(other).ok()) else { return false };
             m.modified().ok() > o.modified().ok()
         }
+        Pred::NewerMt(secs, nanos) => match &meta {
+            Some(m) => match m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()) {
+                Some(d) => {
+                    let stamp = (d.as_secs() as i64, d.subsec_nanos());
+                    stamp > (*secs, *nanos)
+                }
+                None => false,
+            },
+            None => false,
+        },
+        Pred::Inum(sign, n) => meta.as_ref().map(|m| cmp_signed(m.ino() as i64, *sign, *n)).unwrap_or(false),
         Pred::Perm(mode, how) => match &meta {
             Some(m) => {
                 let actual = m.permissions().mode() & 0o7777;

@@ -21,7 +21,12 @@ enum Address {
     Line(usize),
     Last,
     Regex(Regex),
+    /// `N~M`: lines N, N+M, N+2M, ... (N == 0 means every M-th line).
     Step(usize, usize),
+    /// `+N`: the N-th line after the one that started the range.
+    Relative(usize),
+    /// `~N` as a second address: the next multiple of N after the start.
+    StepTo(usize),
 }
 
 #[derive(Clone)]
@@ -40,7 +45,11 @@ enum Command {
         nth: usize,
     },
     Delete,
+    /// `D`: delete the first line of the pattern space and restart the script.
+    DeleteFirst,
     Print,
+    /// `P`: print the pattern space up to (but not including) the first newline.
+    PrintFirst,
     Append(String),
     Insert(String),
     Change(String),
@@ -52,9 +61,15 @@ enum Command {
     Hold(bool),
     Get(bool),
     Exchange,
+    File,
+    List,
     Branch(Option<String>),
     BranchIf(Option<String>),
     Label(String),
+}
+
+fn make_instruction(range: Range, negated: bool, cmd: Command) -> Instruction {
+    Instruction { range, negated, cmd, active: false, range_start_line: None }
 }
 
 #[derive(Clone)]
@@ -63,6 +78,8 @@ struct Instruction {
     negated: bool,
     cmd: Command,
     active: bool,
+    /// Input line on which the current (two-address) range started.
+    range_start_line: Option<usize>,
 }
 
 struct Options {
@@ -279,10 +296,18 @@ fn parse_address(s: &str, mode: Mode) -> Result<Address, String> {
     if s == "$" {
         return Ok(Address::Last);
     }
+    if let Some(n) = s.strip_prefix('~') {
+        let step: usize = n.parse().map_err(|_| "invalid address".to_string())?;
+        return Ok(Address::StepTo(step.max(1)));
+    }
     if let Some((a, b)) = s.split_once('~') {
-        let step: usize = a.parse().map_err(|_| "invalid address".to_string())?;
-        let first: usize = b.parse().map_err(|_| "invalid address".to_string())?;
-        return Ok(Address::Step(step.max(1), first.max(1)));
+        let first: usize = a.parse().map_err(|_| "invalid address".to_string())?;
+        let step: usize = b.parse().map_err(|_| "invalid address".to_string())?;
+        return Ok(Address::Step(first, step.max(1)));
+    }
+    if let Some(n) = s.strip_prefix('+') {
+        let n: usize = n.parse().map_err(|_| "invalid address".to_string())?;
+        return Ok(Address::Relative(n));
     }
     if let Ok(n) = s.parse() {
         return Ok(Address::Line(n));
@@ -399,11 +424,13 @@ fn parse_instruction(raw: &str, mode: Mode) -> Result<Instruction, String> {
             end_addr = Some(Address::Last);
             pos += 1;
         } else {
-            let mut j = 0;
-            while j < rest.len() && rest.as_bytes()[j].is_ascii_digit() {
+            // A second address may be a line number, a step address, or `+N`
+            // (a line relative to the one that started the range).
+            let mut j = if rest.starts_with('+') { 1 } else { 0 };
+            while j < rest.len() && (rest.as_bytes()[j].is_ascii_digit() || rest.as_bytes()[j] == b'~') {
                 j += 1;
             }
-            if j == 0 {
+            if j == 0 || (rest.starts_with('+') && j == 1) {
                 return Err("expected address after ','".to_string());
             }
             end_addr = Some(parse_address(&rest[..j], mode)?);
@@ -413,14 +440,22 @@ fn parse_instruction(raw: &str, mode: Mode) -> Result<Instruction, String> {
     while bytes.get(pos) == Some(&b';') || bytes.get(pos) == Some(&b' ') {
         pos += 1;
     }
+    // GNU sed allows `!` after an address as well as at the start of a
+    // command (e.g. `$!b label`).
+    while bytes.get(pos) == Some(&b'!') {
+        negated = !negated;
+        pos += 1;
+    }
+    while bytes.get(pos) == Some(&b';') || bytes.get(pos) == Some(&b' ') {
+        pos += 1;
+    }
     let cmd = &s[pos..];
     if cmd.is_empty() {
-        return Ok(Instruction {
-            range: Range { start: start_addr, end: end_addr },
+        return Ok(make_instruction(
+            Range { start: start_addr, end: end_addr },
             negated,
-            cmd: Command::Label(String::new()),
-            active: false,
-        });
+            Command::Label(String::new()),
+        ));
     }
     let first = cmd.as_bytes()[0];
     let rest = &cmd[1..];
@@ -464,7 +499,9 @@ fn parse_instruction(raw: &str, mode: Mode) -> Result<Instruction, String> {
             }
         }
         b'd' => Command::Delete,
+        b'D' => Command::DeleteFirst,
         b'p' => Command::Print,
+        b'P' => Command::PrintFirst,
         b'a' => Command::Append(unescape_text(rest.trim_start_matches('\\').trim_start())),
         b'i' => Command::Insert(unescape_text(rest.trim_start_matches('\\').trim_start())),
         b'c' => Command::Change(unescape_text(rest.trim_start_matches('\\').trim_start())),
@@ -494,17 +531,18 @@ fn parse_instruction(raw: &str, mode: Mode) -> Result<Instruction, String> {
         b'g' => Command::Get(false),
         b'G' => Command::Get(true),
         b'x' => Command::Exchange,
+        b'F' => Command::File,
+        b'l' => Command::List,
         b'b' => Command::Branch(if rest.trim().is_empty() { None } else { Some(rest.trim().to_string()) }),
         b't' => Command::BranchIf(if rest.trim().is_empty() { None } else { Some(rest.trim().to_string()) }),
         b':' => Command::Label(rest.trim().to_string()),
         _ => return Err(format!("unknown command: '{first}'")),
     };
-    Ok(Instruction {
-        range: Range { start: start_addr, end: end_addr },
+    Ok(make_instruction(
+        Range { start: start_addr, end: end_addr },
         negated,
-        cmd: command,
-        active: false,
-    })
+        command,
+    ))
 }
 
 fn parse_script(script: &str, mode: Mode) -> Result<Vec<Instruction>, String> {
@@ -523,7 +561,31 @@ fn address_matches(addr: &Address, line: usize, text: &str, last: usize) -> bool
         Address::Line(n) => line == *n,
         Address::Last => line == last,
         Address::Regex(re) => re.is_match(text),
-        Address::Step(step, first) => line >= *first && (line - first) % step == 0,
+        // `N~M` starts at N and then advances by M.  `0~M` selects every
+        // multiple of M.
+        Address::Step(first, step) => {
+            if *first == 0 {
+                line % step == 0
+            } else {
+                line >= *first && (line - first) % step == 0
+            }
+        }
+        // Relative/step-to addresses are only meaningful as range ends.
+        Address::Relative(_) | Address::StepTo(_) => false,
+    }
+}
+
+fn range_end_matches(
+    addr: &Address,
+    line: usize,
+    text: &str,
+    last: usize,
+    start_line: Option<usize>,
+) -> bool {
+    match addr {
+        Address::Relative(n) => start_line.is_some_and(|start| line == start + n),
+        Address::StepTo(step) => start_line.is_some_and(|start| line > start && line % step == 0),
+        _ => address_matches(addr, line, text, last),
     }
 }
 
@@ -534,6 +596,8 @@ struct SedState {
     substituted: bool,
     quit: bool,
     auto_print: bool,
+    /// Set by `D` when the script must restart on the current pattern space.
+    restart: bool,
     appended: Vec<String>,
 }
 
@@ -543,6 +607,7 @@ fn run_script(
     idx: &mut usize,
     delim: u8,
     quiet: bool,
+    filename: Option<&str>,
     out: &mut impl Write,
     state: &mut SedState,
 ) -> io::Result<()> {
@@ -554,17 +619,29 @@ fn run_script(
             (Some(start), None) => address_matches(start, state.line, &state.pattern, lines.len()),
             (Some(start), Some(end)) => {
                 if inst.active {
-                    if address_matches(end, state.line, &state.pattern, lines.len()) {
+                    if range_end_matches(end, state.line, &state.pattern, lines.len(), inst.range_start_line) {
                         inst.active = false;
+                        inst.range_start_line = None;
                     }
                     true
                 } else if address_matches(start, state.line, &state.pattern, lines.len()) {
-                    if address_matches(end, state.line, &state.pattern, lines.len()) {
-                        false
+                    inst.range_start_line = Some(state.line);
+                    let end_hit = range_end_matches(
+                        end,
+                        state.line,
+                        &state.pattern,
+                        lines.len(),
+                        inst.range_start_line,
+                    );
+                    if end_hit {
+                        inst.active = false;
+                        inst.range_start_line = None;
                     } else {
                         inst.active = true;
-                        true
                     }
+                    // The line that starts the range is also selected, even
+                    // when the end address matches it as well.
+                    true
                 } else {
                     false
                 }
@@ -623,7 +700,27 @@ fn run_script(
                     state.auto_print = false;
                     return Ok(());
                 }
+                Command::DeleteFirst => {
+                    if let Some(newline) = state.pattern.find('\n') {
+                        // Keep the remainder and start the script over on it,
+                        // without reading a new input line (GNU `D`).
+                        state.pattern = state.pattern[newline + 1..].to_string();
+                        state.restart = true;
+                        state.auto_print = false;
+                        return Ok(());
+                    }
+                    // With no embedded newline, `D` behaves just like `d`.
+                    for line in state.appended.drain(..) {
+                        write_line(out, &line, delim)?;
+                    }
+                    state.auto_print = false;
+                    return Ok(());
+                }
                 Command::Print => write_line(out, &state.pattern, delim)?,
+                Command::PrintFirst => {
+                    let end = state.pattern.find('\n').unwrap_or(state.pattern.len());
+                    write_line(out, &state.pattern[..end], delim)?;
+                }
                 Command::Number => write_line(out, &state.line.to_string(), delim)?,
                 Command::Append(s) => state.appended.push(s),
                 Command::Insert(s) => write_line(out, &s, delim)?,
@@ -681,6 +778,8 @@ fn run_script(
                     let next = lines[*idx].clone();
                     state.pattern.push('\n');
                     state.pattern.push_str(&next);
+                    // Reading a new line resets the substitution flag.
+                    state.substituted = false;
                 }
                 Command::Hold(append) => {
                     if append {
@@ -701,6 +800,8 @@ fn run_script(
                 Command::Exchange => {
                     std::mem::swap(&mut state.pattern, &mut state.hold);
                 }
+                Command::File => write_line(out, filename.unwrap_or("-"), delim)?,
+                Command::List => write_listing(out, &state.pattern, delim)?,
                 Command::Branch(label) => {
                     if let Some(label) = label {
                         if let Some(target) = instructions.iter().position(|i| matches!(&i.cmd, Command::Label(l) if l == &label)) {
@@ -713,8 +814,11 @@ fn run_script(
                     }
                 }
                 Command::BranchIf(label) => {
-                    if state.substituted {
-                        state.substituted = false;
+                    let taken = state.substituted;
+                    // Every `t` execution clears the flag, whether or not
+                    // the branch is actually taken.
+                    state.substituted = false;
+                    if taken {
                         if let Some(label) = label {
                             if let Some(target) = instructions.iter().position(|i| matches!(&i.cmd, Command::Label(l) if l == &label)) {
                                 pc = target;
@@ -734,6 +838,40 @@ fn run_script(
     Ok(())
 }
 
+/// Print the pattern space in the form used by GNU sed's `l` command:
+/// control and non-printable characters are escaped and each resulting line
+/// ends with `$`.  Lines are wrapped at 70 columns with a `\` continuation.
+fn write_listing(out: &mut impl Write, text: &str, delim: u8) -> io::Result<()> {
+    const WIDTH: usize = 70;
+    let mut chunk = String::new();
+    let mut column = 0usize;
+    for &b in text.as_bytes() {
+        let repr = match b {
+            b'\\' => "\\\\".to_string(),
+            b'\n' => "\\n".to_string(),
+            b'\t' => "\\t".to_string(),
+            b'\r' => "\\r".to_string(),
+            0x07 => "\\a".to_string(),
+            0x08 => "\\b".to_string(),
+            0x0c => "\\f".to_string(),
+            0x0b => "\\v".to_string(),
+            0x20..=0x7e => (b as char).to_string(),
+            other => format!("\\{:03o}", other),
+        };
+        // The escape sequence is kept intact on a single output line.
+        if column + repr.len() >= WIDTH {
+            chunk.push('\\');
+            write_line(out, &chunk, delim)?;
+            chunk.clear();
+            column = 0;
+        }
+        chunk.push_str(&repr);
+        column += repr.len();
+    }
+    chunk.push('$');
+    write_line(out, &chunk, delim)
+}
+
 fn write_line(out: &mut impl Write, text: &str, delim: u8) -> io::Result<()> {
     out.write_all(text.as_bytes())?;
     out.write_all(&[delim])?;
@@ -745,6 +883,7 @@ fn process(
     input: &str,
     delim: u8,
     quiet: bool,
+    filename: Option<&str>,
     out: &mut impl Write,
 ) -> io::Result<()> {
     let mut lines: Vec<String> = input
@@ -761,17 +900,26 @@ fn process(
         substituted: false,
         quit: false,
         auto_print: true,
+        restart: false,
         appended: Vec::new(),
     };
     let mut idx = 0usize;
     while idx < lines.len() {
-        state.pattern = lines[idx].clone();
-        state.line = idx + 1;
-        state.substituted = false;
+        if !state.restart {
+            state.pattern = lines[idx].clone();
+            state.line = idx + 1;
+            state.substituted = false;
+        }
+        state.restart = false;
         state.auto_print = true;
-        run_script(instructions, &lines, &mut idx, delim, quiet, out, &mut state)?;
+        run_script(instructions, &lines, &mut idx, delim, quiet, filename, out, &mut state)?;
         if state.quit {
             break;
+        }
+        if state.restart {
+            // `D` already removed the first line of the pattern space: do
+            // not print it or advance to the next input line.
+            continue;
         }
         if !quiet && state.auto_print {
             write_line(out, &state.pattern, delim)?;
@@ -801,7 +949,7 @@ fn main() {
     if opts.files.is_empty() {
         let mut input = String::new();
         io::stdin().read_to_string(&mut input).ok();
-        process(&mut instructions, &input, delim, opts.quiet, &mut out).ok();
+        process(&mut instructions, &input, delim, opts.quiet, None, &mut out).ok();
     } else {
         for path in &opts.files {
             let input = match fs_read(path) {
@@ -811,9 +959,10 @@ fn main() {
                     std::process::exit(1);
                 }
             };
+            let name = path.to_string_lossy();
             if let Some(suffix) = &opts.inplace {
                 let mut edited = Vec::new();
-                process(&mut instructions, &input, delim, opts.quiet, &mut edited).ok();
+                process(&mut instructions, &input, delim, opts.quiet, Some(&name), &mut edited).ok();
                 let target = match suffix {
                     None => path.clone(),
                     Some(s) => {
@@ -828,7 +977,7 @@ fn main() {
                     eprintln!("sed: couldn't write {}: {}", target.display(), e);
                 }
             } else {
-                process(&mut instructions, &input, delim, opts.quiet, &mut out).ok();
+                process(&mut instructions, &input, delim, opts.quiet, Some(&name), &mut out).ok();
             }
         }
     }
