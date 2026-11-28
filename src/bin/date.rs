@@ -110,6 +110,18 @@ fn strip_zone(s: &str) -> (String, Option<i64>) {
     if let Some(head) = t.strip_suffix('Z').or_else(|| t.strip_suffix('z')) {
         return (head.trim().to_string(), Some(0));
     }
+    // Named UTC-equivalent zones are accepted after a date or date-time.
+    if let Some(pos) = t.rfind(|c: char| c.is_whitespace()) {
+        let head = &t[..pos];
+        let name = &t[pos..];
+        let zone_name = name.trim();
+        if zone_name.eq_ignore_ascii_case("UTC")
+            || zone_name.eq_ignore_ascii_case("GMT")
+            || zone_name.eq_ignore_ascii_case("Z")
+        {
+            return (head.trim().to_string(), Some(0));
+        }
+    }
     let bytes = t.as_bytes();
     for i in (1..bytes.len()).rev() {
         if bytes[i] != b'+' && bytes[i] != b'-' {
@@ -398,6 +410,34 @@ fn date_lines(path: &str) -> io::Result<Vec<String>> {
     Ok(lines)
 }
 
+/// Map an --iso-8601 precision (or its GNU short form) to a strftime format.
+fn iso_format(spec: &str) -> Option<&'static str> {
+    match spec {
+        "date" | "d" => Some("%Y-%m-%d"),
+        "hours" | "h" => Some("%Y-%m-%dT%H%:z"),
+        "minutes" | "m" => Some("%Y-%m-%dT%H:%M%:z"),
+        "seconds" | "s" => Some("%Y-%m-%dT%H:%M:%S%:z"),
+        "ns" | "n" => Some("%Y-%m-%dT%H:%M:%S,%N%:z"),
+        _ => None,
+    }
+}
+
+fn iso_usage_error(spec: &str) -> ! {
+    eprintln!(
+        "{}: invalid argument ‘{}’ for ‘--iso-8601’",
+        short_name(),
+        spec
+    );
+    eprintln!("Valid arguments are:");
+    eprintln!("  - ‘hours’");
+    eprintln!("  - ‘minutes’");
+    eprintln!("  - ‘date’");
+    eprintln!("  - ‘seconds’");
+    eprintln!("  - ‘ns’");
+    eprintln!("Try '{} --help' for more information.", prog_name());
+    std::process::exit(1)
+}
+
 fn offset_string(tm: &libc::tm, colons: usize) -> String {
     let off = tm.tm_gmtoff as i64;
     let sign = if off < 0 { '-' } else { '+' };
@@ -414,7 +454,7 @@ fn offset_string(tm: &libc::tm, colons: usize) -> String {
 }
 
 /// Replace the GNU-only conversions that glibc's strftime does not handle.
-fn expand_format(fmt: &str, tm: &libc::tm, nanos: u32, secs: i64) -> Vec<u8> {
+fn expand_format(fmt: &str, tm: &libc::tm, nanos: u32, secs: i64, utc: bool) -> Vec<u8> {
     let bytes = fmt.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -478,6 +518,10 @@ fn expand_format(fmt: &str, tm: &libc::tm, nanos: u32, secs: i64) -> Vec<u8> {
             b's' => {
                 out.extend_from_slice(secs.to_string().as_bytes());
             }
+            // gmtime_r reports the zone abbreviation as "GMT"; GNU date uses "UTC".
+            b'Z' if utc => {
+                out.extend_from_slice(b"UTC");
+            }
             _ => out.extend_from_slice(&bytes[start..i]),
         }
     }
@@ -486,7 +530,7 @@ fn expand_format(fmt: &str, tm: &libc::tm, nanos: u32, secs: i64) -> Vec<u8> {
 
 fn format_time(fmt: &str, dt: DateTime, utc: bool) -> io::Result<Vec<u8>> {
     let tm = to_tm(dt, utc);
-    let expanded = expand_format(fmt, &tm, dt.nanos, dt.secs);
+    let expanded = expand_format(fmt, &tm, dt.nanos, dt.secs, utc);
     let c_fmt = CString::new(expanded)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "format contains a NUL byte"))?;
 
@@ -569,7 +613,11 @@ fn main() -> io::Result<()> {
         } else if arg == "-I" || arg == "--iso-8601" {
             iso = Some("date".to_string());
         } else if let Some(value) = arg.strip_prefix("-I") {
-            iso = Some(if value.is_empty() { "date".to_string() } else { value.to_string() });
+            iso = Some(if value.is_empty() {
+                "date".to_string()
+            } else {
+                value.to_string()
+            });
         } else if let Some(value) = arg.strip_prefix("--iso-8601=") {
             iso = Some(value.to_string());
         } else if let Some(value) = arg.strip_prefix("--rfc-3339=") {
@@ -596,14 +644,9 @@ fn main() -> io::Result<()> {
     } else if rfc_email {
         "%a, %d %b %Y %H:%M:%S %z".to_string()
     } else if let Some(kind) = iso {
-        match kind.as_str() {
-            "date" => "%Y-%m-%d".to_string(),
-            "hours" => "%Y-%m-%dT%H%:z".to_string(),
-            "minutes" => "%Y-%m-%dT%H:%M%:z".to_string(),
-            "seconds" => "%Y-%m-%dT%H:%M:%S%:z".to_string(),
-            "ns" => "%Y-%m-%dT%H:%M:%S,%N%:z".to_string(),
-            _ => usage_error(&format!("invalid argument '{}' for --iso-8601", kind)),
-        }
+        iso_format(&kind)
+            .unwrap_or_else(|| iso_usage_error(&kind))
+            .to_string()
     } else if let Some(kind) = rfc3339 {
         match kind.as_str() {
             "date" => "%Y-%m-%d %:z".to_string(),

@@ -630,9 +630,9 @@ impl Parser {
                 if p.op(">") || p.op(">>") || p.op("|") {
                     return Ok(args);
                 }
-                args.push(p.parse_expr(0)?);
+                args.push(p.parse_expr_no_redir(0)?);
                 while p.eat_op(",") {
-                    args.push(p.parse_expr(0)?);
+                    args.push(p.parse_expr_no_redir(0)?);
                 }
                 Ok(args)
             }
@@ -640,7 +640,7 @@ impl Parser {
             let args = parse_print_args(self)?;
             let redir = if self.op(">") || self.op(">>") || self.op("|") {
                 let o = if let Tok::Op(s) = self.next() { s } else { String::new() };
-                let target = self.parse_expr(0)?;
+                let target = self.parse_expr_no_redir(0)?;
                 Some(match o.as_str() {
                     ">>" => Redir::Append(Box::new(target)),
                     "|" => Redir::Pipe(Box::new(target)),
@@ -812,7 +812,15 @@ impl Parser {
     }
 
     fn parse_expr(&mut self, min_prec: u8) -> Result<Expr, String> {
-        let mut left = self.parse_prefix()?;
+        self.parse_expr_flags(min_prec, true)
+    }
+
+    fn parse_expr_no_redir(&mut self, min_prec: u8) -> Result<Expr, String> {
+        self.parse_expr_flags(min_prec, false)
+    }
+
+    fn parse_expr_flags(&mut self, min_prec: u8, allow_redir: bool) -> Result<Expr, String> {
+        let mut left = self.parse_prefix_flags(allow_redir)?;
         loop {
             let (op, prec, right_assoc) = match self.peek() {
                 Tok::Op(o) => match o.as_str() {
@@ -820,6 +828,7 @@ impl Parser {
                     "||" => (o.clone(), 3, false),
                     "&&" => (o.clone(), 4, false),
                     "==" | "!=" => (o.clone(), 5, false),
+                    ">" | ">>" if !allow_redir => break,
                     "<" | "<=" | ">" | ">=" | "~" | "!~" => (o.clone(), 6, false),
                     "+" | "-" => (o.clone(), 7, false),
                     "*" | "/" | "%" => (o.clone(), 8, false),
@@ -921,33 +930,37 @@ impl Parser {
     }
 
     fn parse_prefix(&mut self) -> Result<Expr, String> {
+        self.parse_prefix_flags(true)
+    }
+
+    fn parse_prefix_flags(&mut self, allow_redir: bool) -> Result<Expr, String> {
         match self.next() {
             Tok::Num(n) => Ok(Expr::Num(n)),
             Tok::Str(s) => Ok(Expr::Str(s)),
             Tok::Regex(r) => Ok(Expr::Regex(r)),
-            Tok::Op(o) if o == "$" => Ok(Expr::Field(Box::new(self.parse_prefix()?))),
+            Tok::Op(o) if o == "$" => Ok(Expr::Field(Box::new(self.parse_prefix_flags(allow_redir)?))),
             Tok::Op(o) if o == "(" => {
-                let e = self.parse_expr(0)?;
+                let e = self.parse_expr_flags(0, true)?;
                 self.expect_op(")")?;
                 Ok(e)
             }
             Tok::Op(o) if o == "-" || o == "!" || o == "+" => {
-                Ok(Expr::Unary(o.as_bytes()[0] as char, Box::new(self.parse_expr(9)?)))
+                Ok(Expr::Unary(o.as_bytes()[0] as char, Box::new(self.parse_expr_flags(9, allow_redir)?)))
             }
             Tok::Op(o) if o == "++" || o == "--" => {
                 let delta = if o == "++" { 1 } else { -1 };
-                Ok(self.parse_lvalue(true, delta)?)
+                Ok(self.parse_lvalue_flags(true, delta, allow_redir)?)
             }
             Tok::Ident(name) => {
                 if name == "getline" {
-                    return self.parse_getline_expr();
+                    return self.parse_getline_expr_flags(allow_redir);
                 }
                 if self.op("(") {
                     self.pos += 1;
                     let mut args = Vec::new();
                     if !self.op(")") {
                         loop {
-                            args.push(self.parse_expr(0)?);
+                            args.push(self.parse_expr_flags(0, allow_redir)?);
                             if !self.eat_op(",") {
                                 break;
                             }
@@ -958,9 +971,9 @@ impl Parser {
                 }
                 if self.op("[") {
                     self.pos += 1;
-                    let mut key = self.parse_expr(0)?;
+                    let mut key = self.parse_expr_flags(0, allow_redir)?;
                     while self.eat_op(",") {
-                        let right = self.parse_expr(0)?;
+                        let right = self.parse_expr_flags(0, allow_redir)?;
                         key = Expr::Binary(',', Box::new(key), Box::new(right));
                     }
                     self.expect_op("]")?;
@@ -983,14 +996,14 @@ impl Parser {
         }
     }
 
-    fn parse_lvalue(&mut self, prefix: bool, delta: i32) -> Result<Expr, String> {
+    fn parse_lvalue_flags(&mut self, prefix: bool, delta: i32, allow_redir: bool) -> Result<Expr, String> {
         let target = match self.next() {
             Tok::Ident(n) => {
                 if self.op("[") {
                     self.pos += 1;
-                    let mut key = self.parse_expr(0)?;
+                    let mut key = self.parse_expr_flags(0, allow_redir)?;
                     while self.eat_op(",") {
-                        let right = self.parse_expr(0)?;
+                        let right = self.parse_expr_flags(0, allow_redir)?;
                         key = Expr::Binary(',', Box::new(key), Box::new(right));
                     }
                     self.expect_op("]")?;
@@ -999,28 +1012,32 @@ impl Parser {
                     Expr::Var(n)
                 }
             }
-            Tok::Op(o) if o == "$" => Expr::Field(Box::new(self.parse_prefix()?)),
+            Tok::Op(o) if o == "$" => Expr::Field(Box::new(self.parse_prefix_flags(allow_redir)?)),
             other => return Err(format!("invalid ++/-- target {other:?}")),
         };
         Ok(Expr::IncDec(Box::new(target), prefix, delta))
     }
 
     fn parse_getline_expr(&mut self) -> Result<Expr, String> {
+        self.parse_getline_expr_flags(true)
+    }
+
+    fn parse_getline_expr_flags(&mut self, allow_redir: bool) -> Result<Expr, String> {
         // called after consuming 'getline' identifier
         let _var: Option<Box<Expr>> = None;
         if self.op("<") {
             self.pos += 1;
-            let src = Some(Box::new(self.parse_expr(0)?));
+            let src = Some(Box::new(self.parse_expr_flags(0, allow_redir)?));
             return Ok(Expr::Getline(None, src, false));
         }
         if self.starts_expr() && !self.op(";") && !self.op("}") && !self.op(")") && !self.op("|") {
             // Try to parse `getline var` form; keep it conservative.
             let save = self.pos;
-            let e = self.parse_prefix();
+            let e = self.parse_prefix_flags(allow_redir);
             if let Ok(target) = e {
                 if self.op("<") {
                     self.pos += 1;
-                    let src = Some(Box::new(self.parse_expr(0)?));
+                    let src = Some(Box::new(self.parse_expr_flags(0, allow_redir)?));
                     return Ok(Expr::Getline(Some(Box::new(target)), src, false));
                 }
                 // Only accept simple lvalue-like targets as var
@@ -2272,7 +2289,11 @@ fn apply_repl(repl: &str, text: &str, a: usize, b: usize, ranges: &[Option<(usiz
             rep.push_str(&text[a..b]);
         } else if c == '\\' {
             match chars.peek().copied() {
-                Some('&') => { chars.next(); rep.push('&'); }
+                Some('&') => {
+                    chars.next();
+                    // gawk treats \& in replacement as plain & (whole match)
+                    rep.push_str(&text[a..b]);
+                }
                 Some('0') => { chars.next(); rep.push_str(&text[a..b]); }
                 Some(d) if d.is_ascii_digit() => {
                     chars.next();
@@ -2658,6 +2679,13 @@ fn main() {
         }
         interp.vars.insert("ARGV".to_string(), Cell::Array(argv));
         interp.set("ARGC", Val::Num((files.len() + 1) as f64));
+    }
+    {
+        let mut environ = HashMap::new();
+        for (k, v) in std::env::vars() {
+            environ.insert(k, Val::Str(v));
+        }
+        interp.vars.insert("ENVIRON".to_string(), Cell::Array(environ));
     }
 
     // BEGIN rules

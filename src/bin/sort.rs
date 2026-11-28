@@ -5,6 +5,7 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const VERSION: &str = "sort (sfc coreutils) 1.6.0";
 const HELP: &str = "Usage: sort [OPTION]... [FILE]...\n\
@@ -30,6 +31,7 @@ enum Mode {
     GeneralNumeric,
     Human,
     Version,
+    Month,
 }
 
 #[derive(Clone)]
@@ -40,6 +42,7 @@ struct KeySpec {
     end_char: Option<usize>, // None means end of field
     numeric: bool,
     general: bool,
+    month: bool,
     reverse: bool,
     ignore_blanks: bool,
 }
@@ -59,18 +62,20 @@ struct Options {
     check: bool,
     merge: bool,
     debug: bool,
+    random: bool,
 }
 
 fn parse_key(s: &str) -> Result<KeySpec, String> {
     // KEYDEF: F[.C][OPTS][,F[.C][OPTS]] where OPTS includes n,r,b
     let mut numeric = false;
     let mut general = false;
+    let mut month = false;
     let mut reverse = false;
     let mut ignore_blanks = false;
     let parts: Vec<&str> = s.split(',').collect();
     if parts.is_empty() { return Err("invalid key".to_string()); }
 
-    let mut parse_part = |p: &str, numeric: &mut bool, general: &mut bool, reverse: &mut bool| -> Result<(usize, Option<usize>), String> {
+    let mut parse_part = |p: &str, numeric: &mut bool, general: &mut bool, month: &mut bool, reverse: &mut bool| -> Result<(usize, Option<usize>), String> {
         let mut chars = p.chars().peekable();
         let mut num = String::new();
         while let Some(&c) = chars.peek() {
@@ -92,23 +97,24 @@ fn parse_key(s: &str) -> Result<KeySpec, String> {
                 'r' => *reverse = true,
                 'b' => ignore_blanks = true,
                 'g' => *general = true,
-                'f' | 'd' | 'h' | 'M' | 'i' | 'V' => { /* ignore unsupported flags */ }
+                'M' => *month = true,
+                'f' | 'd' | 'h' | 'i' | 'V' => { /* ignore unsupported flags */ }
                 _ => { /* ignore unknown for leniency */ }
             }
         }
         Ok((field.max(1), ch.map(|c| c.max(1))))
     };
 
-    let (start_field, start_char_opt) = parse_part(parts[0], &mut numeric, &mut general, &mut reverse)?;
+    let (start_field, start_char_opt) = parse_part(parts[0], &mut numeric, &mut general, &mut month, &mut reverse)?;
     let start_char = start_char_opt.unwrap_or(1);
     let (end_field, end_char) = if parts.len() > 1 {
-        let (f, c) = parse_part(parts[1], &mut numeric, &mut general, &mut reverse)?;
+        let (f, c) = parse_part(parts[1], &mut numeric, &mut general, &mut month, &mut reverse)?;
         (Some(f), c)
     } else {
         (None, None)
     };
 
-    Ok(KeySpec { start_field, start_char, end_field, end_char, numeric, general, reverse, ignore_blanks })
+    Ok(KeySpec { start_field, start_char, end_field, end_char, numeric, general, month, reverse, ignore_blanks })
 }
 
 fn parse_args() -> Result<Options, String> {
@@ -127,6 +133,7 @@ fn parse_args() -> Result<Options, String> {
         check: false,
         merge: false,
         debug: false,
+        random: false,
     };
     let mut args = env::args().skip(1);
     let mut end_of_opts = false;
@@ -143,6 +150,16 @@ fn parse_args() -> Result<Options, String> {
             if arg == "--general-numeric-sort" { opts.mode = Mode::GeneralNumeric; continue; }
             if arg == "--human-numeric-sort" { opts.mode = Mode::Human; continue; }
             if arg == "--version-sort" || arg == "-V" { opts.mode = Mode::Version; continue; }
+            if arg == "--month-sort" || arg == "-M" { opts.mode = Mode::Month; continue; }
+            if arg == "--random-sort" || arg == "-R" { opts.random = true; continue; }
+            if let Some(value) = arg.strip_prefix("--random-source=") {
+                if value.is_empty() { return Err("--random-source requires a file".to_string()); }
+                continue;
+            }
+            if arg == "--random-source" {
+                if args.next().is_none() { return Err("--random-source requires a file".to_string()); }
+                continue;
+            }
             if arg == "--merge" || arg == "-m" { opts.merge = true; continue; }
             if arg == "--reverse" { opts.reverse = true; continue; }
             if arg == "--stable" { opts.stable = true; continue; }
@@ -203,6 +220,8 @@ fn parse_args() -> Result<Options, String> {
                     'g' => opts.mode = Mode::GeneralNumeric,
                     'h' => opts.mode = Mode::Human,
                     'V' => opts.mode = Mode::Version,
+                    'M' => opts.mode = Mode::Month,
+                    'R' => opts.random = true,
                     'm' => opts.merge = true,
                     'r' => opts.reverse = true,
                     's' => opts.stable = true,
@@ -251,6 +270,57 @@ fn ascii_ci_prefix(s: &[u8], word: &[u8]) -> bool {
             .iter()
             .zip(word)
             .all(|(&a, &b)| a.to_ascii_lowercase() == b.to_ascii_lowercase())
+}
+
+// GNU -M compares the first three letters case-insensitively; this covers
+// both abbreviations ("Jan") and full names ("January"), and even forms
+// like "Jan." or "Sept".
+const MONTH_ABBR: [&[u8]; 12] = [
+    b"jan", b"feb", b"mar", b"apr", b"may", b"jun",
+    b"jul", b"aug", b"sep", b"oct", b"nov", b"dec",
+];
+
+fn parse_month(s: &[u8]) -> Option<usize> {
+    let mut s = s;
+    while s.first().is_some_and(|&b| b == b' ' || b == b'\t') { s = &s[1..]; }
+    if s.len() < 3 { return None; }
+    for (idx, abbr) in MONTH_ABBR.iter().enumerate() {
+        if s[..3].eq_ignore_ascii_case(abbr) {
+            return Some(idx + 1);
+        }
+    }
+    None
+}
+
+fn cmp_month(a: &[u8], b: &[u8]) -> Ordering {
+    match (parse_month(a), parse_month(b)) {
+        (Some(a_month), Some(b_month)) => a_month.cmp(&b_month),
+        (None, None) => Ordering::Equal,
+        (None, Some(_)) => Ordering::Less,
+        (Some(_), None) => Ordering::Greater,
+    }
+}
+
+// A small self-contained hash used for --random-sort. The per-process seed
+// makes the resulting order vary between invocations; identical lines get
+// identical keys so they still group together.
+fn random_seed() -> u64 {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64).unwrap_or(0);
+    let addr = &now as *const u64 as usize as u64;
+    now ^ (std::process::id() as u64).wrapping_mul(0x9e3779b97f4a7c15)
+        ^ addr.wrapping_mul(0xbf58476d1ce4e5b9)
+}
+
+fn random_hash(line: &[u8], seed: u64) -> u64 {
+    let mut hash = seed ^ 0xcbf29ce484222325;
+    for &byte in line {
+        hash = (hash ^ byte as u64).wrapping_mul(0x100000001b3);
+    }
+    hash ^= hash >> 33;
+    hash = hash.wrapping_mul(0xff51afd7ed558ccd);
+    hash ^= hash >> 33;
+    hash
 }
 
 fn hex_digit(b: u8) -> Option<u32> {
@@ -510,6 +580,7 @@ fn cmp_mode(a: &[u8], b: &[u8], mode: Mode, ignore_case: bool) -> Ordering {
         Mode::GeneralNumeric => cmp_general(a, b),
         Mode::Human => parse_human(a).partial_cmp(&parse_human(b)).unwrap_or(Ordering::Equal),
         Mode::Version => cmp_version(a, b),
+        Mode::Month => cmp_month(a, b),
     }
 }
 
@@ -551,6 +622,8 @@ fn primary_cmp(a: &[u8], b: &[u8], opts: &Options) -> Ordering {
                 Mode::Numeric
             } else if key.general {
                 Mode::GeneralNumeric
+            } else if key.month {
+                Mode::Month
             } else {
                 opts.mode
             };
@@ -759,7 +832,12 @@ fn main() -> ExitCode {
         return ExitCode::from(0);
     }
 
-    lines.sort_by(|a, b| compare_lines(a, b, &opts));
+    if opts.random {
+        let seed = random_seed();
+        lines.sort_by(|a, b| random_hash(a, seed).cmp(&random_hash(b, seed)));
+    } else {
+        lines.sort_by(|a, b| compare_lines(a, b, &opts));
+    }
 
     let mut output: Vec<Vec<u8>> = Vec::with_capacity(lines.len());
     if opts.unique {
