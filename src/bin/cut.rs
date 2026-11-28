@@ -7,6 +7,7 @@ use std::process::ExitCode;
 enum CutMode {
     Fields(Vec<Range>),
     Chars(Vec<Range>),
+    Bytes(Vec<Range>),
 }
 
 struct Options {
@@ -15,6 +16,7 @@ struct Options {
     mode: CutMode,
     only_delimited: bool,
     complement: bool,
+    zero_terminated: bool,
     files: Vec<PathBuf>,
 }
 
@@ -93,6 +95,7 @@ fn parse_args() -> Result<Options, String> {
     let mut mode: Option<CutMode> = None;
     let mut only_delimited = false;
     let mut complement = false;
+    let mut zero_terminated = false;
     let mut files: Vec<PathBuf> = Vec::new();
     let mut args = env::args_os().skip(1).peekable();
 
@@ -140,6 +143,17 @@ fn parse_args() -> Result<Options, String> {
             mode = Some(CutMode::Chars(parse_fields(rest)?));
         } else if let Some(val) = arg.strip_prefix("--characters=") {
             mode = Some(CutMode::Chars(parse_fields(val)?));
+        } else if arg == "-b" || arg == "--bytes" {
+            let val = args.next().ok_or("option requires an argument -- 'b'")?;
+            let s = val.to_string_lossy().to_string();
+            mode = Some(CutMode::Bytes(parse_fields(&s)?));
+        } else if let Some(rest) = arg.strip_prefix("-b") {
+            if rest.is_empty() { return Err("option requires an argument -- 'b'".to_string()); }
+            mode = Some(CutMode::Bytes(parse_fields(rest)?));
+        } else if let Some(val) = arg.strip_prefix("--bytes=") {
+            mode = Some(CutMode::Bytes(parse_fields(val)?));
+        } else if arg == "-z" || arg == "--zero-terminated" {
+            zero_terminated = true;
         } else if arg == "-s" || arg == "--only-delimited" {
             only_delimited = true;
         } else if arg == "--complement" {
@@ -183,6 +197,15 @@ fn parse_args() -> Result<Options, String> {
                         mode = Some(CutMode::Chars(parse_fields(&val)?));
                         break;
                     }
+                    'b' => {
+                        let rest: String = chars.collect();
+                        let val = if rest.is_empty() {
+                            args.next().ok_or("option requires an argument -- 'b'")?.to_string_lossy().to_string()
+                        } else { rest };
+                        mode = Some(CutMode::Bytes(parse_fields(&val)?));
+                        break;
+                    }
+                    'z' => zero_terminated = true,
                     _ => return Err(format!("invalid option -- '{}'", c)),
                 }
             }
@@ -193,7 +216,7 @@ fn parse_args() -> Result<Options, String> {
 
     let mode = mode.ok_or("you must specify a list of bytes, characters, or fields".to_string())?;
 
-    Ok(Options { delimiter, output_delimiter, mode, only_delimited, complement, files })
+    Ok(Options { delimiter, output_delimiter, mode, only_delimited, complement, zero_terminated, files })
 }
 
 fn field_selected(field_1based: usize, ranges: &[Range]) -> bool {
@@ -219,29 +242,42 @@ fn selected(idx: usize, ranges: &[Range], complement: bool) -> bool {
 
 fn process<R: BufRead, W: Write>(mut reader: R, out: &mut W, opts: &Options) -> io::Result<()> {
     let delim = opts.delimiter;
+    let record_delim = if opts.zero_terminated { 0u8 } else { b'\n' };
     let mut line: Vec<u8> = Vec::with_capacity(1024);
 
     loop {
         line.clear();
-        let n = reader.read_until(b'\n', &mut line)?;
+        let n = reader.read_until(record_delim, &mut line)?;
         if n == 0 { break; }
 
-        // Determine line ending
+        // Determine record ending
         let mut content_len = line.len();
         let mut eol: &[u8] = b"";
-        if content_len > 0 && line[content_len - 1] == b'\n' {
+        if content_len > 0 && line[content_len - 1] == record_delim {
             content_len -= 1;
-            if content_len > 0 && line[content_len - 1] == b'\r' {
+            if !opts.zero_terminated && content_len > 0 && line[content_len - 1] == b'\r' {
                 content_len -= 1;
                 eol = b"\r\n";
+            } else if opts.zero_terminated {
+                eol = b"\0";
             } else {
                 eol = b"\n";
             }
+        } else if opts.zero_terminated {
+            eol = b"\0";
         }
 
         let content = &line[..content_len];
 
         match &opts.mode {
+            CutMode::Bytes(ranges) => {
+                for (idx, byte) in content.iter().enumerate() {
+                    if selected(idx + 1, ranges, opts.complement) {
+                        out.write_all(&[*byte])?;
+                    }
+                }
+                out.write_all(eol)?;
+            }
             CutMode::Chars(ranges) => {
                 let text = String::from_utf8_lossy(content);
                 for (idx, ch) in text.chars().enumerate() {

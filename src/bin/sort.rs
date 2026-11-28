@@ -29,6 +29,7 @@ enum Mode {
     Numeric,
     GeneralNumeric,
     Human,
+    Version,
 }
 
 #[derive(Clone)]
@@ -38,6 +39,7 @@ struct KeySpec {
     end_field: Option<usize>,
     end_char: Option<usize>, // None means end of field
     numeric: bool,
+    general: bool,
     reverse: bool,
     ignore_blanks: bool,
 }
@@ -55,17 +57,19 @@ struct Options {
     ignore_blanks: bool,
     ignore_case: bool,
     check: bool,
+    merge: bool,
 }
 
 fn parse_key(s: &str) -> Result<KeySpec, String> {
     // KEYDEF: F[.C][OPTS][,F[.C][OPTS]] where OPTS includes n,r,b
     let mut numeric = false;
+    let mut general = false;
     let mut reverse = false;
     let mut ignore_blanks = false;
     let parts: Vec<&str> = s.split(',').collect();
     if parts.is_empty() { return Err("invalid key".to_string()); }
 
-    let mut parse_part = |p: &str, numeric: &mut bool, reverse: &mut bool| -> Result<(usize, Option<usize>), String> {
+    let mut parse_part = |p: &str, numeric: &mut bool, general: &mut bool, reverse: &mut bool| -> Result<(usize, Option<usize>), String> {
         let mut chars = p.chars().peekable();
         let mut num = String::new();
         while let Some(&c) = chars.peek() {
@@ -86,23 +90,24 @@ fn parse_key(s: &str) -> Result<KeySpec, String> {
                 'n' => *numeric = true,
                 'r' => *reverse = true,
                 'b' => ignore_blanks = true,
-                'f' | 'd' | 'g' | 'h' | 'M' | 'i' | 'V' => { /* ignore unsupported flags */ }
+                'g' => *general = true,
+                'f' | 'd' | 'h' | 'M' | 'i' | 'V' => { /* ignore unsupported flags */ }
                 _ => { /* ignore unknown for leniency */ }
             }
         }
         Ok((field.max(1), ch.map(|c| c.max(1))))
     };
 
-    let (start_field, start_char_opt) = parse_part(parts[0], &mut numeric, &mut reverse)?;
+    let (start_field, start_char_opt) = parse_part(parts[0], &mut numeric, &mut general, &mut reverse)?;
     let start_char = start_char_opt.unwrap_or(1);
     let (end_field, end_char) = if parts.len() > 1 {
-        let (f, c) = parse_part(parts[1], &mut numeric, &mut reverse)?;
+        let (f, c) = parse_part(parts[1], &mut numeric, &mut general, &mut reverse)?;
         (Some(f), c)
     } else {
         (None, None)
     };
 
-    Ok(KeySpec { start_field, start_char, end_field, end_char, numeric, reverse, ignore_blanks })
+    Ok(KeySpec { start_field, start_char, end_field, end_char, numeric, general, reverse, ignore_blanks })
 }
 
 fn parse_args() -> Result<Options, String> {
@@ -119,6 +124,7 @@ fn parse_args() -> Result<Options, String> {
         ignore_blanks: false,
         ignore_case: false,
         check: false,
+        merge: false,
     };
     let mut args = env::args().skip(1);
     let mut end_of_opts = false;
@@ -133,6 +139,8 @@ fn parse_args() -> Result<Options, String> {
             if arg == "--numeric-sort" { opts.mode = Mode::Numeric; continue; }
             if arg == "--general-numeric-sort" { opts.mode = Mode::GeneralNumeric; continue; }
             if arg == "--human-numeric-sort" { opts.mode = Mode::Human; continue; }
+            if arg == "--version-sort" || arg == "-V" { opts.mode = Mode::Version; continue; }
+            if arg == "--merge" || arg == "-m" { opts.merge = true; continue; }
             if arg == "--reverse" { opts.reverse = true; continue; }
             if arg == "--stable" { opts.stable = true; continue; }
             if arg == "--unique" { opts.unique = true; continue; }
@@ -191,6 +199,8 @@ fn parse_args() -> Result<Options, String> {
                     'n' => opts.mode = Mode::Numeric,
                     'g' => opts.mode = Mode::GeneralNumeric,
                     'h' => opts.mode = Mode::Human,
+                    'V' => opts.mode = Mode::Version,
+                    'm' => opts.merge = true,
                     'r' => opts.reverse = true,
                     's' => opts.stable = true,
                     'u' => opts.unique = true,
@@ -344,7 +354,31 @@ fn cmp_mode(a: &[u8], b: &[u8], mode: Mode, ignore_case: bool) -> Ordering {
         }
         Mode::Numeric | Mode::GeneralNumeric => parse_numeric(a).partial_cmp(&parse_numeric(b)).unwrap_or(Ordering::Equal),
         Mode::Human => parse_human(a).partial_cmp(&parse_human(b)).unwrap_or(Ordering::Equal),
+        Mode::Version => cmp_version(a, b),
     }
+}
+
+fn cmp_version(a: &[u8], b: &[u8]) -> Ordering {
+    let mut ai = 0usize;
+    let mut bi = 0usize;
+    while ai < a.len() && bi < b.len() {
+        if a[ai].is_ascii_digit() && b[bi].is_ascii_digit() {
+            let as_ = ai;
+            let bs = bi;
+            while ai < a.len() && a[ai].is_ascii_digit() { ai += 1; }
+            while bi < b.len() && b[bi].is_ascii_digit() { bi += 1; }
+            let an = std::str::from_utf8(&a[as_..ai]).unwrap().trim_start_matches('0');
+            let bn = std::str::from_utf8(&b[bs..bi]).unwrap().trim_start_matches('0');
+            let cmp = an.len().cmp(&bn.len()).then_with(|| an.cmp(bn));
+            if cmp != Ordering::Equal { return cmp; }
+        } else {
+            let cmp = a[ai].cmp(&b[bi]);
+            if cmp != Ordering::Equal { return cmp; }
+            ai += 1;
+            bi += 1;
+        }
+    }
+    a.len().cmp(&b.len())
 }
 
 fn leading_blanks(s: &[u8]) -> &[u8] {
@@ -358,7 +392,13 @@ fn primary_cmp(a: &[u8], b: &[u8], opts: &Options) -> Ordering {
         for key in &opts.keys {
             let ka = extract_key(a, key, opts);
             let kb = extract_key(b, key, opts);
-            let mode = if key.numeric { Mode::Numeric } else { opts.mode };
+            let mode = if key.numeric {
+                Mode::Numeric
+            } else if key.general {
+                Mode::GeneralNumeric
+            } else {
+                opts.mode
+            };
             let mut cmp = cmp_mode(ka, kb, mode, opts.ignore_case);
             if key.reverse { cmp = cmp.reverse(); }
             if cmp != Ordering::Equal {
@@ -436,9 +476,9 @@ fn main() -> ExitCode {
         Ok(())
     };
 
-    if opts.files.is_empty() {
+    if !opts.merge && opts.files.is_empty() {
         if let Err(e) = read_input(&mut lines, None, delim) { eprintln!("sort: read error: {}", e); return ExitCode::from(1); }
-    } else {
+    } else if !opts.merge {
         for f in &opts.files {
             if let Err(e) = read_input(&mut lines, Some(f), delim) { eprintln!("sort: cannot read '{}': {}", f.display(), e); return ExitCode::from(1); }
         }
@@ -455,7 +495,10 @@ fn main() -> ExitCode {
         return ExitCode::from(0);
     }
 
-    lines.sort_by(|a, b| compare_lines(a, b, &opts));
+    if opts.merge && !opts.keys.is_empty() {
+        eprintln!("sort: options '--merge' and '--key' are mutually exclusive");
+        return ExitCode::from(1);
+    }
 
     let mut writer: Box<dyn Write> = match &opts.output {
         Some(p) if p.as_os_str() != "-" => match File::create(p) {
@@ -472,6 +515,54 @@ fn main() -> ExitCode {
         }
         Ok(())
     };
+
+    if opts.merge {
+        let mut inputs: Vec<Vec<Vec<u8>>> = Vec::new();
+        if opts.files.is_empty() {
+            let mut v = Vec::new();
+            if let Err(e) = read_input(&mut v, None, delim) {
+                eprintln!("sort: read error: {}", e);
+                return ExitCode::from(1);
+            }
+            inputs.push(v);
+        } else {
+            for f in &opts.files {
+                let mut v = Vec::new();
+                if let Err(e) = read_input(&mut v, Some(f), delim) {
+                    eprintln!("sort: cannot read '{}': {}", f.display(), e);
+                    return ExitCode::from(1);
+                }
+                inputs.push(v);
+            }
+        }
+        let mut indices = vec![0usize; inputs.len()];
+        let mut prev: Option<Vec<u8>> = None;
+        loop {
+            let mut best: Option<usize> = None;
+            for (idx, input) in inputs.iter().enumerate() {
+                if indices[idx] >= input.len() { continue; }
+                best = match best {
+                    None => Some(idx),
+                    Some(b) if compare_lines(&inputs[b][indices[b]], &input[indices[idx]], &opts) == Ordering::Greater => Some(idx),
+                    Some(b) => Some(b),
+                };
+            }
+            let Some(idx) = best else { break; };
+            let line = &inputs[idx][indices[idx]];
+            indices[idx] += 1;
+            if opts.unique && prev.as_deref().is_some_and(|p| equal_for_unique(p, line, &opts)) {
+                continue;
+            }
+            if let Err(e) = write_line(&mut writer, line) {
+                eprintln!("sort: {}", e);
+                return ExitCode::from(1);
+            }
+            if opts.unique { prev = Some(line.clone()); }
+        }
+        return ExitCode::from(0);
+    }
+
+    lines.sort_by(|a, b| compare_lines(a, b, &opts));
 
     if opts.unique {
         let mut prev: Option<Vec<u8>> = None;
