@@ -487,6 +487,25 @@ impl Parser {
                     let w = w.clone();
                     self.next();
 
+                    if is_declaration_prefix(&words) && self.at("(") {
+                        // `local -a a=(x y)` — keep the array assignment as a builtin argument.
+                        self.next();
+                        while self.consume_newline() {}
+                        let mut elems = Vec::new();
+                        while !self.at(")") && !matches!(self.peek(), Token::Eof) {
+                            if let Token::Word(e) = self.peek().clone() {
+                                elems.push(word_str(&e));
+                            }
+                            self.next();
+                        }
+                        self.expect(")");
+                        let first = word_str(&w);
+                        let name = first.trim_end_matches('=').to_string();
+                        let text = format!("{}=({})", name, elems.join(" "));
+                        words.push(Word(vec![WordPart::Lit(text)]));
+                        continue;
+                    }
+
                     if words.is_empty() {
                         if let Some(assign) = assignment_word(&w) {
                             match assign {
@@ -899,6 +918,24 @@ pub fn word_str(w: &Word) -> String {
         }
     }
     s
+}
+
+// `local -a x=(...)`, `declare -A m=([k]=v)`, etc. carry assignments after flags.
+fn is_declaration_prefix(words: &[Word]) -> bool {
+    let first = match words.first() {
+        Some(w) if w.0.len() == 1 => match &w.0[0] {
+            WordPart::Lit(s) => s.as_str(),
+            _ => return false,
+        },
+        _ => return false,
+    };
+    if !matches!(first, "local" | "declare" | "typeset" | "export" | "readonly") {
+        return false;
+    }
+    words[1..].iter().all(|w| {
+        w.0.len() == 1
+            && matches!(&w.0[0], WordPart::Lit(s) if s.starts_with('-') && !s.contains('='))
+    })
 }
 
 fn assignment_word(w: &Word) -> Option<Assignment> {

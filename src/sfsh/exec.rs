@@ -1403,7 +1403,12 @@ fn execute_list(
             vars.last_status = last;
             run_pending_traps(vars, aliases, funcs, jobs, shell_pgid);
             let conditional = matches!(op.as_deref(), Some("&&") | Some("||"));
-            if vars.opts.get(&'e').copied().unwrap_or(false) && last != 0 && !bg && !conditional {
+            if vars.opts.get(&'e').copied().unwrap_or(false)
+                && last != 0
+                && !bg
+                && !conditional
+                && !vars.suppress_err
+            {
                 return ExecResult::Exit(last);
             }
         }

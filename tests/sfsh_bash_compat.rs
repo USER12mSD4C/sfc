@@ -108,6 +108,26 @@ fn type_a_reports_builtin_and_path() {
 }
 
 #[test]
+fn error_default_exits_127() {
+    let output = run("unset v; echo ${v:?boom}");
+    assert_eq!(output.status.code(), Some(127));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("boom"));
+}
+
+#[test]
+fn set_e_suppressed_in_function_in_condition() {
+    check(
+        "set -e; f() { false; echo no; }; f || true; echo alive",
+        "no\nalive\n",
+    );
+}
+
+#[test]
+fn local_array_assignment() {
+    check("f() { local -a a=(x y); echo ${a[1]}; }; f", "y\n");
+}
+
+#[test]
 fn login_shell_sources_profile() {
     let unique = SystemTime::now()
         .duration_since(UNIX_EPOCH)

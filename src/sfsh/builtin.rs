@@ -805,7 +805,14 @@ fn builtin_local(args: &[String], vars: &mut ShellVars) -> i32 {
     }
     for arg in &args[1..] {
         if let Some((k, v)) = arg.split_once('=') {
-            vars.local_set(k, v);
+            if v.starts_with('(') && v.ends_with(')') {
+                let inner = &v[1..v.len() - 1];
+                let elems: Vec<String> = inner.split_whitespace().map(|s| s.to_string()).collect();
+                vars.local_set(k, "");
+                vars.set_array(k, elems);
+            } else {
+                vars.local_set(k, v);
+            }
         } else {
             vars.local_set(arg, "");
         }

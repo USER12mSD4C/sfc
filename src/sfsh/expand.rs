@@ -845,6 +845,7 @@ fn expand_part(
                                 let _ = col;
                                 let msg = expand_param_word(msg, vars, aliases, funcs);
                                 eprintln!("sfsh: {}[{}]: {}", base, idx, msg);
+                                vars.nounset_error = true;
                                 val = String::new();
                             }
                         }
@@ -1045,6 +1046,7 @@ fn expand_part(
                         if (col && val.is_empty()) || (!col && unset) {
                             let msg = expand_param_word(msg, vars, aliases, funcs);
                             eprintln!("sfsh: {}: {}", name, msg);
+                            vars.nounset_error = true;
                             val = String::new();
                         }
                     }
