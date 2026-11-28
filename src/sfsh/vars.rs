@@ -12,6 +12,12 @@ pub struct ShellVars {
     pub last_bg_pid: u32,
     pub shell_pid: u32,
     pub opts: HashMap<char, bool>,
+    pub shopt_opts: HashMap<String, bool>,
+    pub namerefs: HashMap<String, String>,
+    /// declare attributes (i, x, r, a, A, n, l, u) by variable name.
+    pub var_attrs: HashMap<String, String>,
+    /// True while evaluating a condition where bash suppresses the ERR trap.
+    pub suppress_err: bool,
     pub readonly: HashSet<String>,
     pub local_stack: Vec<HashMap<String, String>>,
     /// Number of function calls on the stack; `local` is only valid inside one.
@@ -32,8 +38,8 @@ impl ShellVars {
         opts.insert('u', false);
         opts.insert('x', false);
         opts.insert('f', false);
-        opts.insert('p', false);
         opts.insert('E', false);
+        opts.insert('p', false);
 
         Self {
             vars: HashMap::new(),
@@ -45,6 +51,10 @@ impl ShellVars {
             last_bg_pid: 0,
             shell_pid: std::process::id(),
             opts,
+            shopt_opts: HashMap::new(),
+            namerefs: HashMap::new(),
+            var_attrs: HashMap::new(),
+            suppress_err: false,
             readonly: HashSet::new(),
             local_stack: Vec::new(),
             func_depth: 0,
@@ -98,6 +108,14 @@ impl ShellVars {
             }
             "BASH_VERSION" => Some("5.2.37(1)-release".to_string()),
             "BASH" => Some("/bin/bash".to_string()),
+            "BASHOPTS" => Some(self.shopt_option_string()),
+            "BASHPID" => Some(self.shell_pid.to_string()),
+            "BASH_ALIASES" | "BASH_CMDS" | "BASH_EXECUTION_STRING"
+            | "BASH_LOADABLES_PATH" | "BASH_MONOSECONDS" => Some(String::new()),
+            "BASH_ARGC" | "BASH_ARGV" | "BASH_LINENO" => Some("0".to_string()),
+            "BASH_ARGV0" | "BASH_SOURCE" | "BASH_COMMAND" => {
+                Some(self.argv0.clone())
+            }
             "BASH_SUBSHELL" => Some("0".to_string()),
             "BASH_VERSINFO" => Some("5".to_string()),
             "BASH_COMPAT" => Some("5.2".to_string()),
@@ -107,6 +125,9 @@ impl ShellVars {
             "EUID" => Some(unsafe { libc::geteuid() }.to_string()),
             "UID" => Some(unsafe { libc::getuid() }.to_string()),
             _ => {
+                if let Some(target) = self.namerefs.get(name).cloned() {
+                    return self.get(&target);
+                }
                 for frame in self.local_stack.iter().rev() {
                     if let Some(v) = frame.get(name) {
                         return Some(v.clone());
@@ -122,6 +143,10 @@ impl ShellVars {
     }
 
     pub fn set(&mut self, name: &str, val: &str, export: bool) {
+        if let Some(target) = self.namerefs.get(name).cloned() {
+            self.set(&target, val, export);
+            return;
+        }
         if self.readonly.contains(name) {
             eprintln!("sfsh: {}: readonly variable", name);
             return;
@@ -196,6 +221,9 @@ impl ShellVars {
 
         self.vars.remove(name);
         self.exported.remove(name);
+        self.arrays.remove(name);
+        self.namerefs.remove(name);
+        self.var_attrs.remove(name);
         env::remove_var(name);
     }
 
@@ -215,6 +243,43 @@ impl ShellVars {
 
     pub fn set_opt(&mut self, c: char, val: bool) {
         self.opts.insert(c, val);
+    }
+
+    pub fn shopt(&self, name: &str) -> bool {
+        self.shopt_opts.get(name).copied().unwrap_or(false)
+    }
+
+    pub fn set_shopt(&mut self, name: &str, val: bool) {
+        self.shopt_opts.insert(name.to_string(), val);
+    }
+
+    pub fn shopt_option_string(&self) -> String {
+        let mut names: Vec<&String> = self.shopt_opts.keys().collect();
+        names.sort();
+        names
+            .into_iter()
+            .filter(|name| self.shopt(name))
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(":")
+    }
+
+    pub fn add_attr(&mut self, name: &str, attr: char) {
+        let entry = self.var_attrs.entry(name.to_string()).or_default();
+        if !entry.contains(attr) {
+            entry.push(attr);
+            let mut chars: Vec<char> = entry.chars().collect();
+            chars.sort_unstable();
+            chars.dedup();
+            *entry = chars.into_iter().collect();
+        }
+    }
+
+    pub fn has_attr(&self, name: &str, attr: char) -> bool {
+        self.var_attrs
+            .get(name)
+            .map(|s| s.contains(attr))
+            .unwrap_or(false)
     }
 
     pub fn push_local(&mut self) {
@@ -243,6 +308,14 @@ impl ShellVars {
 
     pub fn get_array_elem(&self, name: &str, idx: usize) -> Option<String> {
         self.arrays.get(name).and_then(|a| a.get(idx).cloned())
+    }
+
+    pub fn remove_array_elem(&mut self, name: &str, idx: usize) {
+        if let Some(values) = self.arrays.get_mut(name) {
+            if idx < values.len() {
+                values.remove(idx);
+            }
+        }
     }
 
     pub fn get_array_len(&self, name: &str) -> usize {

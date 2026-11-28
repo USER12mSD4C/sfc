@@ -199,6 +199,32 @@ fn read_op(cs: &mut Scanner<'_>) -> Option<String> {
     Some(op.to_string())
 }
 
+fn read_extglob(cs: &mut Scanner<'_>) -> String {
+    let mut out = String::new();
+    if let Some(op) = cs.next() {
+        out.push(op);
+    }
+    if cs.peek() == Some('(') {
+        cs.next();
+        out.push('(');
+        let mut depth = 1usize;
+        while let Some(c) = cs.next() {
+            out.push(c);
+            match c {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
 fn read_word(cs: &mut Scanner<'_>) -> String {
     let mut s = String::new();
 
@@ -219,6 +245,12 @@ fn read_word(cs: &mut Scanner<'_>) -> String {
                 s.push_str(&read_raw_procsub(cs));
                 continue;
             }
+        }
+        if matches!(c, '@' | '!' | '+' | '?' | '*')
+            && cs.as_str().as_bytes().get(1) == Some(&b'(')
+        {
+            s.push_str(&read_extglob(cs));
+            continue;
         }
         if match_op(cs.as_str()).is_some() {
             break;
@@ -998,6 +1030,16 @@ fn parse_param_expansion(inner: &str) -> (String, Option<ParamOp>) {
         return (name.to_string(), Some(ParamOp::Len));
     }
 
+    if let Some(rest) = inner.strip_prefix('!') {
+        if let Some(prefix) = rest.strip_suffix('*') {
+            return (prefix.to_string(), Some(ParamOp::PrefixNames('*')));
+        }
+        if let Some(prefix) = rest.strip_suffix('@') {
+            return (prefix.to_string(), Some(ParamOp::PrefixNames('@')));
+        }
+        return (rest.to_string(), Some(ParamOp::Indirect));
+    }
+
     let chars: Vec<char> = inner.chars().collect();
     let mut idx = 0;
     let mut bracket = false;
@@ -1020,7 +1062,7 @@ fn parse_param_expansion(inner: &str) -> (String, Option<ParamOp>) {
             continue;
         }
 
-        if idx > 0 && matches!(c, ':' | '-' | '=' | '?' | '+' | '#' | '%' | '/' | '^' | ',') {
+        if idx > 0 && matches!(c, ':' | '-' | '=' | '?' | '+' | '#' | '%' | '/' | '^' | ',' | '@') {
             break;
         }
 
@@ -1112,6 +1154,7 @@ fn parse_param_expansion(inner: &str) -> (String, Option<ParamOp>) {
                 Some(ParamOp::LowerFirst)
             }
         }
+        '@' => Some(ParamOp::Transform(rest.chars().next().unwrap_or('Q'))),
         _ => None,
     };
 

@@ -53,7 +53,7 @@ fn set_e_aborts_script() {
 #[test]
 fn set_u_aborts_on_unbound_variable() {
     let result = run("set -u; echo $SFSH_TEST_MISSING; echo should-not-print");
-    assert_eq!(result.status.code(), Some(1));
+    assert_eq!(result.status.code(), Some(127));
     assert!(err(&result).contains("unbound variable"));
     assert_eq!(out(&result), "");
 }

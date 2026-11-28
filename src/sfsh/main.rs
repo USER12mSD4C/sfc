@@ -1158,6 +1158,7 @@ struct ShellCli {
     opts: Vec<(char, bool)>,
     rcfile: Option<String>,
     norc: bool,
+    login: bool,
 }
 
 fn parse_shell_cli(args: &[String]) -> ShellCli {
@@ -1170,6 +1171,12 @@ fn parse_shell_cli(args: &[String]) -> ShellCli {
         opts: Vec::new(),
         rcfile: None,
         norc: false,
+        login: args
+            .first()
+            .and_then(|a| Path::new(a).file_name())
+            .and_then(|s| s.to_str())
+            .map(|s| s.starts_with('-'))
+            .unwrap_or(false),
     };
 
     let mut i = 1usize;
@@ -1250,6 +1257,11 @@ fn parse_shell_cli(args: &[String]) -> ShellCli {
                 i += 1;
                 continue;
             }
+            if arg == "--login" {
+                cli.login = true;
+                i += 1;
+                continue;
+            }
             i += 1;
             continue;
         }
@@ -1309,6 +1321,9 @@ fn parse_shell_cli(args: &[String]) -> ShellCli {
                     }
                     's' => {
                         cli.use_stdin = true;
+                    }
+                    'l' => {
+                        cli.login = true;
                     }
                     'e' | 'u' | 'x' | 'f' | 'p' | 'E' => {
                         cli.opts.push((chars[j], true));
@@ -1432,6 +1447,50 @@ pub fn sfsh_main() -> Result<(), ReadlineError> {
     for (c, on) in cli.opts {
         vars.set_opt(c, on);
     }
+
+    let home = env::var("HOME").unwrap_or_default();
+    let source_if_exists = |path: String,
+                            vars: &mut ShellVars,
+                            aliases: &mut HashMap<String, String>,
+                            funcs: &mut HashMap<String, AstCommand>,
+                            jobs: &mut JobTable| {
+        if Path::new(&path).is_file() {
+            if let Ok(content) = fs::read_to_string(&path) {
+                execute_script(
+                    &content, vars, aliases, funcs, jobs, shell_pgid,
+                );
+            }
+        }
+    };
+
+    if cli.login {
+        vars.set_shopt("login_shell", true);
+        source_if_exists("/etc/profile".to_string(), &mut vars, &mut aliases, &mut funcs, &mut jobs);
+        if !home.is_empty() {
+            for name in [".bash_profile", ".bash_login", ".profile"] {
+                let path = format!("{}/{}", home, name);
+                if Path::new(&path).is_file() {
+                    source_if_exists(path, &mut vars, &mut aliases, &mut funcs, &mut jobs);
+                    break;
+                }
+            }
+        }
+    } else if !cli.norc
+        && std::io::stdin().is_terminal()
+        && cli.command.is_none()
+        && cli.script.is_none()
+        && !cli.use_stdin
+        && !home.is_empty()
+    {
+        source_if_exists(
+            format!("{}/.bashrc", home),
+            &mut vars,
+            &mut aliases,
+            &mut funcs,
+            &mut jobs,
+        );
+    }
+
     if cli.command.is_some()
         || cli.script.is_some()
         || cli.use_stdin
