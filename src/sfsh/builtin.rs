@@ -150,6 +150,15 @@ fn builtin_cd(args: &[String], vars: &mut ShellVars) -> i32 {
         Some(p) => p.to_string(),
     };
     let old = env::current_dir().ok();
+    let mut path = path;
+    if !std::path::Path::new(&path).is_dir() && vars.shopt("cdable_vars") {
+        if let Some(value) = vars.get(&path) {
+            if !value.is_empty() {
+                path = value;
+                println!("{}", path);
+            }
+        }
+    }
     if let Err(e) = env::set_current_dir(&path) {
         eprintln!("cd: {}", e);
         return 1;
@@ -423,37 +432,38 @@ pub(crate) fn set_option_char(name: &str) -> Option<char> {
 
 fn builtin_set(args: &[String], vars: &mut ShellVars) -> i32 {
     if args.len() == 2 && args[1] == "-o" {
-        let opts = [
-            ("allexport", 'a'),
-            ("braceexpand", 'B'),
-            ("emacs", 'e'),
-            ("errexit", 'e'),
-            ("errtrace", 'E'),
-            ("functrace", 'T'),
-            ("hashall", 'h'),
-            ("histexpand", 'H'),
-            ("history", 'o'),
-            ("ignoreeof", 'i'),
-            ("interactive-comments", 'I'),
-            ("keyword", 'k'),
-            ("monitor", 'm'),
-            ("noclobber", 'C'),
-            ("noexec", 'n'),
-            ("noglob", 'f'),
-            ("nolog", 'o'),
-            ("notify", 'b'),
-            ("nounset", 'u'),
-            ("onecmd", 't'),
-            ("physical", 'P'),
-            ("pipefail", 'p'),
-            ("posix", 'o'),
-            ("privileged", 'p'),
-            ("verbose", 'v'),
-            ("vi", 'o'),
-            ("xtrace", 'x'),
-        ];
-        for (name, c) in opts {
-            let on = vars.opts.get(&c).copied().unwrap_or(false);
+        for name in [
+            "allexport",
+            "braceexpand",
+            "emacs",
+            "errexit",
+            "errtrace",
+            "functrace",
+            "hashall",
+            "histexpand",
+            "history",
+            "ignoreeof",
+            "interactive-comments",
+            "keyword",
+            "monitor",
+            "noclobber",
+            "noexec",
+            "noglob",
+            "nolog",
+            "notify",
+            "nounset",
+            "onecmd",
+            "physical",
+            "pipefail",
+            "posix",
+            "privileged",
+            "verbose",
+            "vi",
+            "xtrace",
+        ] {
+            let on = set_option_char(name)
+                .and_then(|c| vars.opts.get(&c).copied())
+                .unwrap_or(false);
             println!("{:<15}\t{}", name, if on { "on" } else { "off" });
         }
         return 0;
@@ -503,14 +513,8 @@ fn builtin_set(args: &[String], vars: &mut ShellVars) -> i32 {
                             ""
                         }
                     };
-                    match opt_name {
-                        "pipefail" => vars.set_opt('p', enable),
-                        "errexit" => vars.set_opt('e', enable),
-                        "nounset" => vars.set_opt('u', enable),
-                        "xtrace" => vars.set_opt('x', enable),
-                        "noglob" => vars.set_opt('f', enable),
-                        "errtrace" => vars.set_opt('E', enable),
-                        _ => {}
+                    if let Some(c) = set_option_char(opt_name) {
+                        vars.set_opt(c, enable);
                     }
                     break;
                 } else {
@@ -1634,6 +1638,23 @@ pub fn trap_signal_name(sig: i32) -> String {
 }
 
 fn builtin_trap(args: &[String]) -> i32 {
+    if args.get(1).map(|s| s.as_str()) == Some("-p") {
+        let t = traps().lock().unwrap();
+        if args.len() == 2 {
+            let mut keys: Vec<&String> = t.keys().collect();
+            keys.sort();
+            for sig in keys {
+                println!("trap -- '{}' {}", t.get(sig).unwrap(), sig);
+            }
+        } else {
+            for sig in &args[2..] {
+                if let Some(cmd) = t.get(sig) {
+                    println!("trap -- '{}' {}", cmd, sig);
+                }
+            }
+        }
+        return 0;
+    }
     if args.len() == 1 {
         let t = traps().lock().unwrap();
         let mut keys: Vec<&String> = t.keys().collect();
