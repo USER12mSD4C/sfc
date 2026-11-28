@@ -1448,6 +1448,16 @@ pub fn sfsh_main() -> Result<(), ReadlineError> {
         vars.set_opt(c, on);
     }
 
+    // Bash enables alias expansion in interactive shells, but not for `-c`
+    // commands or scripts.
+    if std::io::stdin().is_terminal()
+        && cli.command.is_none()
+        && cli.script.is_none()
+        && !cli.use_stdin
+    {
+        vars.set_shopt("expand_aliases", true);
+    }
+
     let home = env::var("HOME").unwrap_or_default();
     let source_if_exists = |path: String,
                             vars: &mut ShellVars,

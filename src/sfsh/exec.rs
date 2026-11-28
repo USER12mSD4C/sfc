@@ -165,6 +165,11 @@ fn maybe_run_err_trap(
     if status == 0 || vars.suppress_err || EXIT_TRAP_DONE.load(Ordering::SeqCst) {
         return;
     }
+    // Without `errtrace` an ERR trap is not inherited by functions; it only
+    // fires for the failed function call in the caller.
+    if vars.func_depth > 0 && !vars.opts.get(&'E').copied().unwrap_or(false) {
+        return;
+    }
     let Some(cmd) = crate::sfsh::builtin::get_trap_command("ERR") else {
         return;
     };
@@ -303,6 +308,11 @@ pub fn execute_script(
     }
     if vars.glob_error {
         vars.glob_error = false;
+        run_exit_trap_once(vars, aliases, funcs, jobs, shell_pgid);
+        shell_exit(1);
+    }
+    if vars.arith_error {
+        vars.arith_error = false;
         run_exit_trap_once(vars, aliases, funcs, jobs, shell_pgid);
         shell_exit(1);
     }
@@ -756,6 +766,7 @@ fn is_shell_builtin(name: &str) -> bool {
             | "test"
             | "["
             | "hash"
+            | "enable"
             | "type"
             | "umask"
             | "trap"
@@ -1021,7 +1032,7 @@ fn execute_simple_inner(
         }
         restore_fds(&saved);
         // A non-interactive shell aborts when an assignment hits a readonly variable.
-        return if failed {
+        return if failed || vars.arith_error {
             ExecResult::Exit(1)
         } else {
             ExecResult::Value(0)
@@ -1037,6 +1048,9 @@ fn execute_simple_inner(
     }
     if vars.glob_error {
         return ExecResult::Value(1);
+    }
+    if vars.arith_error {
+        return ExecResult::Exit(1);
     }
 
     let mut assignment_values: Vec<(String, String)> = Vec::new();
@@ -1070,6 +1084,12 @@ fn execute_simple_inner(
     if args.len() == 1 && args[0].starts_with("((") && args[0].ends_with("))") {
         let expr = &args[0][2..args[0].len() - 2];
         let val = crate::sfsh::expand::eval_arith(expr, vars);
+        if vars.arith_error {
+            // A syntax error in `((...))` gives status 1 but does not abort
+            // the shell (unlike an invalid `$((...))` substitution).
+            vars.arith_error = false;
+            return ExecResult::Value(1);
+        }
         let n: i64 = val.parse().unwrap_or(0);
         return ExecResult::Value(if n != 0 { 0 } else { 1 });
     }
@@ -1088,7 +1108,9 @@ fn execute_simple_inner(
 
     let mut first = args[0].clone();
 
-    if let Some(alias_val) = aliases.get(&first) {
+    // Bash only expands aliases when the `expand_aliases` shopt is on (off by
+    // default for `bash -c` and scripts).
+    if let Some(alias_val) = aliases.get(&first).filter(|_| vars.shopt("expand_aliases")) {
         let mut alias_words: Vec<String> = alias_val
             .split_whitespace()
             .map(|s| s.to_string())
@@ -1126,7 +1148,8 @@ fn execute_simple_inner(
         eprintln!("+ {}", trace.join(" "));
     }
 
-    let is_builtin = is_shell_builtin(&first);
+    let is_builtin = is_shell_builtin(&first)
+        && crate::sfsh::builtin::is_builtin_enabled(&first);
     let is_func = funcs.contains_key(&first);
 
     if is_builtin || is_func {
@@ -1405,7 +1428,10 @@ fn execute_pipeline(
 
                     let first = expanded[0].clone();
 
-                    if is_shell_builtin(&first) || funcs.contains_key(&first) {
+                    if (is_shell_builtin(&first)
+                        && crate::sfsh::builtin::is_builtin_enabled(&first))
+                        || funcs.contains_key(&first)
+                    {
                         if !apply_redirects(redirs, vars, aliases, funcs) {
                             shell_exit(1);
                         }
@@ -2387,63 +2413,15 @@ fn regex_match_here(
             false
         }
         kind => match token.quant {
-            Some('*') => {
-                if regex_match_here(tokens, ti + 1, text, si, anchor_end, caps, match_start) {
-                    return true;
-                }
-
-                if si < text.len() && regex_match_one(kind, text[si]) {
-                    return regex_match_here(tokens, ti, text, si + 1, anchor_end, caps, match_start);
-                }
-
-                false
-            }
-            Some('+') => {
-                if si < text.len() && regex_match_one(kind, text[si]) {
-                    if regex_match_here(
-                        tokens,
-                        ti + 1,
-                        text,
-                        si + 1,
-                        anchor_end,
-                        caps,
-                        match_start,
-                    ) {
-                        return true;
-                    }
-
-                    return regex_match_here(
-                        tokens,
-                        ti,
-                        text,
-                        si + 1,
-                        anchor_end,
-                        caps,
-                        match_start,
-                    );
-                }
-
-                false
-            }
-            Some('?') => {
-                if regex_match_here(tokens, ti + 1, text, si, anchor_end, caps, match_start) {
-                    return true;
-                }
-
-                if si < text.len() && regex_match_one(kind, text[si]) {
-                    return regex_match_here(
-                        tokens,
-                        ti + 1,
-                        text,
-                        si + 1,
-                        anchor_end,
-                        caps,
-                        match_start,
-                    );
-                }
-
-                false
-            }
+            Some('*') => regex_match_repeat(
+                tokens, ti, kind, 0, None, text, si, 0, anchor_end, caps, match_start,
+            ),
+            Some('+') => regex_match_repeat(
+                tokens, ti, kind, 1, None, text, si, 0, anchor_end, caps, match_start,
+            ),
+            Some('?') => regex_match_repeat(
+                tokens, ti, kind, 0, Some(1), text, si, 0, anchor_end, caps, match_start,
+            ),
             _ => {
                 si < text.len()
                     && regex_match_one(kind, text[si])
@@ -2459,6 +2437,48 @@ fn regex_match_here(
             }
         },
     }
+}
+
+/// Greedy backtracking for `*`, `+` and `?` quantifiers: consume another
+/// matching character first, then try the rest of the pattern at each level.
+fn regex_match_repeat(
+    tokens: &[RegexToken],
+    ti: usize,
+    kind: &RegexKind,
+    min: usize,
+    max: Option<usize>,
+    text: &[char],
+    si: usize,
+    count: usize,
+    anchor_end: bool,
+    caps: &mut Vec<Option<(usize, usize)>>,
+    match_start: usize,
+) -> bool {
+    if max.map(|m| count < m).unwrap_or(true)
+        && si < text.len()
+        && regex_match_one(kind, text[si])
+        && regex_match_repeat(
+            tokens,
+            ti,
+            kind,
+            min,
+            max,
+            text,
+            si + 1,
+            count + 1,
+            anchor_end,
+            caps,
+            match_start,
+        )
+    {
+        return true;
+    }
+
+    if count >= min {
+        return regex_match_here(tokens, ti + 1, text, si, anchor_end, caps, match_start);
+    }
+
+    false
 }
 
 fn regex_match_one(kind: &RegexKind, c: char) -> bool {

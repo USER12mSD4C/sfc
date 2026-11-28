@@ -16,6 +16,8 @@ pub struct ShellVars {
     pub nounset_error: bool,
     /// Set when a glob fails to match while `failglob` is enabled.
     pub glob_error: bool,
+    /// Set when an arithmetic expression has invalid syntax.
+    pub arith_error: bool,
     pub last_bg_pid: u32,
     pub shell_pid: u32,
     pub opts: HashMap<char, bool>,
@@ -26,6 +28,8 @@ pub struct ShellVars {
     /// True while evaluating a condition where bash suppresses the ERR trap.
     pub suppress_err: bool,
     pub readonly: HashSet<String>,
+    /// Functions marked readonly with `readonly -f`.
+    pub readonly_funcs: HashSet<String>,
     pub local_stack: Vec<HashMap<String, String>>,
     /// Number of function calls on the stack; `local` is only valid inside one.
     pub func_depth: usize,
@@ -59,6 +63,7 @@ impl ShellVars {
             last_status: 0,
             nounset_error: false,
             glob_error: false,
+            arith_error: false,
             last_bg_pid: 0,
             shell_pid: std::process::id(),
             opts,
@@ -67,6 +72,7 @@ impl ShellVars {
             var_attrs: HashMap::new(),
             suppress_err: false,
             readonly: HashSet::new(),
+            readonly_funcs: HashSet::new(),
             local_stack: Vec::new(),
             func_depth: 0,
             func_names: Vec::new(),
