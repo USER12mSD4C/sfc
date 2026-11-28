@@ -620,9 +620,13 @@ impl Parser {
                 self.next();
                 Some(Redirect::In(fd, self.expect_word_obj()))
             }
-            Token::Op(ref s) if s == ">" || s == ">|" => {
+            Token::Op(ref s) if s == ">" => {
                 self.next();
                 Some(Redirect::Out(fd, self.expect_word_obj()))
+            }
+            Token::Op(ref s) if s == ">|" => {
+                self.next();
+                Some(Redirect::Clobber(fd, self.expect_word_obj()))
             }
             Token::Op(ref s) if s == ">>" => {
                 self.next();

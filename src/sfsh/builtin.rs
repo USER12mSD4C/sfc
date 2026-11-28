@@ -16,6 +16,18 @@ fn traps() -> &'static Mutex<HashMap<String, String>> {
     TRAPS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Function frames that were active when the RETURN trap was registered.
+/// Bash runs a RETURN trap on return from those functions even without
+/// functrace, but not from functions entered after the trap was set.
+fn return_trap_funcs() -> &'static Mutex<HashSet<String>> {
+    static RETURN_FUNCS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    RETURN_FUNCS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+pub(crate) fn return_trap_registered_for(name: &str) -> bool {
+    return_trap_funcs().lock().unwrap().contains(name)
+}
+
 fn shell_quote(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('\'');
@@ -98,7 +110,7 @@ pub fn run_builtin(
         "enable" => Some(ExecResult::Value(builtin_enable(args))),
         "type" => Some(ExecResult::Value(builtin_type(args, &*aliases, &*funcs))),
         "umask" => Some(ExecResult::Value(builtin_umask(args))),
-        "trap" => Some(ExecResult::Value(builtin_trap(args))),
+        "trap" => Some(ExecResult::Value(builtin_trap(args, vars))),
         "wait" => Some(ExecResult::Value(builtin_wait(args, jobs))),
         "fg" => Some(ExecResult::Value(builtin_fg(args, jobs))),
         "bg" => Some(ExecResult::Value(builtin_bg(args, jobs))),
@@ -686,6 +698,8 @@ fn builtin_set(args: &[String], vars: &mut ShellVars) -> i32 {
                         'x' => vars.set_opt('x', enable),
                         'f' => vars.set_opt('f', enable),
                         'E' => vars.set_opt('E', enable),
+                        'T' => vars.set_opt('T', enable),
+                        'C' => vars.set_opt('C', enable),
                         'p' => vars.set_opt('p', enable),
                         _ => {}
                     }
@@ -1895,7 +1909,7 @@ fn trap_display_name(key: &str) -> String {
     }
 }
 
-fn builtin_trap(args: &[String]) -> i32 {
+fn builtin_trap(args: &[String], vars: &ShellVars) -> i32 {
     if args.get(1).map(|s| s.as_str()) == Some("-p") {
         let t = traps().lock().unwrap();
         if args.len() == 2 {
@@ -1939,6 +1953,7 @@ fn builtin_trap(args: &[String]) -> i32 {
                 crate::sfsh::signal::set_trap_signal(n, false);
             }
         }
+        return_trap_funcs().lock().unwrap().clear();
         return 0;
     }
 
@@ -1948,11 +1963,24 @@ fn builtin_trap(args: &[String]) -> i32 {
     if sig == "EXIT" || sig == "0" || sig == "ERR" || sig == "DEBUG" || sig == "RETURN" {
         if removing {
             traps().lock().unwrap().remove(&sig);
+            if sig == "RETURN" {
+                return_trap_funcs().lock().unwrap().clear();
+            }
         } else {
+            let is_return = sig == "RETURN";
             traps()
                 .lock()
                 .unwrap()
                 .insert(sig, args[1..args.len() - 1].join(" "));
+            if is_return {
+                // Remember the active call frames so returns from those
+                // functions run the trap even without functrace.
+                let mut frames = return_trap_funcs().lock().unwrap();
+                frames.clear();
+                for name in vars.func_names.iter().take(vars.func_depth) {
+                    frames.insert(name.clone());
+                }
+            }
         }
         return 0;
     }
@@ -2997,6 +3025,85 @@ pub(crate) fn printf_interpret_escapes(s: &str) -> String {
                 if let Some(ch) = char::from_u32(val) { out.push(ch); }
             }
             Some(other) => { out.push('\\'); out.push(other); }
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
+/// Interpret the ANSI-C escapes used by `${parameter@P}`, in the same way as
+/// `$'...'` strings.
+pub(crate) fn prompt_interpret_escapes(s: &str) -> String {
+    let mut out = String::new();
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('a') => out.push('\x07'),
+            Some('b') => out.push('\x08'),
+            Some('e') | Some('E') => out.push('\x1b'),
+            Some('f') => out.push('\x0c'),
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('t') => out.push('\t'),
+            Some('v') => out.push('\x0b'),
+            Some(x @ ('\\' | '\'' | '"')) => out.push(x),
+            Some('\n') => {}
+            Some(d @ '0'..='7') => {
+                let mut digits = String::from(d);
+                while digits.len() < 3 {
+                    match chars.peek() {
+                        Some(next) if ('0'..='7').contains(next) => {
+                            digits.push(*next);
+                            chars.next();
+                        }
+                        _ => break,
+                    }
+                }
+                if let Ok(byte) = u8::from_str_radix(&digits, 8) {
+                    out.push(byte as char);
+                }
+            }
+            Some('x') => {
+                let mut digits = String::new();
+                while digits.len() < 2 {
+                    match chars.peek().and_then(|d| d.to_digit(16)) {
+                        Some(d) => {
+                            digits.push(char::from_digit(d, 16).unwrap());
+                            chars.next();
+                        }
+                        None => break,
+                    }
+                }
+                if let Ok(byte) = u8::from_str_radix(&digits, 16) {
+                    out.push(byte as char);
+                }
+            }
+            Some(u @ ('u' | 'U')) => {
+                let count = if u == 'u' { 4 } else { 8 };
+                let mut digits = String::new();
+                for _ in 0..count {
+                    match chars.peek().and_then(|d| d.to_digit(16)) {
+                        Some(d) => {
+                            digits.push(char::from_digit(d, 16).unwrap());
+                            chars.next();
+                        }
+                        None => break,
+                    }
+                }
+                if let Ok(value) = u32::from_str_radix(&digits, 16) {
+                    if let Some(ch) = char::from_u32(value) {
+                        out.push(ch);
+                    }
+                }
+            }
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
             None => out.push('\\'),
         }
     }

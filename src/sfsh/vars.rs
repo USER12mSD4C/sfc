@@ -1,5 +1,7 @@
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::env;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Marker for an unassigned slot in an indexed array. Shell values cannot
 /// contain NUL, so this is safe as an internal sentinel.
@@ -36,6 +38,17 @@ pub struct ShellVars {
     pub func_depth: usize,
     /// Active function names, innermost last (bash `$FUNCNAME`).
     pub func_names: Vec<String>,
+    /// Line number of each active function call site, innermost last
+    /// (bash `$BASH_LINENO`). Pushed together with `func_names`.
+    pub bash_linenos: Vec<usize>,
+    /// Source line of the command currently being executed. Used as the call
+    /// site line when a function is entered.
+    pub current_line: usize,
+    /// State of the self-contained PRNG behind `$RANDOM`.
+    pub random_state: Cell<u64>,
+    /// Right-hand side of the assignment most recently expanded. Used to
+    /// recognise `name+=value` when applying the integer attribute.
+    pub pending_assignment_rhs: Option<String>,
     /// `set -n`: parse commands but skip execution until `set +n`.
     pub noexec: bool,
     /// Set when `set -n` is actually executed: the rest of the current parsed
@@ -88,6 +101,10 @@ impl ShellVars {
             local_stack: Vec::new(),
             func_depth: 0,
             func_names: Vec::new(),
+            bash_linenos: Vec::new(),
+            current_line: 1,
+            random_state: Cell::new(Self::random_seed()),
+            pending_assignment_rhs: None,
             noexec: false,
             noexec_stop: false,
             loop_depth: 0,
@@ -99,11 +116,75 @@ impl ShellVars {
         }
     }
 
+    fn random_seed() -> u64 {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0x9e37_79b9_7f4a_7c15);
+        let pid = std::process::id() as u64;
+        let seed = nanos ^ (pid << 32) ^ (pid.wrapping_mul(0x9e37_79b9));
+        if seed == 0 {
+            0x9e37_79b9_7f4a_7c15
+        } else {
+            seed
+        }
+    }
+
+    /// Advance the xorshift64* state and return a bash-compatible `$RANDOM`
+    /// value (a 15-bit positive integer).
+    pub fn next_random(&self) -> u32 {
+        let mut x = self.random_state.get();
+        if x == 0 {
+            x = Self::random_seed();
+        }
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.random_state.set(x);
+        ((x >> 47) & 0x7fff) as u32
+    }
+
+    /// Values of the shell-maintained arrays that are not stored in
+    /// `self.arrays` (innermost frame first, like bash).
+    pub fn special_array_values(&self, name: &str) -> Option<Vec<String>> {
+        match name {
+            "FUNCNAME" => Some(self.func_names.iter().rev().cloned().collect()),
+            "BASH_LINENO" => Some(
+                self.bash_linenos
+                    .iter()
+                    .rev()
+                    .map(|line| line.to_string())
+                    .collect(),
+            ),
+            _ => None,
+        }
+    }
+
+    pub fn special_array_elem(&self, name: &str, idx: usize) -> Option<String> {
+        self.special_array_values(name)
+            .and_then(|values| values.get(idx).cloned())
+    }
+
+    pub fn special_array_len(&self, name: &str) -> Option<usize> {
+        self.special_array_values(name).map(|values| values.len())
+    }
+
     pub fn get(&self, name: &str) -> Option<String> {
         if let Some(start) = name.find('[') {
             if name.ends_with(']') {
                 let base = &name[..start];
                 let key = &name[start + 1..name.len() - 1];
+                if self.special_array_values(base).is_some() {
+                    let idx = if let Ok(n) = key.parse::<usize>() {
+                        n
+                    } else {
+                        let mut copy = ShellVars::clone(self);
+                        crate::sfsh::expand::eval_arith(key, &mut copy)
+                            .parse()
+                            .unwrap_or(0)
+                    };
+                    return self.special_array_elem(base, idx);
+                }
                 if let Some(map) = self.assoc.get(base) {
                     return Some(map.get(key).cloned().unwrap_or_default());
                 }
@@ -152,27 +233,26 @@ impl ShellVars {
             }
             _ if name.contains('[') && name.ends_with(']') => {
                 let base = name.split('[').next().unwrap_or("");
-
+                if let Some(values) = self.special_array_values(base) {
+                    let key = &name[name.find('[').unwrap() + 1..name.len() - 1];
+                    let idx: usize = key.parse().unwrap_or(0);
+                    return values.get(idx).cloned();
+                }
                 match base {
                     "BASH_SOURCE" => Some(self.get("0").unwrap_or_else(|| "sfsh".to_string())),
-                    "BASH_LINENO" => Some("1".to_string()),
-                    "FUNCNAME" => {
-                        let idx: usize = name[name.find('[').unwrap() + 1..name.len() - 1]
-                            .parse()
-                            .unwrap_or(0);
-                        self.func_names.iter().rev().nth(idx).cloned()
-                    }
                     _ => None,
                 }
             }
             "FUNCNAME" => self.func_names.last().cloned(),
+            "RANDOM" => Some(self.next_random().to_string()),
             "BASH_VERSION" => Some("5.2.37(1)-release".to_string()),
             "BASH" => Some("/bin/bash".to_string()),
             "BASHOPTS" => Some(self.shopt_option_string()),
             "BASHPID" => Some(self.shell_pid.to_string()),
             "BASH_ALIASES" | "BASH_CMDS" | "BASH_EXECUTION_STRING"
             | "BASH_LOADABLES_PATH" | "BASH_MONOSECONDS" => Some(String::new()),
-            "BASH_ARGC" | "BASH_ARGV" | "BASH_LINENO" => Some("0".to_string()),
+            "BASH_LINENO" => self.special_array_elem("BASH_LINENO", 0),
+            "BASH_ARGC" | "BASH_ARGV" => Some("0".to_string()),
             "BASH_ARGV0" | "BASH_SOURCE" | "BASH_COMMAND" => {
                 Some(self.argv0.clone())
             }
@@ -203,6 +283,13 @@ impl ShellVars {
     }
 
     pub fn set(&mut self, name: &str, val: &str, export: bool) {
+        self.pending_assignment_rhs = None;
+        if name == "RANDOM" {
+            // Bash treats an assignment to RANDOM as seeding the generator.
+            let seed = val.parse::<u64>().unwrap_or_else(|_| Self::random_seed());
+            self.random_state.set(if seed == 0 { Self::random_seed() } else { seed });
+            return;
+        }
         if let Some(target) = self.namerefs.get(name).cloned() {
             self.set(&target, val, export);
             return;
@@ -368,10 +455,12 @@ impl ShellVars {
 
     pub fn push_local(&mut self) {
         self.local_stack.push(HashMap::new());
+        self.bash_linenos.push(self.current_line);
     }
 
     pub fn pop_local(&mut self) {
         self.local_stack.pop();
+        self.bash_linenos.pop();
     }
 
     pub fn local_set(&mut self, name: &str, val: &str) {
@@ -406,6 +495,9 @@ impl ShellVars {
     }
 
     pub fn get_array_elem(&self, name: &str, idx: usize) -> Option<String> {
+        if let Some(elem) = self.special_array_elem(name, idx) {
+            return Some(elem);
+        }
         self.arrays
             .get(name)
             .and_then(|a| a.get(idx))
@@ -414,6 +506,9 @@ impl ShellVars {
     }
 
     pub fn array_values(&self, name: &str) -> Vec<String> {
+        if let Some(values) = self.special_array_values(name) {
+            return values;
+        }
         if let Some(map) = self.assoc.get(name) {
             return Self::assoc_keys_ordered(map)
                 .into_iter()
@@ -432,6 +527,9 @@ impl ShellVars {
     }
 
     pub fn array_assigned_len(&self, name: &str) -> usize {
+        if let Some(len) = self.special_array_len(name) {
+            return len;
+        }
         if let Some(map) = self.assoc.get(name) {
             return map.len();
         }
@@ -459,6 +557,9 @@ impl ShellVars {
     }
 
     pub fn get_array_len(&self, name: &str) -> usize {
+        if let Some(len) = self.special_array_len(name) {
+            return len;
+        }
         self.arrays.get(name).map(|a| a.len()).unwrap_or(0)
     }
 

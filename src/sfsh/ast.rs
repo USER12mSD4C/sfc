@@ -43,6 +43,8 @@ pub struct Word(pub Vec<WordPart>);
 #[derive(Debug, Clone)]
 pub enum Redirect {
     Out(Option<u32>, Word),
+    /// Explicit clobber (`>|`): truncates even when noclobber is set.
+    Clobber(Option<u32>, Word),
     In(Option<u32>, Word),
     Append(Option<u32>, Word),
     Here(Option<u32>, Word, bool, bool, Option<String>),
