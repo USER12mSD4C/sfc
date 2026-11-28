@@ -11,16 +11,51 @@ Copy standard input to each FILE, and also to standard output.\n\
   -a, --append              append to the given FILEs, do not overwrite\n\
   -i, --ignore-interrupts   ignore interrupt signals\n\
   -p                        diagnose errors writing to non pipes\n\
+      --output-error[=MODE]  set behavior on write error\n\
       --help     display this help and exit\n\
       --version  output version information and exit";
+
+#[derive(Clone, Copy)]
+enum OutputErrorMode {
+    Default,
+    Warn,
+    WarnNoPipe,
+    NoFail,
+    Exit,
+    ExitNoPipe,
+}
+
+impl OutputErrorMode {
+    fn parse(mode: &str) -> Result<Self, String> {
+        match mode {
+            "warn" => Ok(Self::Warn),
+            "warn-nopipe" => Ok(Self::WarnNoPipe),
+            "nofail" => Ok(Self::NoFail),
+            "fail" | "exit" => Ok(Self::Exit),
+            "exit-nopipe" => Ok(Self::ExitNoPipe),
+            _ => Err(format!("invalid argument '{}' for '--output-error'", mode)),
+        }
+    }
+
+    // Returns (diagnose the error, stop immediately, affect exit status).
+    fn on_write_error(self) -> (bool, bool, bool) {
+        match self {
+            Self::NoFail => (false, false, false),
+            Self::Exit | Self::ExitNoPipe => (true, true, true),
+            Self::Default | Self::Warn | Self::WarnNoPipe => (true, false, true),
+        }
+    }
+}
 
 struct Options {
     append: bool,
     files: Vec<PathBuf>,
+    error_mode: OutputErrorMode,
 }
 
 fn parse_args() -> Result<Options, String> {
     let mut append = false;
+    let mut error_mode = OutputErrorMode::Default;
     let mut files = Vec::new();
     let mut args = env::args_os().skip(1);
     let mut end_of_opts = false;
@@ -33,8 +68,12 @@ fn parse_args() -> Result<Options, String> {
                 "--version" => { println!("{}", VERSION); std::process::exit(0); }
                 "-a" | "--append" => { append = true; continue; }
                 "-i" | "--ignore-interrupts" => { continue; }
-                "-p" | "--output-error" => { continue; }
+                "-p" | "--output-error" => { error_mode = OutputErrorMode::WarnNoPipe; continue; }
                 _ => {}
+            }
+            if let Some(mode) = arg.strip_prefix("--output-error=") {
+                error_mode = OutputErrorMode::parse(mode)?;
+                continue;
             }
             if arg.starts_with("--") { return Err(format!("unrecognized option '{}'", arg)); }
             for c in arg.chars().skip(1) {
@@ -48,7 +87,7 @@ fn parse_args() -> Result<Options, String> {
             files.push(PathBuf::from(arg_os));
         }
     }
-    Ok(Options { append, files })
+    Ok(Options { append, files, error_mode })
 }
 
 fn main() -> ExitCode {
@@ -78,6 +117,7 @@ fn main() -> ExitCode {
     let stdout = io::stdout();
     let mut out = stdout.lock();
     let mut buffer = [0u8; 64 * 1024];
+    let (diagnose, fatal, status_error) = opts.error_mode.on_write_error();
     loop {
         let n = match reader.read(&mut buffer) {
             Ok(0) => break,
@@ -86,13 +126,15 @@ fn main() -> ExitCode {
         };
         let chunk = &buffer[..n];
         if let Err(e) = out.write_all(chunk) {
-            eprintln!("tee: standard output: {}", e);
-            had_error = true;
+            if diagnose { eprintln!("tee: standard output: {}", e); }
+            if status_error { had_error = true; }
+            if fatal { return ExitCode::from(1); }
         }
         for (path, file) in &mut files {
             if let Err(e) = file.write_all(chunk) {
-                eprintln!("tee: {}: {}", path.display(), e);
-                had_error = true;
+                if diagnose { eprintln!("tee: {}: {}", path.display(), e); }
+                if status_error { had_error = true; }
+                if fatal { return ExitCode::from(1); }
             }
         }
     }
