@@ -55,6 +55,9 @@ struct Options {
     sparse: When,
     target_dir: Option<PathBuf>,
     no_target_dir: bool,
+    parents: bool,
+    backup: bool,
+    backup_suffix: String,
     sources: Vec<PathBuf>,
 }
 
@@ -75,6 +78,9 @@ fn parse_args() -> Result<Options, String> {
         sparse: When::Auto,
         target_dir: None,
         no_target_dir: false,
+        parents: false,
+        backup: false,
+        backup_suffix: "~".to_string(),
         sources: Vec::new(),
     };
 
@@ -167,6 +173,31 @@ fn parse_args() -> Result<Options, String> {
                 opts.no_target_dir = true;
                 continue;
             }
+            if arg == "--parents" {
+                opts.parents = true;
+                continue;
+            }
+            if arg == "--backup" || arg.starts_with("--backup=") {
+                opts.backup = true;
+                if let Some(value) = arg.strip_prefix("--backup=") {
+                    if !value.is_empty() {
+                        opts.backup_suffix = value.to_string();
+                    }
+                }
+                continue;
+            }
+            if let Some(value) = arg.strip_prefix("--suffix=") {
+                opts.backup_suffix = value.to_string();
+                continue;
+            }
+            if arg.starts_with("-S") && arg.len() > 2 {
+                opts.backup_suffix = arg[2..].to_string();
+                continue;
+            }
+            if arg == "-S" {
+                opts.backup_suffix = args.next().ok_or("-S requires argument")?;
+                continue;
+            }
 
             for c in arg.chars().skip(1) {
                 match c {
@@ -193,6 +224,7 @@ fn parse_args() -> Result<Options, String> {
                         opts.preserve_timestamps = true;
                     }
                     'r' | 'R' => opts.recursive = true,
+                    'b' => opts.backup = true,
                     'v' => opts.verbose = true,
                     'L' => {
                         opts.dereference = true;
@@ -283,11 +315,28 @@ fn main() -> ExitCode {
         } else {
             src.clone()
         };
-        let final_dest = if dest.is_dir() && !opts.no_target_dir && !copy_contents {
+        let final_dest = if opts.parents {
+            let raw = src.to_string_lossy();
+            dest.join(raw.trim_start_matches("./"))
+        } else if dest.is_dir() && !opts.no_target_dir && !copy_contents {
             dest.join(src.file_name().unwrap_or(src.as_os_str()))
         } else {
             dest.clone()
         };
+
+        if let (Ok(sm), Ok(dm)) =
+            (fs::metadata(&effective_src), fs::metadata(&final_dest))
+        {
+            if sm.dev() == dm.dev() && sm.ino() == dm.ino() {
+                eprintln!(
+                    "cp: '{}' and '{}' are the same file",
+                    src.display(),
+                    final_dest.display()
+                );
+                had_error = true;
+                continue;
+            }
+        }
 
         // GNU cp -r/-a/-d/-P copy symlinks as symlinks by default; a plain cp
         // follows a command-line symlink.  -L always follows.
@@ -345,6 +394,23 @@ fn main() -> ExitCode {
     }
 }
 
+fn backup_dest(dest: &Path, opts: &Options) -> io::Result<()> {
+    if !opts.backup || fs::symlink_metadata(dest).is_err() {
+        return Ok(());
+    }
+    let mut backup = dest.as_os_str().to_os_string();
+    backup.push(&opts.backup_suffix);
+    let backup = PathBuf::from(backup);
+    if fs::symlink_metadata(&backup).is_ok() {
+        let _ = if backup.is_dir() {
+            fs::remove_dir_all(&backup)
+        } else {
+            fs::remove_file(&backup)
+        };
+    }
+    fs::rename(dest, backup)
+}
+
 fn copy_symlink(src: &Path, dest: &Path, opts: &Options) -> io::Result<()> {
     let target = fs::read_link(src)?;
     if dest.exists() || dest.symlink_metadata().is_ok() {
@@ -359,6 +425,7 @@ fn copy_symlink(src: &Path, dest: &Path, opts: &Options) -> io::Result<()> {
                 return Ok(());
             }
         }
+        backup_dest(dest, opts)?;
         if opts.force {
             let _ = fs::remove_file(dest);
         }
@@ -389,11 +456,15 @@ fn copy_file(src: &Path, dest: &Path, meta: &fs::Metadata, opts: &Options) -> io
                 return Ok(());
             }
         }
+        backup_dest(dest, opts)?;
         if opts.force {
             let _ = fs::remove_file(dest);
         }
     }
 
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
     let src_file = File::open(src)?;
     let mut dest_file = OpenOptions::new()
         .write(true)
