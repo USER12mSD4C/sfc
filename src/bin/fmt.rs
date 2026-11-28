@@ -8,6 +8,7 @@ struct Options {
     width: usize,
     collapse_spaces: bool,
     split_only: bool,
+    tagged: bool,
     files: Vec<PathBuf>,
 }
 
@@ -24,10 +25,22 @@ fn advance_width(from: usize, s: &str) -> usize {
     col
 }
 
+fn line_width(tokens: &[(String, String)], indent: &str) -> usize {
+    let mut col = advance_width(0, indent);
+    for (i, (word, sep)) in tokens.iter().enumerate() {
+        if i > 0 {
+            col = advance_width(col, sep);
+        }
+        col = advance_width(col, word);
+    }
+    col
+}
+
 fn parse_args() -> Result<Options, String> {
     let mut width: usize = 75;
     let mut collapse_spaces = false;
     let mut split_only = false;
+    let mut tagged = false;
     let mut files: Vec<PathBuf> = Vec::new();
     let mut args = env::args_os().skip(1);
 
@@ -48,6 +61,8 @@ fn parse_args() -> Result<Options, String> {
             collapse_spaces = true;
         } else if arg == "-s" || arg == "--split-only" {
             split_only = true;
+        } else if arg == "-t" || arg == "--tagged-paragraph" {
+            tagged = true;
         } else if arg == "--help" {
             print!("Usage: fmt [-WIDTH] [OPTION]... [FILE]...\n");
             std::process::exit(0);
@@ -73,6 +88,7 @@ fn parse_args() -> Result<Options, String> {
                     }
                     'u' => collapse_spaces = true,
                     's' => split_only = true,
+                    't' => tagged = true,
                     _ => return Err(format!("invalid option -- '{}'", c)),
                 }
             }
@@ -81,7 +97,7 @@ fn parse_args() -> Result<Options, String> {
         }
     }
     if width == 0 { width = 1; }
-    Ok(Options { width, collapse_spaces, split_only, files })
+    Ok(Options { width, collapse_spaces, split_only, tagged, files })
 }
 
 // (word, whitespace before it, first word of an input line)
@@ -113,6 +129,7 @@ fn process<R: BufRead, W: Write>(
     width: usize,
     collapse_spaces: bool,
     split_only: bool,
+    tagged: bool,
 ) -> io::Result<()> {
     let mut paragraph: Vec<String> = Vec::new();
     let mut line = String::new();
@@ -132,34 +149,62 @@ fn process<R: BufRead, W: Write>(
 
         let indent = tokens[0].1.clone();
         let indent_len = indent.chars().count();
-        let mut cur = indent.clone();
+
+        let mut lines: Vec<Vec<(String, String)>> = Vec::new();
+        let mut cur: Vec<(String, String)> = Vec::new();
         let mut cur_len = indent_len;
-        let mut first_word = true;
-        for (word, sep, _) in tokens {
-            let sep = if collapse_spaces { " ".to_string() } else { sep };
-            if first_word {
-                cur_len = advance_width(cur_len, &word);
-                cur.push_str(&word);
-                first_word = false;
+        for (i, (word, sep, _)) in tokens.iter().enumerate() {
+            let sep = if collapse_spaces { " ".to_string() } else { sep.clone() };
+            if i == 0 {
+                cur.push((word.clone(), String::new()));
+                cur_len = advance_width(cur_len, word);
+                continue;
+            }
+            let after_sep = advance_width(cur_len, &sep);
+            let after_word = advance_width(after_sep, word);
+            if after_word <= width {
+                cur.push((word.clone(), sep));
+                cur_len = after_word;
             } else {
-                let after_sep = advance_width(cur_len, &sep);
-                let after_word = advance_width(after_sep, &word);
-                if after_word <= width {
-                    cur.push_str(&sep);
-                    cur.push_str(&word);
-                    cur_len = after_word;
+                lines.push(std::mem::take(&mut cur));
+                cur.push((word.clone(), String::new()));
+                cur_len = advance_width(indent_len, word);
+            }
+        }
+        lines.push(cur);
+
+        // GNU fmt avoids a very short final line by moving one word from the
+        // previous line when it fits.
+        if lines.len() >= 2 {
+            let last_idx = lines.len() - 1;
+            let last_len = line_width(&lines[last_idx], &indent);
+            if lines[last_idx].len() == 1
+                && last_len < width / 2
+                && lines[last_idx - 1].len() > 1
+            {
+                let moved = lines[last_idx - 1].pop().unwrap();
+                let candidate = last_len + 1 + moved.0.chars().count();
+                if candidate <= width {
+                    let leading = lines[last_idx][0].1.clone();
+                    lines[last_idx].insert(0, (moved.0, leading));
+                    if lines[last_idx].len() > 1 {
+                        lines[last_idx][1].1 = " ".to_string();
+                    }
                 } else {
-                    out.write_all(cur.as_bytes())?;
-                    out.write_all(b"\n")?;
-                    // Continuation lines use the first line's indentation.
-                    cur = indent.clone();
-                    cur_len = advance_width(indent_len, &word);
-                    cur.push_str(&word);
+                    lines[last_idx - 1].push(moved);
                 }
             }
         }
-        out.write_all(cur.as_bytes())?;
-        out.write_all(b"\n")?;
+
+        for line in lines {
+            let mut rendered = indent.clone();
+            for (word, sep) in line {
+                rendered.push_str(&sep);
+                rendered.push_str(&word);
+            }
+            out.write_all(rendered.as_bytes())?;
+            out.write_all(b"\n")?;
+        }
         Ok(())
     };
 
@@ -174,7 +219,7 @@ fn process<R: BufRead, W: Write>(
         if content.trim().is_empty() {
             flush_para(&mut paragraph, out)?;
             out.write_all(b"\n")?;
-        } else if split_only {
+        } else if split_only || tagged {
             let mut one = vec![content.to_string()];
             flush_para(&mut one, out)?;
         } else {
@@ -194,14 +239,14 @@ fn main() -> ExitCode {
     let mut out = io::BufWriter::new(stdout.lock());
     let mut had_error = false;
     if opts.files.is_empty() {
-        if let Err(e) = process(io::stdin().lock(), &mut out, opts.width, opts.collapse_spaces, opts.split_only) { eprintln!("fmt: {}", e); had_error = true; }
+        if let Err(e) = process(io::stdin().lock(), &mut out, opts.width, opts.collapse_spaces, opts.split_only, opts.tagged) { eprintln!("fmt: {}", e); had_error = true; }
     } else {
         for path in &opts.files {
             if path.as_os_str() == "-" {
-                if let Err(e) = process(io::stdin().lock(), &mut out, opts.width, opts.collapse_spaces, opts.split_only) { eprintln!("fmt: -: {}", e); had_error = true; }
+                if let Err(e) = process(io::stdin().lock(), &mut out, opts.width, opts.collapse_spaces, opts.split_only, opts.tagged) { eprintln!("fmt: -: {}", e); had_error = true; }
             } else {
                 match File::open(path) {
-                    Ok(f) => { if let Err(e) = process(BufReader::new(f), &mut out, opts.width, opts.collapse_spaces, opts.split_only) { eprintln!("fmt: {}: {}", path.display(), e); had_error = true; } }
+                    Ok(f) => { if let Err(e) = process(BufReader::new(f), &mut out, opts.width, opts.collapse_spaces, opts.split_only, opts.tagged) { eprintln!("fmt: {}: {}", path.display(), e); had_error = true; } }
                     Err(e) => { eprintln!("fmt: {}: {}", path.display(), e); had_error = true; }
                 }
             }

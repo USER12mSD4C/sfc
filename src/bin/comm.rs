@@ -12,6 +12,7 @@ Compare sorted files FILE1 and FILE2 line by line.\n\
   -3, --suppress-column-3  suppress column 3 (lines that appear in both)\n\
       --check-order         check that the input is correctly sorted\n\
       --nocheck-order       do not check that the input is correctly sorted\n\
+      --output-delimiter=STRING  use STRING instead of TAB as column delimiter\n\
   -z, --zero-terminated     line delimiter is NUL, not newline\n\
       --help     display this help and exit\n\
       --version  output version information and exit";
@@ -20,6 +21,7 @@ struct Options {
     suppress: [bool; 3],
     check_order: bool,
     zero_terminated: bool,
+    output_delimiter: Option<Vec<u8>>,
     files: Vec<PathBuf>,
 }
 
@@ -28,6 +30,7 @@ fn parse_args() -> Result<Options, String> {
         suppress: [false; 3],
         check_order: true,
         zero_terminated: false,
+        output_delimiter: None,
         files: Vec::new(),
     };
     let mut args = env::args_os().skip(1);
@@ -43,6 +46,10 @@ fn parse_args() -> Result<Options, String> {
                 "--nocheck-order" => { opts.check_order = false; continue; }
                 "--zero-terminated" => { opts.zero_terminated = true; continue; }
                 "--suppress-column-1" => { opts.suppress[0] = true; continue; }
+                _ if arg.starts_with("--output-delimiter=") => {
+                    opts.output_delimiter = Some(arg["--output-delimiter=".len()..].as_bytes().to_vec());
+                    continue;
+                }
                 "--suppress-column-2" => { opts.suppress[1] = true; continue; }
                 "--suppress-column-3" => { opts.suppress[2] = true; continue; }
                 _ => {}
@@ -127,15 +134,26 @@ fn main() {
             std::cmp::Ordering::Greater => (1, &f2[j]),
             std::cmp::Ordering::Equal => (2, &f1[i]),
         };
-        emit(&mut out, column, line, &opts.suppress, delim);
+        emit(
+            &mut out,
+            column,
+            line,
+            &opts.suppress,
+            delim,
+            opts.output_delimiter.as_deref(),
+        );
         match ord {
             std::cmp::Ordering::Less => i += 1,
             std::cmp::Ordering::Greater => j += 1,
             std::cmp::Ordering::Equal => { i += 1; j += 1; }
         }
     }
-    for line in &f1[i..] { emit(&mut out, 0, line, &opts.suppress, delim); }
-    for line in &f2[j..] { emit(&mut out, 1, line, &opts.suppress, delim); }
+    for line in &f1[i..] {
+        emit(&mut out, 0, line, &opts.suppress, delim, opts.output_delimiter.as_deref());
+    }
+    for line in &f2[j..] {
+        emit(&mut out, 1, line, &opts.suppress, delim, opts.output_delimiter.as_deref());
+    }
 
     let _ = out.flush();
     if disordered {
@@ -144,10 +162,18 @@ fn main() {
     }
 }
 
-fn emit<W: Write>(out: &mut W, column: usize, line: &[u8], suppress: &[bool; 3], delim: u8) {
+fn emit<W: Write>(
+    out: &mut W,
+    column: usize,
+    line: &[u8],
+    suppress: &[bool; 3],
+    delim: u8,
+    output_delimiter: Option<&[u8]>,
+) {
     if suppress[column] { return; }
+    let sep: &[u8] = output_delimiter.unwrap_or(b"\t");
     for &s in &suppress[..column] {
-        if !s { let _ = out.write_all(b"\t"); }
+        if !s { let _ = out.write_all(sep); }
     }
     let _ = out.write_all(line);
     let _ = out.write_all(&[delim]);
