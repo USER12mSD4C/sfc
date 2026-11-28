@@ -13,6 +13,18 @@ fn resolve_offset(off: &str, len: usize) -> usize {
     }
 }
 
+// Bash treats a negative length in ${var:off:len} as "stop that many chars
+// before the end".
+fn resolve_length(len: &str, start: usize, total: usize) -> usize {
+    let len = len.trim();
+    if let Some(neg) = len.strip_prefix('-') {
+        let n: usize = neg.trim().parse().unwrap_or(0);
+        total.saturating_sub(n).saturating_sub(start)
+    } else {
+        len.trim_start_matches('+').parse().unwrap_or(0)
+    }
+}
+
 fn shell_quote_value(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
@@ -800,7 +812,7 @@ fn expand_part(
                             }
                             ParamOp::OffLen(off, len) => {
                                 let start = resolve_offset(off, arr.len());
-                                let length: usize = len.trim().parse().unwrap_or(0);
+                                let length = resolve_length(len, start, arr.len());
                                 arr = arr.into_iter().skip(start).take(length).collect();
                             }
                             _ => {}
@@ -867,8 +879,9 @@ fn expand_part(
                             val = val.chars().skip(start).collect();
                         }
                         ParamOp::OffLen(off, len) => {
-                            let start = resolve_offset(off, val.chars().count());
-                            let length: usize = len.trim().parse().unwrap_or(0);
+                            let total = val.chars().count();
+                            let start = resolve_offset(off, total);
+                            let length = resolve_length(len, start, total);
                             val = val.chars().skip(start).take(length).collect();
                         }
                         ParamOp::RemSF(pat) => {
@@ -957,7 +970,7 @@ fn expand_part(
                             } else {
                                 off.trim().trim_start_matches('+').parse().unwrap_or(0)
                             };
-                            let length: usize = len.trim().parse().unwrap_or(0);
+                            let length = resolve_length(len, start.saturating_sub(1), vals.len());
                             let sliced = if start > 0 && start <= vals.len() {
                                 vals[start - 1..]
                                     .iter()
@@ -1076,8 +1089,9 @@ fn expand_part(
                     }
                     ParamOp::OffLen(off, len) => {
                         let v = vars.get(name).unwrap_or_default();
-                        let start = resolve_offset(off, v.chars().count());
-                        let length: usize = len.trim().parse().unwrap_or(0);
+                        let total = v.chars().count();
+                        let start = resolve_offset(off, total);
+                        let length = resolve_length(len, start, total);
                         val = v.chars().skip(start).take(length).collect();
                     }
                     ParamOp::RemSF(pat) => {

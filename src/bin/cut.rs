@@ -4,10 +4,16 @@ use std::io::{self, BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+enum CutMode {
+    Fields(Vec<Range>),
+    Chars(Vec<Range>),
+}
+
 struct Options {
     delimiter: u8,
-    fields: Option<Vec<Range>>, // 1-based inclusive ranges, merged/sorted
+    mode: CutMode,
     only_delimited: bool,
+    complement: bool,
     files: Vec<PathBuf>,
 }
 
@@ -82,8 +88,9 @@ fn parse_fields(s: &str) -> Result<Vec<Range>, String> {
 
 fn parse_args() -> Result<Options, String> {
     let mut delimiter = b'\t';
-    let mut fields: Option<Vec<Range>> = None;
+    let mut mode: Option<CutMode> = None;
     let mut only_delimited = false;
+    let mut complement = false;
     let mut files: Vec<PathBuf> = Vec::new();
     let mut args = env::args_os().skip(1).peekable();
 
@@ -111,16 +118,27 @@ fn parse_args() -> Result<Options, String> {
         } else if arg == "-f" || arg == "--fields" {
             let val = args.next().ok_or("option requires an argument -- 'f'")?;
             let s = val.to_string_lossy().to_string();
-            fields = Some(parse_fields(&s)?);
+            mode = Some(CutMode::Fields(parse_fields(&s)?));
         } else if let Some(rest) = arg.strip_prefix("-f") {
             if rest.is_empty() { return Err("option requires an argument -- 'f'".to_string()); }
-            fields = Some(parse_fields(rest)?);
+            mode = Some(CutMode::Fields(parse_fields(rest)?));
         } else if let Some(val) = arg.strip_prefix("--fields=") {
-            fields = Some(parse_fields(val)?);
+            mode = Some(CutMode::Fields(parse_fields(val)?));
+        } else if arg == "-c" || arg == "--characters" {
+            let val = args.next().ok_or("option requires an argument -- 'c'")?;
+            let s = val.to_string_lossy().to_string();
+            mode = Some(CutMode::Chars(parse_fields(&s)?));
+        } else if let Some(rest) = arg.strip_prefix("-c") {
+            if rest.is_empty() { return Err("option requires an argument -- 'c'".to_string()); }
+            mode = Some(CutMode::Chars(parse_fields(rest)?));
+        } else if let Some(val) = arg.strip_prefix("--characters=") {
+            mode = Some(CutMode::Chars(parse_fields(val)?));
         } else if arg == "-s" || arg == "--only-delimited" {
             only_delimited = true;
+        } else if arg == "--complement" {
+            complement = true;
         } else if arg == "--help" {
-            print!("Usage: cut OPTION... [FILE]...\n  -d, --delimiter=DELIM\n  -f, --fields=LIST\n  -s, --only-delimited\n");
+            print!("Usage: cut OPTION... [FILE]...\n  -d, --delimiter=DELIM\n  -f, --fields=LIST\n  -c, --characters=LIST\n  -s, --only-delimited\n      --complement\n");
             std::process::exit(0);
         } else if arg == "--version" {
             println!("cut (sfc coreutils) 0.1.0");
@@ -147,7 +165,15 @@ fn parse_args() -> Result<Options, String> {
                         let val = if rest.is_empty() {
                             args.next().ok_or("option requires an argument -- 'f'")?.to_string_lossy().to_string()
                         } else { rest };
-                        fields = Some(parse_fields(&val)?);
+                        mode = Some(CutMode::Fields(parse_fields(&val)?));
+                        break;
+                    }
+                    'c' => {
+                        let rest: String = chars.collect();
+                        let val = if rest.is_empty() {
+                            args.next().ok_or("option requires an argument -- 'c'")?.to_string_lossy().to_string()
+                        } else { rest };
+                        mode = Some(CutMode::Chars(parse_fields(&val)?));
                         break;
                     }
                     _ => return Err(format!("invalid option -- '{}'", c)),
@@ -158,11 +184,9 @@ fn parse_args() -> Result<Options, String> {
         }
     }
 
-    if fields.is_none() {
-        return Err("you must specify a list of bytes, characters, or fields".to_string());
-    }
+    let mode = mode.ok_or("you must specify a list of bytes, characters, or fields".to_string())?;
 
-    Ok(Options { delimiter, fields, only_delimited, files })
+    Ok(Options { delimiter, mode, only_delimited, complement, files })
 }
 
 fn field_selected(field_1based: usize, ranges: &[Range]) -> bool {
@@ -182,8 +206,11 @@ fn field_selected(field_1based: usize, ranges: &[Range]) -> bool {
     false
 }
 
+fn selected(idx: usize, ranges: &[Range], complement: bool) -> bool {
+    field_selected(idx, ranges) ^ complement
+}
+
 fn process<R: BufRead, W: Write>(mut reader: R, out: &mut W, opts: &Options) -> io::Result<()> {
-    let ranges = opts.fields.as_ref().unwrap();
     let delim = opts.delimiter;
     let mut line: Vec<u8> = Vec::with_capacity(1024);
 
@@ -206,41 +233,56 @@ fn process<R: BufRead, W: Write>(mut reader: R, out: &mut W, opts: &Options) -> 
         }
 
         let content = &line[..content_len];
-        let has_delim = content.iter().any(|&b| b == delim);
-        if !has_delim {
-            if opts.only_delimited {
-                // suppress
-            } else {
-                out.write_all(content)?;
+
+        match &opts.mode {
+            CutMode::Chars(ranges) => {
+                let text = String::from_utf8_lossy(content);
+                for (idx, ch) in text.chars().enumerate() {
+                    if selected(idx + 1, ranges, opts.complement) {
+                        let mut buf = [0u8; 4];
+                        out.write_all(ch.encode_utf8(&mut buf).as_bytes())?;
+                    }
+                }
                 out.write_all(eol)?;
             }
-            continue;
-        }
-
-        // Split into fields and select
-        let mut first_out = true;
-        let mut field_idx: usize = 1;
-        let mut start: usize = 0;
-        let mut i: usize = 0;
-        while i <= content.len() {
-            let at_delim = i < content.len() && content[i] == delim;
-            let at_end = i == content.len();
-            if at_delim || at_end {
-                if field_selected(field_idx, ranges) {
-                    if !first_out {
-                        out.write_all(&[delim])?;
+            CutMode::Fields(ranges) => {
+                let has_delim = content.iter().any(|&b| b == delim);
+                if !has_delim {
+                    if !opts.only_delimited && !opts.complement {
+                        out.write_all(content)?;
+                        out.write_all(eol)?;
+                    } else if opts.complement {
+                        out.write_all(content)?;
+                        out.write_all(eol)?;
                     }
-                    out.write_all(&content[start..i])?;
-                    first_out = false;
+                    continue;
                 }
-                field_idx += 1;
-                start = i + 1;
-                if at_end { break; }
+
+                // Split into fields and select
+                let mut first_out = true;
+                let mut field_idx: usize = 1;
+                let mut start: usize = 0;
+                let mut i: usize = 0;
+                while i <= content.len() {
+                    let at_delim = i < content.len() && content[i] == delim;
+                    let at_end = i == content.len();
+                    if at_delim || at_end {
+                        if selected(field_idx, ranges, opts.complement) {
+                            if !first_out {
+                                out.write_all(&[delim])?;
+                            }
+                            out.write_all(&content[start..i])?;
+                            first_out = false;
+                        }
+                        field_idx += 1;
+                        start = i + 1;
+                        if at_end { break; }
+                    }
+                    i += 1;
+                }
+                out.write_all(eol)?;
             }
-            i += 1;
         }
-        // If ranges include fields beyond existing, no extra delimiters (GNU behavior)
-        out.write_all(eol)?;
     }
     Ok(())
 }
