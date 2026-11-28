@@ -28,6 +28,8 @@ struct Config {
     padding: usize,
     grouping: bool,
     format: Option<String>,
+    field: Option<usize>,
+    delimiter: Option<String>,
     numbers: Vec<String>,
 }
 
@@ -84,6 +86,8 @@ fn parse_args() -> Config {
         padding: 0,
         grouping: false,
         format: None,
+        field: None,
+        delimiter: None,
         numbers: Vec::new(),
     };
     let mut end_options = false;
@@ -103,6 +107,26 @@ fn parse_args() -> Config {
             cfg.suffix = value.to_string();
         } else if let Some(value) = arg.strip_prefix("--round=") {
             cfg.round = parse_round(value);
+        } else if let Some(value) = arg.strip_prefix("--field=") {
+            cfg.field = match value.parse() {
+                Ok(n) if n > 0 => Some(n),
+                _ => usage_error(&format!("invalid argument '{}' for '--field'", value)),
+            };
+        } else if arg == "--field" {
+            let value = args.get(i + 1).cloned().unwrap_or_default();
+            cfg.field = match value.parse() {
+                Ok(n) if n > 0 => Some(n),
+                _ => usage_error("option '--field' requires a positive argument"),
+            };
+            i += 1;
+        } else if let Some(value) = arg.strip_prefix("--delimiter=") {
+            cfg.delimiter = Some(value.to_string());
+        } else if arg == "--delimiter" || arg == "-d" {
+            let value = args.get(i + 1).cloned().unwrap_or_default();
+            cfg.delimiter = Some(value);
+            i += 1;
+        } else if let Some(value) = arg.strip_prefix("-d") {
+            cfg.delimiter = Some(value.to_string());
         } else if let Some(value) = arg.strip_prefix("--format=") {
             cfg.format = Some(value.to_string());
         } else if let Some(value) = arg.strip_prefix("--padding=") {
@@ -520,6 +544,23 @@ fn format_number(input: &str, cfg: &Config) -> Result<String, String> {
     Ok(out)
 }
 
+fn format_line(line: &str, cfg: &Config) -> Result<String, String> {
+    let Some(field) = cfg.field else {
+        return format_number(line, cfg);
+    };
+    let delim = cfg.delimiter.as_deref().unwrap_or(" ");
+    let mut parts: Vec<String> = if delim.chars().all(char::is_whitespace) {
+        line.split_whitespace().map(str::to_string).collect()
+    } else {
+        line.split(delim).map(str::to_string).collect()
+    };
+    if field == 0 || field > parts.len() {
+        return Ok(line.to_string());
+    }
+    parts[field - 1] = format_number(&parts[field - 1], cfg)?;
+    Ok(parts.join(delim))
+}
+
 fn main() -> ExitCode {
     let cfg = parse_args();
     let mut numbers = cfg.numbers.clone();
@@ -534,7 +575,7 @@ fn main() -> ExitCode {
     let stdout = io::stdout();
     let mut out = stdout.lock();
     for number in numbers {
-        match format_number(&number, &cfg) {
+        match format_line(&number, &cfg) {
             Ok(text) => {
                 if writeln!(out, "{text}").is_err() {
                     return ExitCode::FAILURE;

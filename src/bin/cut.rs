@@ -11,6 +11,7 @@ enum CutMode {
 
 struct Options {
     delimiter: u8,
+    output_delimiter: Option<Vec<u8>>,
     mode: CutMode,
     only_delimited: bool,
     complement: bool,
@@ -88,6 +89,7 @@ fn parse_fields(s: &str) -> Result<Vec<Range>, String> {
 
 fn parse_args() -> Result<Options, String> {
     let mut delimiter = b'\t';
+    let mut output_delimiter: Option<Vec<u8>> = None;
     let mut mode: Option<CutMode> = None;
     let mut only_delimited = false;
     let mut complement = false;
@@ -115,6 +117,11 @@ fn parse_args() -> Result<Options, String> {
             let mut it = val.chars();
             let c = it.next().ok_or("delimiter must be a single character")?;
             delimiter = c as u8;
+        } else if arg == "--output-delimiter" {
+            let val = args.next().ok_or("option requires an argument -- 'output-delimiter'")?;
+            output_delimiter = Some(val.to_string_lossy().as_bytes().to_vec());
+        } else if let Some(val) = arg.strip_prefix("--output-delimiter=") {
+            output_delimiter = Some(val.as_bytes().to_vec());
         } else if arg == "-f" || arg == "--fields" {
             let val = args.next().ok_or("option requires an argument -- 'f'")?;
             let s = val.to_string_lossy().to_string();
@@ -138,7 +145,7 @@ fn parse_args() -> Result<Options, String> {
         } else if arg == "--complement" {
             complement = true;
         } else if arg == "--help" {
-            print!("Usage: cut OPTION... [FILE]...\n  -d, --delimiter=DELIM\n  -f, --fields=LIST\n  -c, --characters=LIST\n  -s, --only-delimited\n      --complement\n");
+            print!("Usage: cut OPTION... [FILE]...\n  -d, --delimiter=DELIM\n      --output-delimiter=STRING\n  -f, --fields=LIST\n  -c, --characters=LIST\n  -s, --only-delimited\n      --complement\n");
             std::process::exit(0);
         } else if arg == "--version" {
             println!("cut (sfc coreutils) 0.1.0");
@@ -186,7 +193,7 @@ fn parse_args() -> Result<Options, String> {
 
     let mode = mode.ok_or("you must specify a list of bytes, characters, or fields".to_string())?;
 
-    Ok(Options { delimiter, mode, only_delimited, complement, files })
+    Ok(Options { delimiter, output_delimiter, mode, only_delimited, complement, files })
 }
 
 fn field_selected(field_1based: usize, ranges: &[Range]) -> bool {
@@ -246,6 +253,8 @@ fn process<R: BufRead, W: Write>(mut reader: R, out: &mut W, opts: &Options) -> 
                 out.write_all(eol)?;
             }
             CutMode::Fields(ranges) => {
+                let default_delim = [delim];
+                let out_delim = opts.output_delimiter.as_deref().unwrap_or(&default_delim);
                 let has_delim = content.iter().any(|&b| b == delim);
                 if !has_delim {
                     if !opts.only_delimited && !opts.complement {
@@ -269,7 +278,7 @@ fn process<R: BufRead, W: Write>(mut reader: R, out: &mut W, opts: &Options) -> 
                     if at_delim || at_end {
                         if selected(field_idx, ranges, opts.complement) {
                             if !first_out {
-                                out.write_all(&[delim])?;
+                                out.write_all(out_delim)?;
                             }
                             out.write_all(&content[start..i])?;
                             first_out = false;

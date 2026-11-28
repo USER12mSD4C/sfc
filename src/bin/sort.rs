@@ -51,6 +51,8 @@ struct Options {
     keys: Vec<KeySpec>,
     separator: Option<u8>,
     ignore_blanks: bool,
+    ignore_case: bool,
+    check: bool,
 }
 
 fn parse_key(s: &str) -> Result<KeySpec, String> {
@@ -112,6 +114,8 @@ fn parse_args() -> Result<Options, String> {
         keys: Vec::new(),
         separator: None,
         ignore_blanks: false,
+        ignore_case: false,
+        check: false,
     };
     let mut args = env::args().skip(1);
     let mut end_of_opts = false;
@@ -121,6 +125,8 @@ fn parse_args() -> Result<Options, String> {
             if arg == "--help" { println!("{}", HELP); std::process::exit(0); }
             if arg == "--version" { println!("{}", VERSION); std::process::exit(0); }
             if arg == "--ignore-leading-blanks" || arg == "-b" { opts.ignore_blanks = true; continue; }
+            if arg == "--ignore-case" || arg == "-f" { opts.ignore_case = true; continue; }
+            if arg == "--check" || arg == "-c" || arg == "--check=quiet" || arg == "--check=silent" { opts.check = true; continue; }
             if arg == "--numeric-sort" { opts.mode = Mode::Numeric; continue; }
             if arg == "--general-numeric-sort" { opts.mode = Mode::GeneralNumeric; continue; }
             if arg == "--human-numeric-sort" { opts.mode = Mode::Human; continue; }
@@ -176,6 +182,8 @@ fn parse_args() -> Result<Options, String> {
             while let Some(c) = chars.next() {
                 match c {
                     'b' => opts.ignore_blanks = true,
+                    'f' => opts.ignore_case = true,
+                    'c' => opts.check = true,
                     'n' => opts.mode = Mode::Numeric,
                     'g' => opts.mode = Mode::GeneralNumeric,
                     'h' => opts.mode = Mode::Human,
@@ -320,12 +328,24 @@ fn extract_key<'a>(line: &'a [u8], key: &KeySpec, opts: &Options) -> &'a [u8] {
     if s_off >= e_off || s_off >= line.len() { b"" } else { &line[s_off..e_off.min(line.len())] }
 }
 
-fn cmp_mode(a: &[u8], b: &[u8], mode: Mode) -> Ordering {
+fn cmp_mode(a: &[u8], b: &[u8], mode: Mode, ignore_case: bool) -> Ordering {
     match mode {
-        Mode::Default => a.cmp(b),
+        Mode::Default => {
+            if ignore_case {
+                a.iter().map(u8::to_ascii_uppercase).cmp(b.iter().map(u8::to_ascii_uppercase))
+            } else {
+                a.cmp(b)
+            }
+        }
         Mode::Numeric | Mode::GeneralNumeric => parse_numeric(a).partial_cmp(&parse_numeric(b)).unwrap_or(Ordering::Equal),
         Mode::Human => parse_human(a).partial_cmp(&parse_human(b)).unwrap_or(Ordering::Equal),
     }
+}
+
+fn leading_blanks(s: &[u8]) -> &[u8] {
+    let mut i = 0;
+    while i < s.len() && (s[i] == b' ' || s[i] == b'\t') { i += 1; }
+    &s[i..]
 }
 
 fn primary_cmp(a: &[u8], b: &[u8], opts: &Options) -> Ordering {
@@ -334,7 +354,7 @@ fn primary_cmp(a: &[u8], b: &[u8], opts: &Options) -> Ordering {
             let ka = extract_key(a, key, opts);
             let kb = extract_key(b, key, opts);
             let mode = if key.numeric { Mode::Numeric } else { opts.mode };
-            let mut cmp = cmp_mode(ka, kb, mode);
+            let mut cmp = cmp_mode(ka, kb, mode, opts.ignore_case);
             if key.reverse { cmp = cmp.reverse(); }
             if cmp != Ordering::Equal {
                 return if opts.reverse { cmp.reverse() } else { cmp };
@@ -342,7 +362,12 @@ fn primary_cmp(a: &[u8], b: &[u8], opts: &Options) -> Ordering {
         }
         Ordering::Equal
     } else {
-        let mut cmp = cmp_mode(a, b, opts.mode);
+        let (a, b) = if opts.ignore_blanks {
+            (leading_blanks(a), leading_blanks(b))
+        } else {
+            (a, b)
+        };
+        let mut cmp = cmp_mode(a, b, opts.mode, opts.ignore_case);
         if opts.reverse { cmp = cmp.reverse(); }
         cmp
     }
@@ -357,7 +382,15 @@ fn compare_lines(a: &[u8], b: &[u8], opts: &Options) -> Ordering {
     }
     // GNU's last-resort comparison is a bytewise comparison of whole lines,
     // and is reversed along with the rest when -r is in effect.
-    let last = a_content.cmp(b_content);
+    let fold = |s: &[u8]| -> Vec<u8> {
+        let s = if opts.ignore_blanks { leading_blanks(s) } else { s };
+        if opts.ignore_case {
+            s.iter().map(u8::to_ascii_uppercase).collect()
+        } else {
+            s.to_vec()
+        }
+    };
+    let last = fold(a_content).cmp(&fold(b_content));
     if opts.reverse { last.reverse() } else { last }
 }
 
@@ -404,6 +437,17 @@ fn main() -> ExitCode {
         for f in &opts.files {
             if let Err(e) = read_input(&mut lines, Some(f), delim) { eprintln!("sort: cannot read '{}': {}", f.display(), e); return ExitCode::from(1); }
         }
+    }
+
+    if opts.check {
+        for pair in lines.windows(2) {
+            if compare_lines(&pair[0], &pair[1], &opts) == Ordering::Greater {
+                let bad = String::from_utf8_lossy(strip_delim(&pair[1], opts.zero_terminated));
+                eprintln!("sort: disorder: {}", bad);
+                return ExitCode::from(1);
+            }
+        }
+        return ExitCode::from(0);
     }
 
     lines.sort_by(|a, b| compare_lines(a, b, &opts));
