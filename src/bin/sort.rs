@@ -14,6 +14,7 @@ Write sorted concatenation of all FILE(s) to standard output.\n\
   -g, --general-numeric-sort  compare according to general numerical value\n\
   -h, --human-numeric-sort  compare human readable numbers (e.g., 2K 1G)\n\
   -r, --reverse              reverse the result of comparisons\n\
+  -s, --stable               stabilize sort by disabling last-resort comparison\n\
   -u, --unique               output only the first of an equal run\n\
   -z, --zero-terminated      line delimiter is NUL, not newline\n\
   -k, --key=KEYDEF           sort via a key\n\
@@ -44,6 +45,7 @@ struct KeySpec {
 struct Options {
     mode: Mode,
     reverse: bool,
+    stable: bool,
     unique: bool,
     zero_terminated: bool,
     output: Option<PathBuf>,
@@ -107,6 +109,7 @@ fn parse_args() -> Result<Options, String> {
     let mut opts = Options {
         mode: Mode::Default,
         reverse: false,
+        stable: false,
         unique: false,
         zero_terminated: false,
         output: None,
@@ -131,6 +134,7 @@ fn parse_args() -> Result<Options, String> {
             if arg == "--general-numeric-sort" { opts.mode = Mode::GeneralNumeric; continue; }
             if arg == "--human-numeric-sort" { opts.mode = Mode::Human; continue; }
             if arg == "--reverse" { opts.reverse = true; continue; }
+            if arg == "--stable" { opts.stable = true; continue; }
             if arg == "--unique" { opts.unique = true; continue; }
             if arg == "--zero-terminated" { opts.zero_terminated = true; continue; }
             if arg.starts_with("--output=") {
@@ -188,6 +192,7 @@ fn parse_args() -> Result<Options, String> {
                     'g' => opts.mode = Mode::GeneralNumeric,
                     'h' => opts.mode = Mode::Human,
                     'r' => opts.reverse = true,
+                    's' => opts.stable = true,
                     'u' => opts.unique = true,
                     'z' => opts.zero_terminated = true,
                     'o' => {
@@ -377,7 +382,7 @@ fn compare_lines(a: &[u8], b: &[u8], opts: &Options) -> Ordering {
     let a_content = strip_delim(a, opts.zero_terminated);
     let b_content = strip_delim(b, opts.zero_terminated);
     let cmp = primary_cmp(a_content, b_content, opts);
-    if cmp != Ordering::Equal || opts.unique {
+    if cmp != Ordering::Equal || opts.unique || opts.stable {
         return cmp;
     }
     // GNU's last-resort comparison is a bytewise comparison of whole lines,
