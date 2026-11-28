@@ -8,6 +8,8 @@ struct Options {
     lines: Option<usize>,
     bytes: Option<usize>,
     suffix_len: usize,
+    suffix_start: usize,
+    numeric_suffixes: bool,
     prefix: String,
     file: Option<PathBuf>,
 }
@@ -30,6 +32,8 @@ fn parse_args() -> Result<Options, String> {
     let mut lines: Option<usize> = None;
     let mut bytes: Option<usize> = None;
     let mut suffix_len: usize = 2;
+    let mut suffix_start: usize = 0;
+    let mut numeric_suffixes = false;
     let mut prefix: Option<String> = None;
     let mut file: Option<PathBuf> = None;
     let mut args = env::args_os().skip(1);
@@ -74,8 +78,28 @@ fn parse_args() -> Result<Options, String> {
             suffix_len = rest.parse().map_err(|_| format!("invalid suffix length: '{}'", rest))?;
         } else if let Some(val) = arg.strip_prefix("--suffix-length=") {
             suffix_len = val.parse().map_err(|_| format!("invalid suffix length: '{}'", val))?;
+        } else if arg == "-d" || arg == "--numeric-suffixes" {
+            numeric_suffixes = true;
+            suffix_start = 0;
+        } else if let Some(val) = arg.strip_prefix("--numeric-suffixes=") {
+            numeric_suffixes = true;
+            suffix_start = val.parse().map_err(|_| format!("invalid start value for numerical suffix: '{}'", val))?;
         } else if arg == "--help" {
-            print!("Usage: split [OPTION]... [FILE [PREFIX]]\n");
+            print!(concat!(
+                "Usage: split [OPTION]... [FILE [PREFIX]]\n",
+                "Output pieces of FILE to PREFIXaa, PREFIXab, ...;\n",
+                "default size is 1000 lines, and default PREFIX is 'x'.\n",
+                "\n",
+                "With no FILE, or when FILE is -, read standard input.\n",
+                "\n",
+                "  -a, --suffix-length=N       generate suffixes of length N (default 2)\n",
+                "  -b, --bytes=SIZE            put SIZE bytes per output file\n",
+                "  -d                          use numeric suffixes starting at 0, not alphabetic\n",
+                "      --numeric-suffixes[=FROM]  same as -d, but allow setting the start value\n",
+                "  -l, --lines=NUMBER          put NUMBER lines per output file\n",
+                "      --help                  display this help and exit\n",
+                "      --version               output version information and exit\n",
+            ));
             std::process::exit(0);
         } else if arg == "--version" {
             println!("split (sfc coreutils) 1.6.0");
@@ -101,6 +125,10 @@ fn parse_args() -> Result<Options, String> {
                         let val = if rest.is_empty() { args.next().ok_or("option requires an argument -- 'a'")?.to_string_lossy().to_string() } else { rest };
                         suffix_len = val.parse().map_err(|_| format!("invalid suffix length: '{}'", val))?;
                     }
+                    'd' => {
+                        numeric_suffixes = true;
+                        suffix_start = 0;
+                    }
                     _ => return Err(format!("invalid option -- '{}'", c)),
                 }
             }
@@ -125,6 +153,8 @@ fn parse_args() -> Result<Options, String> {
         lines,
         bytes,
         suffix_len,
+        suffix_start,
+        numeric_suffixes,
         prefix: prefix.unwrap_or_else(|| "x".to_string()),
         file,
     })
@@ -141,13 +171,22 @@ fn make_suffix(mut num: usize, len: usize) -> String {
     chars.into_iter().collect()
 }
 
-fn next_writer(prefix: &str, suffix_num: usize, suffix_len: usize) -> io::Result<File> {
-    let max = 26usize.saturating_pow(suffix_len as u32);
-    if suffix_num >= max {
+fn next_writer(opts: &Options, suffix_num: usize) -> io::Result<File> {
+    let value = match opts.suffix_start.checked_add(suffix_num) {
+        Some(v) => v,
+        None => return Err(io::Error::new(io::ErrorKind::Other, "output file suffixes exhausted")),
+    };
+    let base: usize = if opts.numeric_suffixes { 10 } else { 26 };
+    let max = base.saturating_pow(opts.suffix_len as u32);
+    if value >= max {
         return Err(io::Error::new(io::ErrorKind::Other, "output file suffixes exhausted"));
     }
-    let name = format!("{}{}", prefix, make_suffix(suffix_num, suffix_len));
-    File::create(name)
+    let suffix = if opts.numeric_suffixes {
+        format!("{:0width$}", value, width = opts.suffix_len)
+    } else {
+        make_suffix(value, opts.suffix_len)
+    };
+    File::create(format!("{}{}", opts.prefix, suffix))
 }
 
 fn main() -> ExitCode {
@@ -182,7 +221,7 @@ fn main() -> ExitCode {
             let mut offset = 0;
             while offset < n {
                 if current_writer.is_none() {
-                    match next_writer(&opts.prefix, suffix_num, opts.suffix_len) {
+                    match next_writer(&opts, suffix_num) {
                         Ok(f) => { current_writer = Some(f); suffix_num += 1; current_file_bytes = 0; }
                         Err(e) => { eprintln!("split: {}", e); return ExitCode::from(1); }
                     }
@@ -208,7 +247,7 @@ fn main() -> ExitCode {
             let n = match buf_reader.read_until(b'\n', &mut line) { Ok(n) => n, Err(e) => { eprintln!("split: {}", e); had_error = true; break; } };
             if n == 0 { break; }
             if current_writer.is_none() {
-                match next_writer(&opts.prefix, suffix_num, opts.suffix_len) {
+                match next_writer(&opts, suffix_num) {
                     Ok(f) => { current_writer = Some(f); suffix_num += 1; current_file_lines = 0; }
                     Err(e) => { eprintln!("split: {}", e); return ExitCode::from(1); }
                 }
