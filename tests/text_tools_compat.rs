@@ -558,3 +558,126 @@ fn find_round4_printf_and_time_predicates() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn grep_group_separators_and_case_insensitive_alias() {
+    let dir = tmp("grep-groups");
+    fs::write(dir.join("gap"), "alpha 1\nzzz\nzzz\nalpha 4\n").unwrap();
+    fs::write(dir.join("a"), "alpha 1\nalpha 2\nbeta 3\n").unwrap();
+
+    let default_sep = run("grep", &["-A1", "alpha", "gap"], b"", Some(&dir));
+    assert_eq!(
+        String::from_utf8_lossy(&default_sep.stdout),
+        "alpha 1\nzzz\n--\nalpha 4\n"
+    );
+    let custom_sep = run(
+        "grep",
+        &["--group-separator=SEP", "-A1", "alpha", "gap"],
+        b"",
+        Some(&dir),
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&custom_sep.stdout),
+        "alpha 1\nzzz\nSEP\nalpha 4\n"
+    );
+    let no_sep = run(
+        "grep",
+        &["--no-group-separator", "-A1", "alpha", "gap"],
+        b"",
+        Some(&dir),
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&no_sep.stdout),
+        "alpha 1\nzzz\nalpha 4\n"
+    );
+
+    let insensitive = run("grep", &["-y", "ALPHA", "a"], b"", Some(&dir));
+    assert_eq!(
+        String::from_utf8_lossy(&insensitive.stdout),
+        "alpha 1\nalpha 2\n"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sed_file_commands_backup_suffix_and_empty_regex() {
+    let dir = tmp("sed-file-cmds");
+    let original = "alpha 1\nalpha 2\nbeta 3\nalpha 4\n";
+    fs::write(dir.join("a"), original).unwrap();
+    fs::write(dir.join("b"), "one\ntwo\nthree\n").unwrap();
+
+    let read = run("sed", &["1r b", "a"], b"", Some(&dir));
+    assert_eq!(
+        String::from_utf8_lossy(&read.stdout),
+        "alpha 1\none\ntwo\nthree\nalpha 2\nbeta 3\nalpha 4\n"
+    );
+
+    let write = run("sed", &["-n", "1w out", "a"], b"", Some(&dir));
+    assert!(write.stdout.is_empty());
+    assert_eq!(fs::read_to_string(dir.join("out")).unwrap(), "alpha 1\n");
+
+    let backup = run("sed", &["-i.bak", "s/a/X/", "a"], b"", Some(&dir));
+    assert!(backup.status.success());
+    assert_eq!(fs::read_to_string(dir.join("a.bak")).unwrap(), original);
+    assert!(fs::read_to_string(dir.join("a"))
+        .unwrap()
+        .starts_with("Xlpha 1"));
+
+    let empty = run("sed", &["-n", "//p", "a"], b"", Some(&dir));
+    assert!(!empty.status.success());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn awk_variable_options_time_builtins_and_division_check() {
+    assert_eq!(
+        out(&run("awk", &["-v", "x=5", "BEGIN{print x}"], b"", None)),
+        "5\n"
+    );
+    assert_eq!(
+        out(&run(
+            "awk",
+            &["BEGIN{print (systime() > 0)}"],
+            b"",
+            None
+        )),
+        "1\n"
+    );
+    assert_eq!(
+        out(&run(
+            "awk",
+            &["BEGIN{print strftime(\"%Y\", 0)}"],
+            b"",
+            None
+        )),
+        "1970\n"
+    );
+    let div = run("awk", &["BEGIN{print 1/0}"], b"", None);
+    assert!(!div.status.success());
+    assert!(div.stdout.is_empty());
+}
+
+#[test]
+fn find_uid_predicate_and_ls_action() {
+    use std::os::unix::fs::MetadataExt;
+
+    let dir = tmp("find-ls");
+    fs::write(dir.join("a"), "abc\n").unwrap();
+    let uid = fs::metadata(dir.join("a")).unwrap().uid();
+
+    let by_uid = run("find", &[".", "-uid", &uid.to_string(), "-print"], b"", Some(&dir));
+    assert_eq!(
+        sorted(&String::from_utf8_lossy(&by_uid.stdout)),
+        vec![".", "./a"]
+    );
+
+    let listing = run("find", &[".", "-maxdepth", "1", "-ls"], b"", Some(&dir));
+    let lines = sorted(&String::from_utf8_lossy(&listing.stdout));
+    let a_line = lines.iter().find(|l| l.ends_with("./a")).unwrap();
+    assert!(a_line.contains("-rw-r--r--"));
+    assert!(a_line.contains("user12ms") || a_line.contains(&uid.to_string()));
+
+    let _ = fs::remove_dir_all(&dir);
+}

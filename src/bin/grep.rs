@@ -13,6 +13,7 @@ Search for PATTERNS in each FILE.\n\
   -e, --regexp=PATTERN      use PATTERN for matching\n\
   -f, --file=FILE           obtain patterns from FILE\n\
   -i, --ignore-case         ignore case distinctions\n\
+  -y                        obsolete synonym for -i\n\
   -v, --invert-match        select non-matching lines\n\
   -w, --word-regexp         force PATTERN to match only whole words\n\
   -x, --line-regexp         force PATTERN to match only whole lines\n\
@@ -28,6 +29,8 @@ Search for PATTERNS in each FILE.\n\
   -A, --after-context=NUM   print NUM lines of trailing context\n\
   -B, --before-context=NUM  print NUM lines of leading context\n\
   -C, --context=NUM         print NUM lines of output context\n\
+      --group-separator=SEP use SEP instead of -- for group separators\n\
+      --no-group-separator  do not print a separator between groups\n\
   -r, --recursive           read all files under each directory recursively\n\
   -R                        follow all symbolic links recursively\n\
       --include=GLOB        search only files whose name matches GLOB\n\
@@ -79,6 +82,7 @@ struct Options {
     with_filename: Option<bool>,
     before: usize,
     after: usize,
+    group_separator: Option<String>,
     recursive: bool,
     follow_links: bool,
     includes: Vec<String>,
@@ -111,6 +115,7 @@ impl Default for Options {
             with_filename: None,
             before: 0,
             after: 0,
+            group_separator: Some("--".to_string()),
             recursive: false,
             follow_links: false,
             includes: Vec::new(),
@@ -174,7 +179,7 @@ fn parse_args() -> Options {
         match a.as_str() {
             "-E" | "--extended-regexp" => o.kind = Kind::Ere,
             "-F" | "--fixed-strings" => o.kind = Kind::Fixed,
-            "-i" | "--ignore-case" => o.ignore_case = true,
+            "-i" | "-y" | "--ignore-case" => o.ignore_case = true,
             "-v" | "--invert-match" => o.invert = true,
             "-w" | "--word-regexp" => o.word = true,
             "-x" | "--line-regexp" => o.line = true,
@@ -215,6 +220,8 @@ fn parse_args() -> Options {
                 o.before = v.parse().unwrap_or_else(|_| usage("invalid context length"));
                 o.after = o.before;
             }
+            "--group-separator" => o.group_separator = Some(val!()),
+            "--no-group-separator" => o.group_separator = None,
             "--include" => o.includes.push(val!()),
             "--exclude" => o.excludes.push(val!()),
             "--exclude-dir" => o.exclude_dirs.push(val!()),
@@ -226,6 +233,9 @@ fn parse_args() -> Options {
             _ if a.starts_with("--binary-files=") => {
                 let v = &a[15..];
                 o.binary_mode = parse_binary_mode(v);
+            }
+            _ if a.starts_with("--group-separator=") => {
+                o.group_separator = Some(a[18..].to_string());
             }
             _ if a.starts_with("--regexp=") => o.patterns.push(a[9..].to_string()),
             _ if a.starts_with("--file=") => o.pattern_files.push(PathBuf::from(&a[7..])),
@@ -243,7 +253,7 @@ fn parse_args() -> Options {
                     match c {
                         'E' => o.kind = Kind::Ere,
                         'F' => o.kind = Kind::Fixed,
-                        'i' => o.ignore_case = true,
+                        'i' | 'y' => o.ignore_case = true,
                         'v' => o.invert = true,
                         'w' => o.word = true,
                         'x' => o.line = true,
@@ -581,8 +591,10 @@ fn emit_hits<W: Write>(
         let from = idx.saturating_sub(opts.before);
         let to = (idx + opts.after + 1).min(all.len());
         if has_ctx && !printed.is_empty() && from > *printed.last().unwrap() + 1 {
-            out.write_all(b"--")?;
-            out.write_all(&[sep])?;
+            if let Some(separator) = &opts.group_separator {
+                out.write_all(separator.as_bytes())?;
+                out.write_all(&[sep])?;
+            }
         }
         for k in from..to {
             if printed.contains(&k) {

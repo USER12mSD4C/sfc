@@ -1,10 +1,125 @@
 use sfc::regex::{char_ranges_to_bytes, Mode, Regex};
 use std::collections::HashMap;
+use std::ffi::CString;
 use std::fs;
 use std::io::{self, Read, Write};
 
 const VERSION: &str = "awk (sfc coreutils) 1.6.0";
 const HELP: &str = "Usage: awk [-F sepstring] [-v var=value] [--] 'program' [file...]\n";
+
+#[repr(C)]
+struct Tm {
+    tm_sec: i32,
+    tm_min: i32,
+    tm_hour: i32,
+    tm_mday: i32,
+    tm_mon: i32,
+    tm_year: i32,
+    tm_wday: i32,
+    tm_yday: i32,
+    tm_isdst: i32,
+    tm_gmtoff: i64,
+    tm_zone: *const u8,
+}
+
+extern "C" {
+    fn localtime_r(timep: *const i64, result: *mut Tm) -> *mut Tm;
+    #[link_name = "strftime"]
+    fn libc_strftime(s: *mut i8, max: usize, format: *const i8, tm: *const Tm) -> usize;
+    fn mktime(tm: *mut Tm) -> i64;
+}
+
+fn now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn format_time(fmt: &str, secs: i64) -> String {
+    let Ok(cfmt) = CString::new(fmt) else {
+        return String::new();
+    };
+    let mut tm: Tm = unsafe { std::mem::zeroed() };
+    let mut buf = [0i8; 4096];
+    unsafe {
+        if localtime_r(&secs, &mut tm).is_null() {
+            return String::new();
+        }
+        let n = libc_strftime(buf.as_mut_ptr(), buf.len(), cfmt.as_ptr(), &tm);
+        if n == 0 {
+            String::new()
+        } else {
+            let bytes: Vec<u8> = buf[..n].iter().map(|&b| b as u8).collect();
+            String::from_utf8_lossy(&bytes).into_owned()
+        }
+    }
+}
+
+fn parse_mktime(s: &str) -> i64 {
+    let fields: Vec<&str> = s.split_whitespace().collect();
+    if fields.len() < 6 {
+        return -1;
+    }
+    let get = |i: usize, base: i64| -> i64 {
+        if let Some(v) = fields.get(i).and_then(|x| x.parse::<i64>().ok()) {
+            v - base
+        } else {
+            0
+        }
+    };
+    let year = get(0, 1900);
+    let mut tm: Tm = unsafe { std::mem::zeroed() };
+    tm.tm_mon = get(1, 1) as i32;
+    tm.tm_mday = get(2, 0) as i32;
+    tm.tm_hour = get(3, 0) as i32;
+    tm.tm_min = get(4, 0) as i32;
+    tm.tm_sec = get(5, 0) as i32;
+    tm.tm_year = year as i32;
+    tm.tm_isdst = fields.get(6).and_then(|x| x.parse::<i32>().ok()).unwrap_or(-1);
+    unsafe { mktime(&mut tm) }
+}
+
+fn fatal_divzero(op: &str) -> ! {
+    if matches!(op, "/=" | "%=") {
+        eprintln!("awk: cmd. line:1: fatal: division by zero attempted in `{op}'");
+        std::process::exit(2);
+    }
+    if op == "/" {
+        eprintln!("awk: cmd. line:1: error: division by zero attempted");
+    } else {
+        eprintln!("awk: cmd. line:1: error: division by zero attempted in `{op}'");
+    }
+    std::process::exit(1);
+}
+
+fn div_or_fatal(a: f64, b: f64, op: &str) -> f64 {
+    if b == 0.0 {
+        fatal_divzero(op);
+    }
+    if op.ends_with('%') { a % b } else { a / b }
+}
+
+fn unescape_value(s: &str) -> String {
+    let mut out = String::new();
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.peek().copied() {
+            Some('n') => { chars.next(); out.push('\n'); }
+            Some('t') => { chars.next(); out.push('\t'); }
+            Some('r') => { chars.next(); out.push('\r'); }
+            Some('\\') => { chars.next(); out.push('\\'); }
+            Some('"') => { chars.next(); out.push('"'); }
+            Some(other) => { chars.next(); out.push(other); }
+            None => out.push('\\'),
+        }
+    }
+    out
+}
 
 #[derive(Clone, Debug)]
 enum Val {
@@ -1107,15 +1222,8 @@ impl Interp {
                     '+' => Ok(Val::Num(av.num() + bv.num())),
                     '-' => Ok(Val::Num(av.num() - bv.num())),
                     '*' => Ok(Val::Num(av.num() * bv.num())),
-                    '/' => {
-                        let d = bv.num();
-                        if d == 0.0 {
-                            Err("division by zero".into())
-                        } else {
-                            Ok(Val::Num(av.num() / d))
-                        }
-                    }
-                    '%' => Ok(Val::Num(av.num() % bv.num())),
+                    '/' => Ok(Val::Num(div_or_fatal(av.num(), bv.num(), "/"))),
+                    '%' => Ok(Val::Num(div_or_fatal(av.num(), bv.num(), "%"))),
                     '^' => Ok(Val::Num(av.num().powf(bv.num()))),
                     '&' => Ok(Val::Num(if av.truthy() && bv.truthy() { 1.0 } else { 0.0 })),
                     '|' => Ok(Val::Num(if av.truthy() || bv.truthy() { 1.0 } else { 0.0 })),
@@ -1136,8 +1244,8 @@ impl Interp {
                     '+' => Val::Num(old.num() + v.num()),
                     '-' => Val::Num(old.num() - v.num()),
                     '*' => Val::Num(old.num() * v.num()),
-                    '/' => Val::Num(old.num() / v.num()),
-                    '%' => Val::Num(old.num() % v.num()),
+                    '/' => Val::Num(div_or_fatal(old.num(), v.num(), "/=")),
+                    '%' => Val::Num(div_or_fatal(old.num(), v.num(), "%=")),
                     '^' => Val::Num(old.num().powf(v.num())),
                     _ => v,
                 };
@@ -1416,13 +1524,20 @@ impl Interp {
             }
             "srand" => {
                 let seed = vals.first().map(|v| v.num() as u64).unwrap_or_else(|| {
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_secs()
+                    now_secs().max(0) as u64
                 });
                 self.rng = seed.max(1);
                 Val::Num(0.0)
+            }
+            "systime" => Val::Num(now_secs() as f64),
+            "strftime" => {
+                let fmt = vals.first().map(|v| v.text()).unwrap_or_default();
+                let secs = vals.get(1).map(|v| v.num() as i64).unwrap_or_else(now_secs);
+                Val::Str(format_time(&fmt, secs))
+            }
+            "mktime" => {
+                let spec = vals.first().map(|v| self.val_to_str(v)).unwrap_or_default();
+                Val::Num(parse_mktime(&spec) as f64)
             }
             "system" => {
                 let cmd = vals.first().map(|v| self.val_to_str(v)).unwrap_or_default();
@@ -1975,17 +2090,23 @@ fn parse_args() -> Result<(String, Vec<String>, Vec<(String, String)>), String> 
             }
             "-v" => {
                 i += 1;
-                if i + 1 >= args.len() {
+                if i >= args.len() {
                     return Err("option requires an argument -- v".into());
                 }
-                vars.push((args[i].clone(), args[i + 1].clone()));
-                i += 1;
+                let body = &args[i];
+                if let Some((k, v)) = body.split_once('=') {
+                    vars.push((k.to_string(), unescape_value(v)));
+                } else {
+                    return Err("option -v requires an argument of the form name=value".into());
+                }
             }
             _ if a.starts_with("-F") && a.len() > 2 => vars.push(("FS".into(), a[2..].to_string())),
             _ if a.starts_with("-v") && a.len() > 2 => {
                 let body = &a[2..];
                 if let Some((k, v)) = body.split_once('=') {
-                    vars.push((k.to_string(), v.to_string()));
+                    vars.push((k.to_string(), unescape_value(v)));
+                } else {
+                    return Err("option -v requires an argument of the form name=value".into());
                 }
             }
             _ if a.starts_with('-') && a.len() > 1 => return Err(format!("invalid option -- '{}'", &a[1..])),
