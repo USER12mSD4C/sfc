@@ -54,12 +54,19 @@ fn main() {
             }
         };
         let (sumv, blocks) = if sysv { sysv_checksum(&data) } else { bsd_checksum(&data) };
-        if implicit_stdin && arg == "-" {
-            println!("{:05} {:>5}", sumv, blocks);
-        } else if arg == "-" {
-            println!("{:05} {:>5} -", sumv, blocks);
+        // GNU pads the BSD-format checksum and block count, but prints the
+        // System V format without padding.
+        let prefix = if sysv {
+            format!("{} {}", sumv, blocks)
         } else {
-            println!("{:05} {:>5} {}", sumv, blocks, arg);
+            format!("{:05} {:>5}", sumv, blocks)
+        };
+        if implicit_stdin && arg == "-" {
+            println!("{}", prefix);
+        } else if arg == "-" {
+            println!("{} -", prefix);
+        } else {
+            println!("{} {}", prefix, arg);
         }
     }
     if failed { std::process::exit(1); }

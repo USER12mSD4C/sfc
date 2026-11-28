@@ -48,7 +48,7 @@ fn run() -> io::Result<i32> {
     let mut seek: u64 = 0;
     let mut status_none = false;
     let mut noxfer = false;
-    let mut no_trunc = false;
+    let mut convs: Vec<String> = Vec::new();
 
     for arg in env::args_os().skip(1) {
         let s = arg.to_string_lossy();
@@ -99,7 +99,11 @@ fn run() -> io::Result<i32> {
                 "noxfer" => noxfer = true,
                 _ => {}
             },
-            "conv" => no_trunc = value.split(',').any(|c| c == "notrunc"),
+            "conv" => {
+                for c in value.split(',') {
+                    convs.push(c.to_string());
+                }
+            }
             _ => {
                 eprintln!("dd: unrecognized operand '{}'", s);
                 return Ok(1);
@@ -119,6 +123,12 @@ fn run() -> io::Result<i32> {
         Box::new(io::stdin())
     };
 
+    if convs.iter().any(|c| c == "ucase") && convs.iter().any(|c| c == "lcase") {
+        eprintln!("dd: cannot combine lcase and ucase");
+        return Ok(1);
+    }
+    let no_trunc = convs.iter().any(|c| c == "notrunc");
+    let transform = convs.iter().any(|c| c == "ucase" || c == "lcase");
     let mut writer: Box<dyn Write> = if let Some(ref path) = output_path {
         match OpenOptions::new()
             .write(true)
@@ -169,7 +179,27 @@ fn run() -> io::Result<i32> {
         if n == 0 {
             break;
         }
-        writer.write_all(&buffer[..n])?;
+        if transform {
+            let mut data = buffer[..n].to_vec();
+            for conv in &convs {
+                match conv.as_str() {
+                    "ucase" => {
+                        for b in &mut data {
+                            *b = b.to_ascii_uppercase();
+                        }
+                    }
+                    "lcase" => {
+                        for b in &mut data {
+                            *b = b.to_ascii_lowercase();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            writer.write_all(&data)?;
+        } else {
+            writer.write_all(&buffer[..n])?;
+        }
         blocks += 1;
         bytes += n as u64;
     }

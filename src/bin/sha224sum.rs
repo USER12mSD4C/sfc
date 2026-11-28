@@ -12,6 +12,11 @@ Print SHA224 (224-bit) checksums.\n\
   -c, --check       read checksums from the FILEs and check them\n\
       --tag         create a BSD-style checksum\n\
   -t, --text        read in text mode (default)\n\
+  -z, --zero        end each output line with NUL, not newline\n\
+      --ignore-missing  don't fail or report status for missing files\n\
+  -q, --quiet       don't print OK for each successfully verified file\n\
+      --status      don't output anything, status code shows success\n\
+      --strict      exit non-zero for improperly formatted checksum lines\n\
       --help     display this help and exit\n\
       --version  output version information and exit\n\
 \n\
@@ -254,13 +259,44 @@ fn unescape_filename(s: &str) -> String {
     out
 }
 
-fn check_reader<R: BufRead>(reader: R, source: &str, failed: &mut bool) -> io::Result<()> {
+#[derive(Default)]
+struct CheckOptions {
+    quiet: bool,
+    status: bool,
+    zero: bool,
+    ignore_missing: bool,
+    strict: bool,
+}
+
+fn check_reader<R: BufRead>(
+    mut reader: R,
+    source: &str,
+    failed: &mut bool,
+    opts: &CheckOptions,
+) -> io::Result<()> {
     let mut valid = 0usize;
     let mut malformed = 0usize;
     let mut unreadable = 0usize;
+    let mut mismatched = 0usize;
+    let mut verified = 0usize;
 
-    for line_res in reader.lines() {
-        let line = line_res?;
+    let lines: Vec<String> = if opts.zero {
+        let mut input = String::new();
+        reader.read_to_string(&mut input)?;
+        input
+            .split('\0')
+            .filter(|line| !line.is_empty())
+            .map(str::to_owned)
+            .collect()
+    } else {
+        let mut lines = Vec::new();
+        for line_res in reader.lines() {
+            lines.push(line_res?);
+        }
+        lines
+    };
+
+    for line in lines {
         let Some((expected, name, _escaped)) = parse_check_line(&line) else {
             malformed += 1;
             continue;
@@ -271,7 +307,7 @@ fn check_reader<R: BufRead>(reader: R, source: &str, failed: &mut bool) -> io::R
             match hash_reader(&mut io::stdin()) {
                 Ok(digest) => Some(digest),
                 Err(e) => {
-                    eprintln!("sha224sum: -: {}", e);
+                    eprintln!("{PROGRAM}: -: {}", error_text(&e));
                     None
                 }
             }
@@ -280,55 +316,105 @@ fn check_reader<R: BufRead>(reader: R, source: &str, failed: &mut bool) -> io::R
                 Ok(mut file) => match hash_reader(&mut file) {
                     Ok(digest) => Some(digest),
                     Err(e) => {
-                        eprintln!("sha224sum: {}: {}", name, e);
+                        eprintln!("{PROGRAM}: {name}: {}", error_text(&e));
                         None
                     }
                 },
+                Err(e)
+                    if opts.ignore_missing && e.kind() == io::ErrorKind::NotFound =>
+                {
+                    continue;
+                }
                 Err(e) => {
-                    eprintln!("sha224sum: {}: {}", name, e);
+                    eprintln!("{PROGRAM}: {name}: {}", error_text(&e));
                     None
                 }
             }
         };
 
         match actual {
-            Some(ref digest) if digest.eq_ignore_ascii_case(&expected) => println!("{}: OK", name),
+            Some(ref digest) if digest.eq_ignore_ascii_case(&expected) => {
+                verified += 1;
+                if !opts.quiet && !opts.status {
+                    println!("{name}: OK");
+                }
+            }
             None => {
-                println!("{}: FAILED open or read", name);
                 unreadable += 1;
                 *failed = true;
+                if !opts.status {
+                    println!("{name}: FAILED open or read");
+                }
             }
             _ => {
-                println!("{}: FAILED", name);
+                mismatched += 1;
                 *failed = true;
+                if !opts.status {
+                    println!("{name}: FAILED");
+                }
             }
         }
     }
 
+    let shown = if source == "standard input" {
+        "'standard input'".to_string()
+    } else {
+        source.to_string()
+    };
+
     if valid == 0 {
-        let shown = if source == "standard input" {
-            "'standard input'".to_string()
-        } else {
-            source.to_string()
-        };
-        eprintln!("sha224sum: {}: no properly formatted checksum lines found", shown);
+        eprintln!("{PROGRAM}: {shown}: no properly formatted checksum lines found");
         *failed = true;
-    } else if malformed > 0 {
-        eprintln!(
-            "sha224sum: WARNING: {} line{} improperly formatted",
-            malformed,
-            if malformed == 1 { " is" } else { "s are" }
-        );
-        *failed = true;
-    }
-    if unreadable > 0 {
-        eprintln!(
-            "sha224sum: WARNING: {} listed file{} could not be read",
-            unreadable,
-            if unreadable == 1 { "" } else { "s" }
-        );
+    } else {
+        if malformed > 0 {
+            if !opts.status {
+                eprintln!(
+                    "{PROGRAM}: WARNING: {malformed} line{} improperly formatted",
+                    if malformed == 1 { " is" } else { "s are" }
+                );
+            }
+            if opts.strict {
+                *failed = true;
+            }
+        }
+        if !opts.status {
+            if unreadable > 0 {
+                eprintln!(
+                    "{PROGRAM}: WARNING: {unreadable} listed file{} could not be read",
+                    if unreadable == 1 { "" } else { "s" }
+                );
+            }
+            if mismatched > 0 {
+                eprintln!(
+                    "{PROGRAM}: WARNING: {mismatched} computed checksum{} did NOT match",
+                    if mismatched == 1 { "" } else { "es" }
+                );
+            }
+        }
+        if opts.ignore_missing && verified == 0 {
+            if !opts.status {
+                eprintln!("{PROGRAM}: {shown}: no file was verified");
+            }
+            *failed = true;
+        }
     }
     Ok(())
+}
+
+fn emit_line(line: String, zero: bool) {
+    if zero {
+        print!("{line}\0");
+    } else {
+        println!("{line}");
+    }
+}
+
+fn error_text(e: &io::Error) -> String {
+    let text = e.to_string();
+    match text.find(" (os error ") {
+        Some(pos) => text[..pos].to_string(),
+        None => text,
+    }
 }
 
 fn main() -> io::Result<()> {
@@ -336,6 +422,8 @@ fn main() -> io::Result<()> {
     let mut check = false;
     let mut binary = false;
     let mut tag = false;
+    let mut zero = false;
+    let mut opts = CheckOptions::default();
     let mut files = Vec::new();
     let mut end_of_opts = false;
 
@@ -346,16 +434,31 @@ fn main() -> io::Result<()> {
                 "-c" | "--check" => check = true,
                 "-b" | "--binary" => binary = true,
                 "-t" | "--text" => binary = false,
+                "-q" | "--quiet" => opts.quiet = true,
+                "--status" => opts.status = true,
+                "-z" | "--zero" => {
+                    zero = true;
+                    opts.zero = true;
+                }
+                "--ignore-missing" => opts.ignore_missing = true,
+                "--strict" => opts.strict = true,
                 "--tag" => tag = true,
                 _ if arg.starts_with('-')
                     && !arg.starts_with("--")
-                    && arg[1..].chars().all(|c| matches!(c, 'b' | 'c' | 't')) =>
+                    && arg[1..]
+                        .chars()
+                        .all(|c| matches!(c, 'b' | 'c' | 't' | 'q' | 'z')) =>
                 {
                     for c in arg[1..].chars() {
                         match c {
                             'b' => binary = true,
                             'c' => check = true,
                             't' => binary = false,
+                            'q' => opts.quiet = true,
+                            'z' => {
+                                zero = true;
+                                opts.zero = true;
+                            }
                             _ => unreachable!(),
                         }
                     }
@@ -370,6 +473,7 @@ fn main() -> io::Result<()> {
                 }
                 _ => {
                     eprintln!("{}: unrecognized option '{}'", PROGRAM, arg);
+                    eprintln!("Try '{PROGRAM} --help' for more information.");
                     std::process::exit(1);
                 }
             }
@@ -378,21 +482,50 @@ fn main() -> io::Result<()> {
         }
     }
 
+    if !check
+        && (opts.quiet || opts.status || opts.ignore_missing || opts.strict)
+    {
+        let option = if opts.quiet {
+            "--quiet"
+        } else if opts.status {
+            "--status"
+        } else if opts.ignore_missing {
+            "--ignore-missing"
+        } else {
+            "--strict"
+        };
+        eprintln!(
+            "{PROGRAM}: the {option} option is meaningful only when verifying checksums"
+        );
+        eprintln!("Try '{PROGRAM} --help' for more information.");
+        std::process::exit(1);
+    }
+
     let mut failed = false;
 
     if check {
         if files.is_empty() {
-            check_reader(BufReader::new(io::stdin()), "standard input", &mut failed)?;
+            check_reader(
+                BufReader::new(io::stdin()),
+                "standard input",
+                &mut failed,
+                &opts,
+            )?;
         } else {
             for name in &files {
                 if name == "-" {
-                    check_reader(BufReader::new(io::stdin()), "standard input", &mut failed)?;
+                    check_reader(
+                        BufReader::new(io::stdin()),
+                        "standard input",
+                        &mut failed,
+                        &opts,
+                    )?;
                     continue;
                 }
                 match File::open(name) {
-                    Ok(file) => check_reader(BufReader::new(file), name, &mut failed)?,
+                    Ok(file) => check_reader(BufReader::new(file), name, &mut failed, &opts)?,
                     Err(e) => {
-                        eprintln!("{}: {}: {}", PROGRAM, name, e);
+                        eprintln!("{PROGRAM}: {name}: {}", error_text(&e));
                         failed = true;
                     }
                 }
@@ -400,14 +533,14 @@ fn main() -> io::Result<()> {
         }
     } else if files.is_empty() {
         let digest = hash_reader(&mut io::stdin())?;
-        println!("{}", format_line(&digest, "-", binary, tag));
+        emit_line(format_line(&digest, "-", binary, tag), zero);
     } else {
         for name in &files {
             if name == "-" {
                 match hash_reader(&mut io::stdin()) {
-                    Ok(digest) => println!("{}", format_line(&digest, "-", binary, tag)),
+                    Ok(digest) => emit_line(format_line(&digest, "-", binary, tag), zero),
                     Err(e) => {
-                        eprintln!("{}: -: {}", PROGRAM, e);
+                        eprintln!("{PROGRAM}: -: {}", error_text(&e));
                         failed = true;
                     }
                 }
@@ -415,14 +548,14 @@ fn main() -> io::Result<()> {
             }
             match File::open(name) {
                 Ok(mut file) => match hash_reader(&mut file) {
-                    Ok(digest) => println!("{}", format_line(&digest, name, binary, tag)),
+                    Ok(digest) => emit_line(format_line(&digest, name, binary, tag), zero),
                     Err(e) => {
-                        eprintln!("{}: {}: {}", PROGRAM, name, e);
+                        eprintln!("{PROGRAM}: {name}: {}", error_text(&e));
                         failed = true;
                     }
                 },
                 Err(e) => {
-                    eprintln!("{}: {}: {}", PROGRAM, name, e);
+                    eprintln!("{PROGRAM}: {name}: {}", error_text(&e));
                     failed = true;
                 }
             }

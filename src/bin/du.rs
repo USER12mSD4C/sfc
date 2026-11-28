@@ -19,15 +19,15 @@ fn io_message(e: &io::Error) -> String {
     e.to_string()
 }
 
-fn format_size(bytes: u64, human: bool, unit: u64) -> String {
-    if !human {
-        return (bytes / unit).to_string();
-    }
+fn ceil_div(bytes: u64, unit: u64) -> u64 {
+    bytes / unit + u64::from(bytes % unit != 0)
+}
+
+fn format_human(bytes: u64, base: f64, units: &[&str]) -> String {
     let mut value = bytes as f64;
-    let units = ["", "K", "M", "G", "T", "P", "E"];
     let mut idx = 0;
-    while value >= 1024.0 && idx < units.len() - 1 {
-        value /= 1024.0;
+    while value >= base && idx < units.len() - 1 {
+        value /= base;
         idx += 1;
     }
     if idx == 0 {
@@ -43,10 +43,75 @@ fn format_size(bytes: u64, human: bool, unit: u64) -> String {
     }
 }
 
+fn format_iec(bytes: u64) -> String {
+    format_human(bytes, 1024.0, &["", "K", "M", "G", "T", "P", "E"])
+}
+
+fn format_si(bytes: u64) -> String {
+    format_human(bytes, 1000.0, &["", "k", "M", "G", "T", "P", "E"])
+}
+
+enum BlockSize {
+    Fixed(u64, String),
+    Human,
+    SiHuman,
+}
+
+fn parse_block_size(s: &str) -> Option<BlockSize> {
+    match s {
+        "human" => return Some(BlockSize::Human),
+        "s" => return Some(BlockSize::SiHuman),
+        _ => {}
+    }
+    let (num, suffix, multiplier, canonical) =
+        if let Some(v) = s.strip_suffix("KiB") {
+            (v, true, 1024u64, "KiB")
+        } else if let Some(v) = s.strip_suffix("MiB") {
+            (v, true, 1024 * 1024, "MiB")
+        } else if let Some(v) = s.strip_suffix("GiB") {
+            (v, true, 1024 * 1024 * 1024, "GiB")
+        } else if let Some(v) = s.strip_suffix("KB") {
+            (v, true, 1000, "kB")
+        } else if let Some(v) = s.strip_suffix("MB") {
+            (v, true, 1_000_000, "MB")
+        } else if let Some(v) = s.strip_suffix("GB") {
+            (v, true, 1_000_000_000, "GB")
+        } else if s.ends_with('K') || s.ends_with('k') {
+            (&s[..s.len() - 1], true, 1024, "K")
+        } else if s.ends_with('M') || s.ends_with('m') {
+            (&s[..s.len() - 1], true, 1024 * 1024, "M")
+        } else if s.ends_with('G') || s.ends_with('g') {
+            (&s[..s.len() - 1], true, 1024 * 1024 * 1024, "G")
+        } else if s.ends_with('T') || s.ends_with('t') {
+            (&s[..s.len() - 1], true, 1024u64 * 1024 * 1024 * 1024, "T")
+        } else if s.ends_with('B') {
+            (&s[..s.len() - 1], false, 1, "")
+        } else {
+            (s, false, 1, "")
+        };
+    if num.is_empty() {
+        // A bare suffix (e.g. -BK) keeps that suffix in the output.
+        return if suffix {
+            Some(BlockSize::Fixed(multiplier, canonical.to_string()))
+        } else {
+            None
+        };
+    }
+    let n = num.parse::<u64>().ok()?;
+    let bytes = n.checked_mul(multiplier)?;
+    if bytes == 0 {
+        return None;
+    }
+    // GNU prints a plain number when the size has a numeric prefix.
+    Some(BlockSize::Fixed(bytes, String::new()))
+}
+
 struct Options {
     all: bool,
     summary: bool,
     human: bool,
+    si_human: bool,
+    block_size: Option<BlockSize>,
     max_depth: Option<usize>,
     bytes: bool,
     apparent: bool,
@@ -72,10 +137,17 @@ impl Printer<'_> {
     fn line(&mut self, size: u64, path: &Path, stamp: Option<String>) {
         let value = if self.opts.inodes {
             size.to_string()
-        } else if self.opts.apparent && !self.opts.bytes && !self.opts.human {
-            ((size + self.opts.unit() - 1) / self.opts.unit()).to_string()
         } else {
-            format_size(size, self.opts.human, self.opts.unit())
+            match &self.opts.block_size {
+                Some(BlockSize::Fixed(unit, suffix)) => {
+                    format!("{}{}", ceil_div(size, *unit), suffix)
+                }
+                Some(BlockSize::Human) => format_iec(size),
+                Some(BlockSize::SiHuman) => format_si(size),
+                None if self.opts.human => format_iec(size),
+                None if self.opts.si_human => format_si(size),
+                None => ceil_div(size, self.opts.unit()).to_string(),
+            }
         };
         if let Some(stamp) = stamp {
             let _ = write!(self.out, "{}\t{}\t{}", value, stamp, path.display());
@@ -231,6 +303,8 @@ fn main() -> ExitCode {
         all: false,
         summary: false,
         human: false,
+        si_human: false,
+        block_size: None,
         max_depth: None,
         bytes: false,
         apparent: false,
@@ -263,9 +337,40 @@ fn main() -> ExitCode {
             opts.summary = true;
         } else if s == "--human-readable" {
             opts.human = true;
+            opts.si_human = false;
+            opts.block_size = None;
+        } else if let Some(v) = s.strip_prefix("--block-size=") {
+            match parse_block_size(v) {
+                Some(size) => {
+                    opts.block_size = Some(size);
+                    opts.human = false;
+                    opts.si_human = false;
+                }
+                None => {
+                    eprintln!("du: invalid -B argument '{v}'");
+                    return ExitCode::from(1);
+                }
+            }
+        } else if s == "--block-size" {
+            let value = args.get(i).map(|a| a.to_string_lossy().into_owned());
+            i += 1;
+            match value.as_deref().and_then(parse_block_size) {
+                Some(size) => {
+                    opts.block_size = Some(size);
+                    opts.human = false;
+                    opts.si_human = false;
+                }
+                None => {
+                    eprintln!("du: option '--block-size' requires a valid argument");
+                    return ExitCode::from(1);
+                }
+            }
         } else if s == "--bytes" {
             opts.bytes = true;
             opts.apparent = true;
+            opts.human = false;
+            opts.si_human = false;
+            opts.block_size = Some(BlockSize::Fixed(1, String::new()));
         } else if s == "--apparent-size" {
             opts.apparent = true;
         } else if s == "--inodes" {
@@ -311,10 +416,42 @@ fn main() -> ExitCode {
                 match c {
                     'a' => opts.all = true,
                     's' => opts.summary = true,
-                    'h' => opts.human = true,
+                    'h' => {
+                        opts.human = true;
+                        opts.si_human = false;
+                        opts.block_size = None;
+                    }
                     'b' => {
                         opts.bytes = true;
                         opts.apparent = true;
+                        opts.human = false;
+                        opts.si_human = false;
+                        opts.block_size = Some(BlockSize::Fixed(1, String::new()));
+                    }
+                    'B' => {
+                        let attached: String = chars.collect();
+                        let value = if attached.is_empty() {
+                            let v = args.get(i).map(|a| a.to_string_lossy().into_owned());
+                            i += 1;
+                            v
+                        } else {
+                            Some(attached)
+                        };
+                        match value.as_deref().and_then(parse_block_size) {
+                            Some(size) => {
+                                opts.block_size = Some(size);
+                                opts.human = false;
+                                opts.si_human = false;
+                            }
+                            None => {
+                                eprintln!(
+                                    "du: invalid -B argument '{}'",
+                                    value.as_deref().unwrap_or("")
+                                );
+                                return ExitCode::from(1);
+                            }
+                        }
+                        break;
                     }
                     'c' => opts.total = true,
                     '0' => opts.null = true,

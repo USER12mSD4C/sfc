@@ -233,6 +233,157 @@ fn parse_args() -> Result<Options, String> {
     Ok(opts)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum GeneralClass {
+    // GNU sort puts lines without a numeric prefix first, then NaNs,
+    // then all actual numbers (including infinities).
+    NoNumber,
+    Nan,
+    Number,
+}
+
+fn ascii_ci_prefix(s: &[u8], word: &[u8]) -> bool {
+    s.len() >= word.len()
+        && s[..word.len()]
+            .iter()
+            .zip(word)
+            .all(|(&a, &b)| a.to_ascii_lowercase() == b.to_ascii_lowercase())
+}
+
+fn hex_digit(b: u8) -> Option<u32> {
+    match b {
+        b'0'..=b'9' => Some((b - b'0') as u32),
+        b'a'..=b'f' => Some((b - b'a' + 10) as u32),
+        b'A'..=b'F' => Some((b - b'A' + 10) as u32),
+        _ => None,
+    }
+}
+
+// strtold also accepts hexadecimal floating point constants such as 0x10
+// and 0x1.8p2; GNU sort -g therefore treats them as numbers.
+fn parse_hex_number(s: &[u8], negative: bool) -> Option<f64> {
+    let mut i = 2;
+    let mut mantissa = 0.0f64;
+    let mut digits = 0usize;
+    let mut fraction_digits = 0usize;
+    while i < s.len() {
+        let Some(d) = hex_digit(s[i]) else { break; };
+        mantissa = mantissa * 16.0 + d as f64;
+        digits += 1;
+        i += 1;
+    }
+    if i < s.len() && s[i] == b'.' {
+        i += 1;
+        while i < s.len() {
+            let Some(d) = hex_digit(s[i]) else { break; };
+            mantissa = mantissa * 16.0 + d as f64;
+            digits += 1;
+            fraction_digits += 1;
+            i += 1;
+        }
+    }
+    if digits == 0 {
+        return None;
+    }
+    let mut exponent = -(fraction_digits as i32) * 4;
+    if i < s.len() && (s[i] == b'p' || s[i] == b'P') {
+        let mut j = i + 1;
+        let mut sign = 1i32;
+        if j < s.len() && (s[j] == b'+' || s[j] == b'-') {
+            if s[j] == b'-' { sign = -1; }
+            j += 1;
+        }
+        let first = j;
+        let mut value = 0i32;
+        while j < s.len() && s[j].is_ascii_digit() {
+            value = value.saturating_mul(10).saturating_add((s[j] - b'0') as i32);
+            j += 1;
+        }
+        if j > first {
+            exponent = exponent.saturating_add(sign.saturating_mul(value));
+        }
+    }
+    let value = if exponent > 1024 {
+        f64::INFINITY
+    } else if exponent < -1100 {
+        0.0
+    } else {
+        mantissa * 2f64.powi(exponent)
+    };
+    Some(if negative { -value } else { value })
+}
+
+fn parse_general(s: &[u8]) -> (GeneralClass, f64) {
+    let mut i = 0;
+    while i < s.len() && matches!(s[i], b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r') {
+        i += 1;
+    }
+    let start = i;
+    let negative = if i < s.len() && (s[i] == b'-' || s[i] == b'+') {
+        let neg = s[i] == b'-';
+        i += 1;
+        neg
+    } else {
+        false
+    };
+    let rest = &s[i..];
+    if ascii_ci_prefix(rest, b"inf") {
+        return (GeneralClass::Number, if negative { f64::NEG_INFINITY } else { f64::INFINITY });
+    }
+    if ascii_ci_prefix(rest, b"nan") {
+        return (GeneralClass::Nan, f64::NAN);
+    }
+    if rest.len() >= 2 && rest[0] == b'0' && (rest[1] == b'x' || rest[1] == b'X') {
+        if let Some(value) = parse_hex_number(rest, negative) {
+            return (GeneralClass::Number, value);
+        }
+    }
+
+    let mut seen_digit = false;
+    while i < s.len() && s[i].is_ascii_digit() {
+        i += 1;
+        seen_digit = true;
+    }
+    if i < s.len() && s[i] == b'.' {
+        i += 1;
+        while i < s.len() && s[i].is_ascii_digit() {
+            i += 1;
+            seen_digit = true;
+        }
+    }
+    if seen_digit && i < s.len() && (s[i] == b'e' || s[i] == b'E') {
+        let mut j = i + 1;
+        if j < s.len() && (s[j] == b'-' || s[j] == b'+') {
+            j += 1;
+        }
+        let exp_start = j;
+        while j < s.len() && s[j].is_ascii_digit() {
+            j += 1;
+        }
+        if j > exp_start {
+            i = j;
+        }
+    }
+    if !seen_digit || start == i {
+        return (GeneralClass::NoNumber, 0.0);
+    }
+    let text = std::str::from_utf8(&s[start..i]).unwrap_or("0");
+    let value = text.parse::<f64>().unwrap_or(0.0);
+    (GeneralClass::Number, value)
+}
+
+fn cmp_general(a: &[u8], b: &[u8]) -> Ordering {
+    let (class_a, value_a) = parse_general(a);
+    let (class_b, value_b) = parse_general(b);
+    class_a.cmp(&class_b).then_with(|| {
+        if class_a == GeneralClass::Number {
+            value_a.partial_cmp(&value_b).unwrap_or(Ordering::Equal)
+        } else {
+            Ordering::Equal
+        }
+    })
+}
+
 fn parse_numeric(s: &[u8]) -> f64 {
     let mut start = 0;
     while start < s.len() && (s[start] == b' ' || s[start] == b'\t') { start += 1; }
@@ -352,7 +503,8 @@ fn cmp_mode(a: &[u8], b: &[u8], mode: Mode, ignore_case: bool) -> Ordering {
                 a.cmp(b)
             }
         }
-        Mode::Numeric | Mode::GeneralNumeric => parse_numeric(a).partial_cmp(&parse_numeric(b)).unwrap_or(Ordering::Equal),
+        Mode::Numeric => parse_numeric(a).partial_cmp(&parse_numeric(b)).unwrap_or(Ordering::Equal),
+        Mode::GeneralNumeric => cmp_general(a, b),
         Mode::Human => parse_human(a).partial_cmp(&parse_human(b)).unwrap_or(Ordering::Equal),
         Mode::Version => cmp_version(a, b),
     }
@@ -426,7 +578,8 @@ fn compare_lines(a: &[u8], b: &[u8], opts: &Options) -> Ordering {
         return cmp;
     }
     // GNU's last-resort comparison is a bytewise comparison of whole lines,
-    // and is reversed along with the rest when -r is in effect.
+    // and is reversed along with the rest when -r is in effect.  It also
+    // applies to key-based comparisons unless -s or -u suppresses it.
     let fold = |s: &[u8]| -> Vec<u8> {
         let s = if opts.ignore_blanks { leading_blanks(s) } else { s };
         if opts.ignore_case {
