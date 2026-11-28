@@ -19,8 +19,30 @@ fn io_message(e: &io::Error) -> String {
     e.to_string()
 }
 
+// -L follows symlinks everywhere, including operands and directory entries.
+fn stat_path(path: &Path, opts: &Options) -> io::Result<fs::Metadata> {
+    if opts.dereference {
+        fs::metadata(path)
+    } else {
+        fs::symlink_metadata(path)
+    }
+}
+
 fn ceil_div(bytes: u64, unit: u64) -> u64 {
     bytes / unit + u64::from(bytes % unit != 0)
+}
+
+fn report_access_error(path: &Path, e: &io::Error, opts: &Options) {
+    // With -L a dangling symlink is reported without an errno by GNU.
+    if opts.dereference
+        && fs::symlink_metadata(path)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+    {
+        eprintln!("du: cannot access '{}'", path.display());
+    } else {
+        eprintln!("du: cannot access '{}': {}", path.display(), io_message(e));
+    }
 }
 
 fn format_human(bytes: u64, base: f64, units: &[&str]) -> String {
@@ -119,6 +141,7 @@ struct Options {
     time: bool,
     null: bool,
     total: bool,
+    dereference: bool,
     excludes: Vec<String>,
 }
 
@@ -216,13 +239,13 @@ fn walk(
     seen: &mut HashSet<(u64, u64)>,
     printer: &mut Printer<'_>,
     opts: &Options,
-) -> io::Result<u64> {
-    let meta = fs::symlink_metadata(path)?;
-    let mut total = 0u64;
-
-    if opts.inodes {
-        total = if seen.insert((meta.dev(), meta.ino())) { 1 } else { 0 };
+) -> io::Result<Option<u64>> {
+    let meta = stat_path(path, opts)?;
+    // Each inode is counted once; duplicates get neither size nor a line.
+    if !seen.insert((meta.dev(), meta.ino())) {
+        return Ok(None);
     }
+    let mut total = if opts.inodes { 1 } else { 0 };
 
     if meta.is_dir() {
         if !opts.apparent && !opts.bytes && !opts.inodes {
@@ -244,25 +267,21 @@ fn walk(
                             continue;
                         }
                     }
-                    let child_size = match walk(&child, depth + 1, print_dirs, seen, printer, opts)
-                    {
-                        Ok(size) => size,
-                        Err(e) => {
-                            eprintln!("du: cannot access '{}': {}", child.display(), io_message(&e));
-                            continue;
+                    match walk(&child, depth + 1, print_dirs, seen, printer, opts) {
+                        Ok(Some(child_size)) => {
+                            total += child_size;
+                            let within = opts.max_depth.is_none_or(|d| depth + 1 <= d);
+                            if opts.all && within && print_dirs && !child.is_dir() {
+                                let stamp = opts.time.then(|| {
+                                    format_stamp(
+                                        stat_path(&child, opts).map(|m| m.mtime()).unwrap_or(0),
+                                    )
+                                });
+                                printer.line(child_size, &child, stamp);
+                            }
                         }
-                    };
-                    total += child_size;
-                    let within = opts.max_depth.is_none_or(|d| depth + 1 <= d);
-                    if opts.all && within && print_dirs && !child.is_dir() {
-                        let stamp = opts.time.then(|| {
-                            format_stamp(
-                                fs::symlink_metadata(&child)
-                                    .map(|m| m.mtime())
-                                    .unwrap_or(0),
-                            )
-                        });
-                        printer.line(child_size, &child, stamp);
+                        Ok(None) => {}
+                        Err(e) => report_access_error(&child, &e, opts),
                     }
                 }
             }
@@ -274,16 +293,14 @@ fn walk(
             let stamp = opts.time.then(|| format_stamp(meta.mtime()));
             printer.line(total, path, stamp);
         }
-    } else if seen.insert((meta.dev(), meta.ino())) {
-        if opts.inodes {
-            // Already counted above.
-        } else if opts.apparent || opts.bytes {
-            total = meta.len();
+    } else if !opts.inodes {
+        total = if opts.apparent || opts.bytes {
+            meta.len()
         } else {
-            total = meta.blocks() * 512;
-        }
+            meta.blocks() * 512
+        };
     }
-    Ok(total)
+    Ok(Some(total))
 }
 
 fn parse_size_arg(s: &str) -> Option<usize> {
@@ -312,6 +329,7 @@ fn main() -> ExitCode {
         time: false,
         null: false,
         total: false,
+        dereference: false,
         excludes: Vec::new(),
     };
     let mut only_operands = false;
@@ -373,6 +391,8 @@ fn main() -> ExitCode {
             opts.block_size = Some(BlockSize::Fixed(1, String::new()));
         } else if s == "--apparent-size" {
             opts.apparent = true;
+        } else if s == "--dereference" {
+            opts.dereference = true;
         } else if s == "--inodes" {
             opts.inodes = true;
         } else if s == "--time" {
@@ -475,6 +495,7 @@ fn main() -> ExitCode {
                         }
                         break;
                     }
+                    'L' => opts.dereference = true,
                     'x' => {}
                     other => {
                         eprintln!("du: invalid option -- '{other}'");
@@ -504,23 +525,24 @@ fn main() -> ExitCode {
     };
     let mut failed = false;
     let mut grand_total = 0u64;
+    let mut seen = HashSet::new();
     for target in targets {
         let path = PathBuf::from(&target);
-        let mut seen = HashSet::new();
         match walk(&path, 0, !opts.summary, &mut seen, &mut printer, &opts) {
-            Ok(total) => {
+            Ok(Some(total)) => {
                 grand_total += total;
                 if opts.summary || !path.is_dir() {
                     let stamp = opts.time.then(|| {
                         format_stamp(
-                            fs::symlink_metadata(&path).map(|m| m.mtime()).unwrap_or(0),
+                            stat_path(&path, &opts).map(|m| m.mtime()).unwrap_or(0),
                         )
                     });
                     printer.line(total, &path, stamp);
                 }
             }
+            Ok(None) => {}
             Err(e) => {
-                eprintln!("du: cannot access '{}': {}", path.display(), io_message(&e));
+                report_access_error(&path, &e, &opts);
                 failed = true;
             }
         }

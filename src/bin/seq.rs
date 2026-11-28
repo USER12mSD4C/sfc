@@ -257,7 +257,9 @@ fn main() {
             if n.is_finite() && n >= 0.0 && n < 1e12 {
                 let ni = n as u64;
                 for k in 0..=ni {
-                    let v = first + (k as f64) * incr;
+                    // Keep the sign of a negative-zero first operand: adding 0.0
+                    // to -0.0 would otherwise produce positive zero.
+                    let v = if k == 0 { first } else { first + (k as f64) * incr };
                     if v > last + incr.abs() * 1e-12 { break; }
                     if v > last && (v - last).abs() > incr.abs() * 1e-12 { break; }
                     // be careful with float compare
@@ -278,7 +280,7 @@ fn main() {
             if n.is_finite() && n >= 0.0 && n < 1e12 {
                 let ni = n as u64;
                 for k in 0..=ni {
-                    let v = first + (k as f64) * incr;
+                    let v = if k == 0 { first } else { first + (k as f64) * incr };
                     if k == ni {
                         if v >= last - f64::EPSILON * last.abs().max(1.0) * 4.0 { values.push(v); }
                     } else { values.push(v); }

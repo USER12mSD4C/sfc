@@ -11,6 +11,12 @@ const PSEUDO_FS: &[&str] = &[
     "bpf", "configfs", "hugetlbfs", "ramfs", "autofs", "nsfs", "overlay",
 ];
 
+// The order is the one GNU uses when --output is given without a field list.
+const OUTPUT_FIELDS: &[&str] = &[
+    "source", "fstype", "itotal", "iused", "iavail", "ipcent", "size", "used", "avail",
+    "pcent", "file", "target",
+];
+
 #[derive(Clone)]
 struct Mount {
     source: String,
@@ -26,6 +32,8 @@ struct Config {
     types: bool,
     megabytes: bool,
     all: bool,
+    total: bool,
+    output: Option<Vec<String>>,
     paths: Vec<OsString>,
 }
 
@@ -154,22 +162,41 @@ struct Row {
     c: String,
     d: String,
     point: String,
+    // Values used by --output's inode fields, independent of -i.
+    inodes: [String; 4],
+    // The operand shown by --output=file ("-" when no operand was given).
+    file: String,
 }
 
-fn make_row(m: &Mount, cfg: &Config, stats: libc::statvfs) -> Row {
+fn make_row(m: &Mount, cfg: &Config, stats: libc::statvfs, file: &str) -> Row {
     let block = stats.f_frsize as u64;
+    let itotal = stats.f_files as u64;
+    let iused = itotal.saturating_sub(stats.f_ffree as u64);
+    let iavail = stats.f_favail as u64;
+    let fmt_inode = |value: u64| {
+        if cfg.human {
+            format_size(value, cfg.si)
+        } else {
+            value.to_string()
+        }
+    };
+    let inodes = [
+        fmt_inode(itotal),
+        fmt_inode(iused),
+        fmt_inode(iavail),
+        percent(iused, iavail),
+    ];
     if cfg.inodes {
-        let total = stats.f_files as u64;
-        let used = total.saturating_sub(stats.f_ffree as u64);
-        let avail = stats.f_favail as u64;
         Row {
             source: m.source.clone(),
             fstype: m.fstype.clone(),
-            a: total.to_string(),
-            b: used.to_string(),
-            c: avail.to_string(),
-            d: percent(used, avail),
+            a: inodes[0].clone(),
+            b: inodes[1].clone(),
+            c: inodes[2].clone(),
+            d: inodes[3].clone(),
             point: m.point.clone(),
+            inodes,
+            file: file.to_string(),
         }
     } else {
         let total_bytes = stats.f_blocks as u64 * block;
@@ -186,6 +213,8 @@ fn make_row(m: &Mount, cfg: &Config, stats: libc::statvfs) -> Row {
                 c: format_size(avail_bytes, cfg.si),
                 d: pct,
                 point: m.point.clone(),
+                inodes,
+                file: file.to_string(),
             }
         } else {
             let divisor = if cfg.megabytes { 1024 * 1024 } else { 1024 };
@@ -197,9 +226,92 @@ fn make_row(m: &Mount, cfg: &Config, stats: libc::statvfs) -> Row {
                 c: div_ceil(avail_bytes, divisor).to_string(),
                 d: pct,
                 point: m.point.clone(),
+                inodes,
+                file: file.to_string(),
             }
         }
     }
+}
+
+#[derive(Default)]
+struct Totals {
+    bytes_total: u64,
+    bytes_used: u64,
+    bytes_avail: u64,
+    inodes_total: u64,
+    inodes_used: u64,
+    inodes_avail: u64,
+}
+
+fn add_totals(totals: &mut Totals, stats: libc::statvfs) {
+    let block = stats.f_frsize as u64;
+    let total = (stats.f_blocks as u64).saturating_mul(block);
+    let free = (stats.f_bfree as u64).saturating_mul(block);
+    totals.bytes_total = totals.bytes_total.saturating_add(total);
+    totals.bytes_used = totals
+        .bytes_used
+        .saturating_add(total.saturating_sub(free));
+    totals.bytes_avail = totals
+        .bytes_avail
+        .saturating_add((stats.f_bavail as u64).saturating_mul(block));
+    let itotal = stats.f_files as u64;
+    totals.inodes_total = totals.inodes_total.saturating_add(itotal);
+    totals.inodes_used = totals
+        .inodes_used
+        .saturating_add(itotal.saturating_sub(stats.f_ffree as u64));
+    totals.inodes_avail = totals
+        .inodes_avail
+        .saturating_add(stats.f_favail as u64);
+}
+
+// GNU derives the total row from the raw sums, then applies the selected
+// output mode to the result.  A synthetic statvfs lets make_row do that.
+fn total_row(totals: &Totals, cfg: &Config) -> Row {
+    let mut stats: libc::statvfs = unsafe { std::mem::zeroed() };
+    stats.f_frsize = 1;
+    stats.f_blocks = totals.bytes_total as _;
+    stats.f_bfree = totals.bytes_total.saturating_sub(totals.bytes_used) as _;
+    stats.f_bavail = totals.bytes_avail as _;
+    stats.f_files = totals.inodes_total as _;
+    stats.f_ffree = totals.inodes_total.saturating_sub(totals.inodes_used) as _;
+    stats.f_favail = totals.inodes_avail as _;
+    let mount = Mount {
+        source: "total".to_string(),
+        fstype: "-".to_string(),
+        point: "-".to_string(),
+    };
+    make_row(&mount, cfg, stats, "-")
+}
+
+// GNU switches between ASCII and typographic quotes according to the
+// message locale; the compatibility probes run under LC_ALL=C.
+fn quote(text: &str) -> String {
+    let locale = env::var("LC_ALL")
+        .or_else(|_| env::var("LC_MESSAGES"))
+        .or_else(|_| env::var("LANG"))
+        .unwrap_or_default();
+    if matches!(locale.as_str(), "C" | "POSIX" | "") {
+        format!("'{text}'")
+    } else {
+        format!("‘{text}’")
+    }
+}
+
+fn parse_output_fields(list: &str) -> Result<Vec<String>, String> {
+    let mut fields = Vec::new();
+    for field in list.split(',') {
+        if !OUTPUT_FIELDS.contains(&field) {
+            return Err(format!("option --output: field {} unknown", quote(field)));
+        }
+        if fields.iter().any(|f| f == field) {
+            return Err(format!(
+                "option --output: field {} used more than once",
+                quote(field)
+            ));
+        }
+        fields.push(field.to_string());
+    }
+    Ok(fields)
 }
 
 fn print_rows(rows: &[Row], cfg: &Config) {
@@ -268,6 +380,101 @@ fn print_rows(rows: &[Row], cfg: &Config) {
     }
 }
 
+fn output_header(field: &str, cfg: &Config) -> &'static str {
+    match field {
+        "source" => "Filesystem",
+        "fstype" => "Type",
+        "size" => {
+            if cfg.human {
+                "Size"
+            } else if cfg.megabytes {
+                "1M-blocks"
+            } else {
+                "1K-blocks"
+            }
+        }
+        "used" => "Used",
+        "avail" => "Avail",
+        "pcent" => "Use%",
+        "target" => "Mounted on",
+        "itotal" => "Inodes",
+        "iused" => "IUsed",
+        "iavail" => "IFree",
+        "ipcent" => "IUse%",
+        "file" => "File",
+        _ => "",
+    }
+}
+
+fn output_value<'a>(field: &str, row: &'a Row) -> &'a str {
+    match field {
+        "source" => &row.source,
+        "fstype" => &row.fstype,
+        "size" => &row.a,
+        "used" => &row.b,
+        "avail" => &row.c,
+        "pcent" => &row.d,
+        "target" => &row.point,
+        "itotal" => &row.inodes[0],
+        "iused" => &row.inodes[1],
+        "iavail" => &row.inodes[2],
+        "ipcent" => &row.inodes[3],
+        "file" => &row.file,
+        _ => "",
+    }
+}
+
+fn output_left_aligned(field: &str) -> bool {
+    matches!(field, "source" | "fstype" | "target" | "file")
+}
+
+fn print_output(rows: &[Row], cfg: &Config) {
+    let fields = cfg.output.as_ref().expect("--output fields");
+    let mut widths: Vec<usize> = fields
+        .iter()
+        .map(|f| output_header(f, cfg).len())
+        .collect();
+    for (i, field) in fields.iter().enumerate() {
+        match field.as_str() {
+            "source" => widths[i] = widths[i].max(14),
+            // These are GNU's minimum widths for otherwise narrow columns.
+            "used" => widths[i] = widths[i].max(5),
+            "size" if cfg.human => widths[i] = widths[i].max(5),
+            _ => {}
+        }
+    }
+    for row in rows {
+        for (i, field) in fields.iter().enumerate() {
+            widths[i] = widths[i].max(output_value(field, row).len());
+        }
+    }
+
+    let print_line = |values: Vec<&str>| {
+        let last = values.len() - 1;
+        let line = values
+            .iter()
+            .enumerate()
+            .map(|(i, value)| {
+                // GNU does not pad the final column when it is left aligned.
+                if i == last && output_left_aligned(&fields[i]) {
+                    (*value).to_string()
+                } else if output_left_aligned(&fields[i]) {
+                    format!("{value:<width$}", width = widths[i])
+                } else {
+                    format!("{value:>width$}", width = widths[i])
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        println!("{line}");
+    };
+
+    print_line(fields.iter().map(|f| output_header(f, cfg)).collect());
+    for row in rows {
+        print_line(fields.iter().map(|f| output_value(f, row)).collect());
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<OsString> = env::args_os().collect();
     let mut cfg = Config {
@@ -278,6 +485,8 @@ fn main() -> ExitCode {
         types: false,
         megabytes: false,
         all: false,
+        total: false,
+        output: None,
         paths: Vec::new(),
     };
     let mut only_paths = false;
@@ -302,6 +511,24 @@ fn main() -> ExitCode {
             cfg.all = true;
         } else if s == "--megabytes" {
             cfg.megabytes = true;
+        } else if s == "--total" {
+            cfg.total = true;
+        } else if s == "--output" {
+            cfg.output = Some(
+                OUTPUT_FIELDS
+                    .iter()
+                    .map(|f| (*f).to_string())
+                    .collect(),
+            );
+        } else if let Some(list) = s.strip_prefix("--output=") {
+            match parse_output_fields(list) {
+                Ok(fields) => cfg.output = Some(fields),
+                Err(message) => {
+                    eprintln!("df: {message}");
+                    eprintln!("Try 'df --help' for more information.");
+                    return ExitCode::from(1);
+                }
+            }
         } else if s.starts_with("--") {
             eprintln!("df: unrecognized option '{s}'");
             return ExitCode::from(1);
@@ -328,8 +555,23 @@ fn main() -> ExitCode {
         }
     }
 
+    if cfg.output.is_some() {
+        for (option, conflict) in [
+            ("-P", cfg.posix),
+            ("-i", cfg.inodes),
+            ("-T", cfg.types),
+        ] {
+            if conflict {
+                eprintln!("df: options {option} and --output are mutually exclusive");
+                eprintln!("Try 'df --help' for more information.");
+                return ExitCode::from(1);
+            }
+        }
+    }
+
     let mounts = read_mounts();
     let mut rows = Vec::new();
+    let mut totals = Totals::default();
     let mut failed = false;
 
     if cfg.paths.is_empty() {
@@ -338,7 +580,10 @@ fn main() -> ExitCode {
                 continue;
             }
             match statvfs_at(&m.point) {
-                Ok(stats) => rows.push(make_row(m, &cfg, stats)),
+                Ok(stats) => {
+                    add_totals(&mut totals, stats);
+                    rows.push(make_row(m, &cfg, stats, "-"));
+                }
                 // GNU reports unexpected stat failures when listing all
                 // file systems; EACCES/ENOENT are treated as inaccessible
                 // entries rather than diagnostics.
@@ -370,7 +615,10 @@ fn main() -> ExitCode {
                 }
             };
             match statvfs_at(&path.to_string_lossy()) {
-                Ok(stats) => rows.push(make_row(&m, &cfg, stats)),
+                Ok(stats) => {
+                    add_totals(&mut totals, stats);
+                    rows.push(make_row(&m, &cfg, stats, &path.to_string_lossy()));
+                }
                 Err(errno) => {
                     let e = io::Error::from_raw_os_error(errno);
                     eprintln!("df: {}: {}", path.display(), io_message(&e));
@@ -380,8 +628,15 @@ fn main() -> ExitCode {
         }
     }
 
+    if cfg.total && !rows.is_empty() {
+        rows.push(total_row(&totals, &cfg));
+    }
     if !rows.is_empty() {
-        print_rows(&rows, &cfg);
+        if cfg.output.is_some() {
+            print_output(&rows, &cfg);
+        } else {
+            print_rows(&rows, &cfg);
+        }
     }
     let _ = io::stdout().flush();
     if failed {

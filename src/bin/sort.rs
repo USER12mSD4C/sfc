@@ -58,6 +58,7 @@ struct Options {
     ignore_case: bool,
     check: bool,
     merge: bool,
+    debug: bool,
 }
 
 fn parse_key(s: &str) -> Result<KeySpec, String> {
@@ -125,6 +126,7 @@ fn parse_args() -> Result<Options, String> {
         ignore_case: false,
         check: false,
         merge: false,
+        debug: false,
     };
     let mut args = env::args().skip(1);
     let mut end_of_opts = false;
@@ -133,6 +135,7 @@ fn parse_args() -> Result<Options, String> {
             if arg == "--" { end_of_opts = true; continue; }
             if arg == "--help" { println!("{}", HELP); std::process::exit(0); }
             if arg == "--version" { println!("{}", VERSION); std::process::exit(0); }
+            if arg == "--debug" { opts.debug = true; continue; }
             if arg == "--ignore-leading-blanks" || arg == "-b" { opts.ignore_blanks = true; continue; }
             if arg == "--ignore-case" || arg == "-f" { opts.ignore_case = true; continue; }
             if arg == "--check" || arg == "-c" || arg == "--check=quiet" || arg == "--check=silent" { opts.check = true; continue; }
@@ -592,6 +595,38 @@ fn compare_lines(a: &[u8], b: &[u8], opts: &Options) -> Ordering {
     if opts.reverse { last.reverse() } else { last }
 }
 
+fn debug_locale_message(opts: &Options) -> &'static str {
+    match opts.mode {
+        Mode::Numeric | Mode::GeneralNumeric | Mode::Human => "sort: numbers use '.' as a decimal point in this locale",
+        _ => "sort: text ordering performed using simple byte comparison",
+    }
+}
+
+fn emit_debug(lines: &[Vec<u8>], opts: &Options) {
+    eprintln!("{}", debug_locale_message(opts));
+    for line in lines {
+        let content = strip_delim(line, opts.zero_terminated);
+        let display = String::from_utf8_lossy(content);
+        eprintln!("{}", display);
+        if opts.keys.is_empty() {
+            let used = if opts.ignore_blanks { leading_blanks(content) } else { content };
+            let pad = used.as_ptr() as usize - content.as_ptr() as usize;
+            eprintln!("{}{}", " ".repeat(pad), "_".repeat(used.len().max(1)));
+        } else {
+            let mut marks = vec![b' '; content.len().max(1)];
+            for key in &opts.keys {
+                let k = extract_key(content, key, opts);
+                if k.is_empty() { continue; }
+                let start = k.as_ptr() as usize - content.as_ptr() as usize;
+                let end = (start + k.len()).min(marks.len());
+                for i in start..end { marks[i] = b'_'; }
+            }
+            let s: String = marks.iter().map(|&c| c as char).collect();
+            eprintln!("{}", s);
+        }
+    }
+}
+
 fn strip_delim(line: &[u8], zero: bool) -> &[u8] {
     let mut s = line;
     let delim = if zero { b'\0' } else { b'\n' };
@@ -690,6 +725,7 @@ fn main() -> ExitCode {
         }
         let mut indices = vec![0usize; inputs.len()];
         let mut prev: Option<Vec<u8>> = None;
+        let mut merged: Vec<Vec<u8>> = Vec::new();
         loop {
             let mut best: Option<usize> = None;
             for (idx, input) in inputs.iter().enumerate() {
@@ -706,30 +742,41 @@ fn main() -> ExitCode {
             if opts.unique && prev.as_deref().is_some_and(|p| equal_for_unique(p, line, &opts)) {
                 continue;
             }
-            if let Err(e) = write_line(&mut writer, line) {
+            if opts.debug {
+                merged.push(line.clone());
+            } else if let Err(e) = write_line(&mut writer, line) {
                 eprintln!("sort: {}", e);
                 return ExitCode::from(1);
             }
             if opts.unique { prev = Some(line.clone()); }
+        }
+        if opts.debug {
+            emit_debug(&merged, &opts);
+            for line in &merged {
+                if let Err(e) = write_line(&mut writer, line) { eprintln!("sort: {}", e); return ExitCode::from(1); }
+            }
         }
         return ExitCode::from(0);
     }
 
     lines.sort_by(|a, b| compare_lines(a, b, &opts));
 
+    let mut output: Vec<Vec<u8>> = Vec::with_capacity(lines.len());
     if opts.unique {
         let mut prev: Option<Vec<u8>> = None;
         for line in &lines {
             let is_dup = if let Some(ref p) = prev { equal_for_unique(p, line, &opts) } else { false };
             if !is_dup {
-                if let Err(e) = write_line(&mut writer, line) { eprintln!("sort: {}", e); return ExitCode::from(1); }
+                output.push(line.clone());
                 prev = Some(line.clone());
             }
         }
     } else {
-        for line in &lines {
-            if let Err(e) = write_line(&mut writer, line) { eprintln!("sort: {}", e); return ExitCode::from(1); }
-        }
+        for line in &lines { output.push(line.clone()); }
+    }
+    if opts.debug { emit_debug(&output, &opts); }
+    for line in &output {
+        if let Err(e) = write_line(&mut writer, line) { eprintln!("sort: {}", e); return ExitCode::from(1); }
     }
 
     ExitCode::from(0)
