@@ -144,6 +144,28 @@ pub fn run_exit_trap_once(
     }
 }
 
+/// Deliver signals caught by the self-pipe handler to their registered traps.
+/// `$?` is preserved across the trap, as in POSIX shells.
+pub fn run_pending_traps(
+    vars: &mut ShellVars,
+    aliases: &mut HashMap<String, String>,
+    funcs: &mut HashMap<String, AstCommand>,
+    jobs: &mut JobTable,
+    shell_pgid: i32,
+) {
+    if !crate::sfsh::signal::has_pending_traps() {
+        return;
+    }
+    let saved_status = vars.last_status;
+    for sig in crate::sfsh::signal::take_pending_traps() {
+        let name = crate::sfsh::builtin::trap_signal_name(sig);
+        if let Some(cmd) = crate::sfsh::builtin::get_trap_command(&name) {
+            let _ = execute_script(&cmd, vars, aliases, funcs, jobs, shell_pgid);
+        }
+    }
+    vars.last_status = saved_status;
+}
+
 struct SavedFd {
     target: RawFd,
     saved: RawFd,
@@ -223,6 +245,7 @@ pub fn execute_script(
     }
 
     let result = execute_command(&ast, vars, aliases, funcs, jobs, shell_pgid, false, None);
+    run_pending_traps(vars, aliases, funcs, jobs, shell_pgid);
     if vars.nounset_error {
         vars.nounset_error = false;
         run_exit_trap_once(vars, aliases, funcs, jobs, shell_pgid);
@@ -339,7 +362,8 @@ pub fn execute_command(
             vars.set_opt('e', false);
             let st =
                 match execute_command(cond, vars, aliases, funcs, jobs, shell_pgid, false, None) {
-                    ExecResult::Value(v) | ExecResult::Return(v) => v,
+                    ExecResult::Value(v) => v,
+                    ExecResult::Return(v) => return ExecResult::Return(v),
                     ExecResult::Exit(v) => return ExecResult::Exit(v),
                     other => return other,
                 };
@@ -384,7 +408,8 @@ pub fn execute_command(
                 let st = match execute_command(
                     cond, vars, aliases, funcs, jobs, shell_pgid, false, None,
                 ) {
-                    ExecResult::Value(v) | ExecResult::Return(v) => v,
+                    ExecResult::Value(v) => v,
+                    ExecResult::Return(v) => return ExecResult::Return(v),
                     ExecResult::Exit(v) => return ExecResult::Exit(v),
                     other => return other,
                 };
@@ -411,7 +436,8 @@ pub fn execute_command(
                 let st = match execute_command(
                     cond, vars, aliases, funcs, jobs, shell_pgid, false, None,
                 ) {
-                    ExecResult::Value(v) | ExecResult::Return(v) => v,
+                    ExecResult::Value(v) => v,
+                    ExecResult::Return(v) => return ExecResult::Return(v),
                     ExecResult::Exit(v) => return ExecResult::Exit(v),
                     other => return other,
                 };
@@ -487,8 +513,21 @@ pub fn execute_command(
                 shell_exit(code);
             }
             Ok(ForkResult::Parent { child }) => {
-                let status = waitpid(child, None).unwrap();
-                ExecResult::Value(extract_status(status))
+                if background {
+                    let id = jobs.add(
+                        Pid::from_raw(child.as_raw()),
+                        vec![child],
+                        "subshell".to_string(),
+                    );
+                    if is_interactive() {
+                        println!("[{}] {}", id, child.as_raw());
+                    }
+                    vars.last_bg_pid = child.as_raw() as u32;
+                    ExecResult::Value(0)
+                } else {
+                    let status = waitpid(child, None).unwrap();
+                    ExecResult::Value(extract_status(status))
+                }
             }
             Err(_) => ExecResult::Value(1),
         },
@@ -537,6 +576,7 @@ fn is_shell_builtin(name: &str) -> bool {
             | "."
             | "eval"
             | "exec"
+            | "builtin"
             | "set"
             | "shift"
             | "read"
@@ -605,6 +645,73 @@ fn execute_simple_scoped(
         pgid,
     );
     procsub_scope_end(!background);
+    result
+}
+
+/// Run a shell builtin or function in the current process (after applying
+/// redirections and temporary assignments).
+fn execute_builtin_or_func(
+    first: &str,
+    args: &[String],
+    assignment_values: &[(String, String)],
+    redirs: &[Redirect],
+    vars: &mut ShellVars,
+    aliases: &mut HashMap<String, String>,
+    funcs: &mut HashMap<String, AstCommand>,
+    jobs: &mut JobTable,
+    shell_pgid: i32,
+) -> ExecResult {
+    let is_func = funcs.contains_key(first);
+    let saved = save_fds(redirs);
+    if !apply_redirects(redirs, vars, aliases, funcs) {
+        restore_fds(&saved);
+        return ExecResult::Value(1);
+    }
+
+    let mut saved_assignments: Vec<(String, Option<String>)> = Vec::new();
+    for (name, val) in assignment_values {
+        saved_assignments.push((name.clone(), vars.get(name)));
+        vars.set(name, val, false);
+    }
+
+    let result = if is_func {
+        let func = funcs.get(first).cloned().unwrap();
+        vars.push_local();
+        vars.func_depth += 1;
+        let old_pos = vars.positional.clone();
+        vars.set_positional(args[1..].to_vec());
+        let result = execute_command(&func, vars, aliases, funcs, jobs, shell_pgid, false, None);
+        vars.func_depth -= 1;
+        vars.set_positional(old_pos);
+        vars.pop_local();
+        match result {
+            ExecResult::Return(v) => ExecResult::Value(v),
+            other => other,
+        }
+    } else {
+        run_builtin(first, args, vars, aliases, funcs, jobs, shell_pgid)
+            .unwrap_or(ExecResult::Value(0))
+    };
+
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+    let _ = std::io::Write::flush(&mut std::io::stderr());
+
+    if first == "exec" && args.len() < 2 {
+        for s in &saved {
+            unsafe {
+                libc::close(s.saved);
+            }
+        }
+        return result;
+    }
+
+    for (name, old) in saved_assignments.into_iter().rev() {
+        match old {
+            Some(v) => vars.set(&name, &v, false),
+            None => vars.unset(&name),
+        }
+    }
+    restore_fds(&saved);
     result
 }
 
@@ -744,56 +851,55 @@ fn execute_simple_inner(
     let is_func = funcs.contains_key(&first);
 
     if is_builtin || is_func {
-        let saved = save_fds(redirs);
-        if !apply_redirects(redirs, vars, aliases, funcs) {
-            restore_fds(&saved);
-            return ExecResult::Value(1);
-        }
-
-        let mut saved_assignments: Vec<(String, Option<String>)> = Vec::new();
-        for (name, val) in &assignment_values {
-            saved_assignments.push((name.clone(), vars.get(name)));
-            vars.set(name, val, false);
-        }
-
-        let result = if is_func {
-            let func = funcs.get(&first).cloned().unwrap();
-            vars.push_local();
-            let old_pos = vars.positional.clone();
-            vars.set_positional(args[1..].to_vec());
-            let result =
-                execute_command(&func, vars, aliases, funcs, jobs, shell_pgid, false, None);
-            vars.set_positional(old_pos);
-            vars.pop_local();
-            match result {
-                ExecResult::Return(v) => ExecResult::Value(v),
-                other => other,
-            }
-        } else {
-            run_builtin(&first, &args, vars, aliases, funcs, jobs, shell_pgid)
-                .unwrap_or(ExecResult::Value(0))
-        };
-
-        let _ = std::io::Write::flush(&mut std::io::stdout());
-        let _ = std::io::Write::flush(&mut std::io::stderr());
-
-        if first == "exec" && args.len() < 2 {
-            for s in &saved {
-                unsafe {
-                    libc::close(s.saved);
+        if background {
+            return match unsafe { fork() } {
+                Ok(ForkResult::Child) => {
+                    unsafe {
+                        libc::signal(libc::SIGINT, libc::SIG_DFL);
+                        libc::signal(libc::SIGQUIT, libc::SIG_DFL);
+                    }
+                    let result = execute_builtin_or_func(
+                        &first,
+                        &args,
+                        &assignment_values,
+                        redirs,
+                        vars,
+                        aliases,
+                        funcs,
+                        jobs,
+                        shell_pgid,
+                    );
+                    let code = match result {
+                        ExecResult::Value(v) | ExecResult::Return(v) | ExecResult::Exit(v) => v,
+                        _ => 0,
+                    };
+                    if let Some(trap_cmd) = crate::sfsh::builtin::get_trap_command("EXIT") {
+                        let _ = execute_script(&trap_cmd, vars, aliases, funcs, jobs, shell_pgid);
+                    }
+                    shell_exit(code);
                 }
-            }
-            return result;
+                Ok(ForkResult::Parent { child }) => {
+                    let id = jobs.add(Pid::from_raw(child.as_raw()), vec![child], args.join(" "));
+                    if is_interactive() {
+                        println!("[{}] {}", id, child.as_raw());
+                    }
+                    vars.last_bg_pid = child.as_raw() as u32;
+                    ExecResult::Value(0)
+                }
+                Err(_) => ExecResult::Value(1),
+            };
         }
-
-        for (name, old) in saved_assignments.into_iter().rev() {
-            match old {
-                Some(v) => vars.set(&name, &v, false),
-                None => vars.unset(&name),
-            }
-        }
-        restore_fds(&saved);
-        return result;
+        return execute_builtin_or_func(
+            &first,
+            &args,
+            &assignment_values,
+            redirs,
+            vars,
+            aliases,
+            funcs,
+            jobs,
+            shell_pgid,
+        );
     }
 
     match unsafe { fork() } {
@@ -869,7 +975,10 @@ fn execute_simple_inner(
                         status = s;
                         break;
                     }
-                    Err(nix::errno::Errno::EINTR) => continue,
+                    Err(nix::errno::Errno::EINTR) => {
+                        run_pending_traps(vars, aliases, funcs, jobs, shell_pgid);
+                        continue;
+                    }
                     Err(e) => {
                         eprintln!("waitpid: {}", e);
                         break;
@@ -1022,10 +1131,12 @@ fn execute_pipeline(
                         let result = if funcs.contains_key(&first) {
                             let func = funcs.get(&first).cloned().unwrap();
                             vars.push_local();
+                            vars.func_depth += 1;
                             vars.set_positional(expanded[1..].to_vec());
                             let r = execute_command(
                                 &func, vars, aliases, funcs, jobs, shell_pgid, false, None,
                             );
+                            vars.func_depth -= 1;
                             vars.pop_local();
                             r
                         } else {
@@ -1179,11 +1290,13 @@ fn execute_list(
         if run_current {
             let result = execute_command(cmd, vars, aliases, funcs, jobs, shell_pgid, bg, None);
             last = match result {
-                ExecResult::Value(v) | ExecResult::Return(v) => v,
+                ExecResult::Value(v) => v,
+                ExecResult::Return(v) => return ExecResult::Return(v),
                 ExecResult::Exit(v) => return ExecResult::Exit(v),
                 ExecResult::Break | ExecResult::Continue => return result,
             };
             vars.last_status = last;
+            run_pending_traps(vars, aliases, funcs, jobs, shell_pgid);
             let conditional = matches!(op.as_deref(), Some("&&") | Some("||"));
             if vars.opts.get(&'e').copied().unwrap_or(false) && last != 0 && !bg && !conditional {
                 return ExecResult::Exit(last);

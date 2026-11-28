@@ -86,6 +86,16 @@ pub fn run_builtin(
         "command" => Some(ExecResult::Value(builtin_command(
             args, vars, aliases, funcs, jobs, shell_pgid,
         ))),
+        "builtin" => {
+            if args.len() < 2 || args[1] == "builtin" {
+                Some(ExecResult::Value(0))
+            } else if !is_shell_builtin(&args[1]) {
+                eprintln!("sfsh: builtin: {}: not a shell builtin", args[1]);
+                Some(ExecResult::Value(1))
+            } else {
+                run_builtin(&args[1], &args[1..], vars, aliases, funcs, jobs, shell_pgid)
+            }
+        }
         "readonly" => Some(ExecResult::Value(builtin_readonly(args, vars))),
         "times" => Some(ExecResult::Value(builtin_times())),
         "getopts" => Some(ExecResult::Value(builtin_getopts(args, vars))),
@@ -526,6 +536,10 @@ fn builtin_read(args: &[String], vars: &mut ShellVars) -> i32 {
 }
 
 fn builtin_local(args: &[String], vars: &mut ShellVars) -> i32 {
+    if vars.func_depth == 0 {
+        eprintln!("sfsh: local: can only be used in a function");
+        return 1;
+    }
     for arg in &args[1..] {
         if let Some((k, v)) = arg.split_once('=') {
             vars.local_set(k, v);
@@ -934,6 +948,7 @@ fn is_shell_builtin(name: &str) -> bool {
             | "."
             | "eval"
             | "exec"
+            | "builtin"
             | "set"
             | "shift"
             | "read"
@@ -1038,6 +1053,13 @@ fn builtin_umask(args: &[String]) -> i32 {
     0
 }
 
+/// Canonical trap key for a delivered signal number.
+pub fn trap_signal_name(sig: i32) -> String {
+    signal_name(sig)
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| sig.to_string())
+}
+
 fn builtin_trap(args: &[String]) -> i32 {
     if args.len() == 1 {
         let t = traps().lock().unwrap();
@@ -1048,67 +1070,138 @@ fn builtin_trap(args: &[String]) -> i32 {
         }
         return 0;
     }
-    let sig = args.last().unwrap().clone();
-    if args[1] == "-" {
-        traps().lock().unwrap().remove(&sig);
+
+    if args.len() == 2 && args[1] == "-" {
+        let keys: Vec<String> = traps().lock().unwrap().keys().cloned().collect();
+        for key in keys {
+            traps().lock().unwrap().remove(&key);
+            if let Some(n) = parse_signal_spec(&key) {
+                crate::sfsh::signal::set_trap_signal(n, false);
+            }
+        }
         return 0;
     }
-    let cmd = args[1..args.len() - 1].join(" ");
-    traps().lock().unwrap().insert(sig, cmd);
+
+    let sig = args.last().unwrap().clone();
+    let removing = args[1] == "-";
+
+    if sig == "EXIT" || sig == "0" {
+        if removing {
+            traps().lock().unwrap().remove(&sig);
+        } else {
+            traps()
+                .lock()
+                .unwrap()
+                .insert(sig, args[1..args.len() - 1].join(" "));
+        }
+        return 0;
+    }
+
+    let Some(num) = parse_signal_spec(&sig) else {
+        eprintln!("sfsh: trap: {}: invalid signal", sig);
+        return 1;
+    };
+
+    if removing {
+        traps().lock().unwrap().remove(&sig);
+        crate::sfsh::signal::set_trap_signal(num, false);
+    } else {
+        let cmd = args[1..args.len() - 1].join(" ");
+        traps().lock().unwrap().insert(sig, cmd);
+        crate::sfsh::signal::set_trap_signal(num, true);
+    }
     0
+}
+
+fn status_from_wait(status: WaitStatus) -> i32 {
+    match status {
+        WaitStatus::Exited(_, code) => code,
+        WaitStatus::Signaled(_, sig, _) => 128 + sig as i32,
+        _ => 0,
+    }
 }
 
 fn builtin_wait(args: &[String], jobs: &mut JobTable) -> i32 {
     if args.len() == 1 {
+        jobs.poll();
+        let mut last = jobs
+            .jobs
+            .values()
+            .filter(|job| job.done)
+            .map(|job| job.status)
+            .last()
+            .unwrap_or(0);
+
+        // Also reap children that were not registered as interactive jobs.
         loop {
             match waitpid(None, Some(WaitPidFlag::WNOHANG)) {
                 Ok(WaitStatus::StillAlive) => {
-                    if jobs.jobs.is_empty() {
-                        break;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                    continue;
+                    std::thread::sleep(std::time::Duration::from_millis(5));
                 }
-                Ok(_) => continue,
-                Err(nix::errno::Errno::ECHILD) => break,
+                Ok(status) => last = status_from_wait(status),
+                Err(nix::errno::Errno::EINTR) => continue,
                 Err(_) => break,
             }
         }
-        0
-    } else {
-        let spec = &args[1];
-        if spec.starts_with('%') {
-            let id: usize = spec[1..].parse().unwrap_or(0);
+        return last;
+    }
 
-            let done_status = jobs
+    let spec = &args[1];
+    if let Some(id) = spec.strip_prefix('%').and_then(|s| s.parse::<usize>().ok()) {
+        jobs.poll();
+        if let Some(job) = jobs.jobs.get(&id) {
+            if job.done {
+                let status = job.status;
+                jobs.jobs.remove(&id);
+                return status;
+            }
+            let pgid = job.pgid;
+            loop {
+                match waitpid(pgid, None) {
+                    Ok(status @ WaitStatus::Exited(..))
+                    | Ok(status @ WaitStatus::Signaled(..)) => {
+                        let code = status_from_wait(status);
+                        jobs.mark_done(id, code);
+                        return code;
+                    }
+                    Ok(_) => continue,
+                    Err(nix::errno::Errno::EINTR) => continue,
+                    Err(_) => break,
+                }
+            }
+        }
+        return 0;
+    }
+
+    match spec.parse::<i32>() {
+        Ok(pid) if pid > 0 => {
+            // `jobs.poll()` may have already reaped this child; use its
+            // recorded status in that case.
+            let target = Pid::from_raw(pid);
+            let done_job = jobs
                 .jobs
-                .get(&id)
-                .filter(|job| job.done)
-                .map(|job| job.status);
-
-            if let Some(status) = done_status {
+                .iter()
+                .find(|(_, job)| job.done && job.pids.contains(&target))
+                .map(|(id, job)| (*id, job.status));
+            if let Some((id, status)) = done_job {
                 jobs.jobs.remove(&id);
                 return status;
             }
 
-            if let Some(job) = jobs.jobs.get(&id) {
-                let pgid = job.pgid;
-                loop {
-                    match waitpid(pgid, None) {
-                        Ok(_) => break,
-                        Err(nix::errno::Errno::EINTR) => continue,
-                        Err(_) => break,
-                    }
+            loop {
+                match waitpid(target, None) {
+                    Ok(status @ WaitStatus::Exited(..))
+                    | Ok(status @ WaitStatus::Signaled(..)) => return status_from_wait(status),
+                    Ok(_) => continue,
+                    Err(nix::errno::Errno::EINTR) => continue,
+                    Err(_) => break,
                 }
             }
-        } else {
-            let pid = spec.parse::<i32>().unwrap_or(-1);
-            if pid > 0 {
-                let _ = waitpid(Pid::from_raw(pid), None);
-            }
         }
-        0
+        Ok(-1) => return builtin_wait(&[args[0].clone()], jobs),
+        _ => {}
     }
+    0
 }
 
 fn builtin_fg(args: &[String], jobs: &mut JobTable) -> i32 {

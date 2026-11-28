@@ -186,3 +186,91 @@ fn for_loop_and_glob() {
     let result = run("for f in a b c; do echo item-$f; done");
     assert_eq!(out(&result), "item-a\nitem-b\nitem-c\n");
 }
+
+#[test]
+fn return_unwinds_from_and_or_and_if() {
+    let result = run("f() { [ 1 -eq 1 ] && return 7; echo nope; }; f; echo \"status=$?\"");
+    assert_eq!(out(&result), "status=7\n");
+
+    let result = run("f() { if true; then return 5; fi; echo nope; }; f; echo \"status=$?\"");
+    assert_eq!(out(&result), "status=5\n");
+}
+
+#[test]
+fn guarded_recursion_terminates() {
+    let result = run(
+        "f() { if [ \"$1\" -le 0 ]; then return 0; fi; echo \"$1\"; f \"$(($1-1))\"; }; f 3",
+    );
+    assert!(result.status.success());
+    assert_eq!(out(&result), "3\n2\n1\n");
+}
+
+#[test]
+fn wait_returns_background_job_status() {
+    let result = run("false & p=$!; wait \"$p\"; echo \"status=$?\"");
+    assert_eq!(out(&result), "status=1\n");
+
+    let result = run("(exit 42) & p=$!; wait \"$p\"; echo \"status=$?\"");
+    assert_eq!(out(&result), "status=42\n");
+}
+
+#[test]
+fn signal_traps_fire() {
+    let result = run("trap 'echo caught' USR1; kill -USR1 $$; echo after");
+    assert!(result.status.success());
+    assert_eq!(out(&result), "caught\nafter\n");
+
+    let result = run("trap 'echo caught' TERM; kill -TERM $$; echo after");
+    assert!(result.status.success());
+    assert_eq!(out(&result), "caught\nafter\n");
+}
+
+#[test]
+fn clobber_redirection_is_supported() {
+    let path = std::env::temp_dir().join(format!(
+        "sfsh-clobber-{}-{}.txt",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let script = format!(
+        "echo first > {0}; echo second >| {0}; cat {0}",
+        path.display()
+    );
+    let result = run(&script);
+    let _ = std::fs::remove_file(&path);
+    assert!(result.status.success());
+    assert_eq!(out(&result), "second\n");
+}
+
+#[test]
+fn builtin_command_runs_shell_builtins() {
+    let result = run("builtin echo hi");
+    assert!(result.status.success());
+    assert_eq!(out(&result), "hi\n");
+
+    let result = run("builtin nosuch");
+    assert_eq!(result.status.code(), Some(1));
+    assert!(err(&result).contains("not a shell builtin"));
+}
+
+#[test]
+fn arithmetic_power_operator() {
+    let result = run("echo $((2**3)) $((2**3**2)) $((2*3**2))");
+    assert_eq!(out(&result), "8 512 18\n");
+}
+
+#[test]
+fn brace_expansion() {
+    let result = run("echo {a,b,c} pre{a,b}post {1..3} \"{a,b}\"");
+    assert_eq!(out(&result), "a b c preapost prebpost 1 2 3 {a,b}\n");
+}
+
+#[test]
+fn local_outside_function_is_an_error() {
+    let result = run("local x=1; echo \"status=$?\"");
+    assert_eq!(out(&result), "status=1\n");
+    assert!(err(&result).contains("can only be used in a function"));
+}
