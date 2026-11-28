@@ -656,6 +656,10 @@ impl Parser {
                 self.next();
                 Some(Redirect::ReadWrite(fd, self.expect_word_obj()))
             }
+            Token::Op(ref s) if s == "&>>" => {
+                self.next();
+                Some(Redirect::OutErrAppend(self.expect_word_obj()))
+            }
             Token::Op(ref s) if s == "&>" => {
                 self.next();
                 Some(Redirect::OutErr(self.expect_word_obj()))
@@ -877,7 +881,7 @@ impl Parser {
 fn is_redir_op(s: &str) -> bool {
     matches!(
         s,
-        "<<<" | "<" | ">" | ">|" | ">>" | "<<" | "<<-" | "<&" | ">&" | "<>" | "&>"
+        "<<<" | "<" | ">" | ">|" | ">>" | "<<" | "<<-" | "<&" | ">&" | "<>" | "&>" | "&>>"
     )
 }
 

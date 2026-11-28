@@ -50,6 +50,7 @@ pub enum Redirect {
     DupIn(Option<u32>, Word),
     ReadWrite(Option<u32>, Word),
     OutErr(Word),
+    OutErrAppend(Word),
     HereString(Word),
 }
 
