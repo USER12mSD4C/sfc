@@ -278,6 +278,11 @@ fn read_word(cs: &mut Scanner<'_>) -> String {
                 cs.next();
                 s.push('\\');
                 s.push(x);
+            } else {
+                // A backslash at end of input is literal (there is no
+                // following character or newline to escape). This matters
+                // for eval strings, which need not end with a newline.
+                s.push('\\');
             }
         } else if c == '\'' {
             s.push_str(&read_raw_squote(cs));
@@ -643,6 +648,8 @@ fn read_lit(cs: &mut Scanner<'_>) -> WordPart {
 
                 cs.next();
                 s.push(x);
+            } else {
+                s.push('\\');
             }
 
             continue;

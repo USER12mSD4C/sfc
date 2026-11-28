@@ -152,6 +152,7 @@ static RETURN_TRAP_RUNNING: AtomicBool = AtomicBool::new(false);
 /// Run a DEBUG or RETURN trap, guarding against re-entry from the trap body.
 fn run_hook_trap(
     name: &str,
+    func_name: Option<&str>,
     guard: &AtomicBool,
     vars: &mut ShellVars,
     aliases: &mut HashMap<String, String>,
@@ -162,6 +163,18 @@ fn run_hook_trap(
     let Some(cmd) = crate::sfsh::builtin::get_trap_command(name) else {
         return;
     };
+    // A RETURN trap only runs on function return when functrace is set, or
+    // when it was registered while this function was active. DEBUG traps are
+    // unaffected by either condition.
+    if name == "RETURN" {
+        let functrace = vars.opts.get(&'T').copied().unwrap_or(false);
+        let registered_in_func = func_name
+            .map(crate::sfsh::builtin::return_trap_registered_for)
+            .unwrap_or(false);
+        if !functrace && !registered_in_func {
+            return;
+        }
+    }
     if guard.swap(true, Ordering::SeqCst) {
         return;
     }
@@ -256,7 +269,9 @@ fn save_fds(redirs: &[Redirect]) -> Vec<SavedFd> {
                 to_save.push(2);
             }
             Redirect::In(fd, _) => to_save.push(fd.unwrap_or(0) as RawFd),
-            Redirect::Out(fd, _) => to_save.push(fd.unwrap_or(1) as RawFd),
+            Redirect::Out(fd, _) | Redirect::Clobber(fd, _) => {
+                to_save.push(fd.unwrap_or(1) as RawFd)
+            }
             Redirect::Append(fd, _) => to_save.push(fd.unwrap_or(1) as RawFd),
             Redirect::Here(fd, _, _, _, _) => to_save.push(fd.unwrap_or(0) as RawFd),
             Redirect::DupIn(fd, _) => to_save.push(fd.unwrap_or(0) as RawFd),
@@ -862,6 +877,7 @@ fn execute_simple_scoped(
 ) -> ExecResult {
     run_hook_trap(
         "DEBUG",
+        None,
         &DEBUG_TRAP_RUNNING,
         vars,
         aliases,
@@ -1026,6 +1042,7 @@ fn execute_builtin_or_func(
         let result = execute_command(&func, vars, aliases, funcs, jobs, shell_pgid, false, None);
         run_hook_trap(
             "RETURN",
+            Some(first),
             &RETURN_TRAP_RUNNING,
             vars,
             aliases,
@@ -1523,6 +1540,7 @@ fn execute_pipeline(
                             );
                             run_hook_trap(
                                 "RETURN",
+                                Some(first.as_str()),
                                 &RETURN_TRAP_RUNNING,
                                 vars,
                                 aliases,
@@ -1804,9 +1822,14 @@ fn apply_redirects(
                     }
                 }
             }
-            Redirect::Out(fd, word) => {
+            Redirect::Out(fd, word) | Redirect::Clobber(fd, word) => {
                 let path = expand_word(word, vars, aliases, funcs).join(" ");
-                let noclobber = vars.opts.get(&'C').copied().unwrap_or(false);
+                // noclobber only applies to plain stdout truncation; `>|`
+                // explicitly overrides it and other fds are unaffected.
+                let explicit_clobber = matches!(redir, Redirect::Clobber(_, _));
+                let noclobber = !explicit_clobber
+                    && fd.unwrap_or(1) == 1
+                    && vars.opts.get(&'C').copied().unwrap_or(false);
                 let opened = if noclobber {
                     OpenOptions::new().write(true).create_new(true).open(&path)
                 } else {

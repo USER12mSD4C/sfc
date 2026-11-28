@@ -122,6 +122,9 @@ fn prefix_names(prefix: &str, vars: &ShellVars) -> String {
 }
 
 fn array_indices(base: &str, vars: &ShellVars) -> Vec<String> {
+    if let Some(len) = vars.special_array_len(base) {
+        return (0..len).map(|i| i.to_string()).collect();
+    }
     if let Some(map) = vars.get_assoc(base) {
         let mut keys: Vec<String> = map.keys().cloned().collect();
         keys.sort();
@@ -208,6 +211,7 @@ fn transform_parameter(value: &str, kind: char, name: &str, vars: &ShellVars) ->
         }
         'L' => value.to_lowercase(),
         'E' => crate::sfsh::builtin::printf_interpret_escapes(value),
+        'P' => crate::sfsh::builtin::prompt_interpret_escapes(value),
         'A' => at_a_repr(name, vars),
         'a' => {
             let base = name.split('[').next().unwrap_or(name);
@@ -568,12 +572,16 @@ pub fn expand_assignment(
     aliases: &HashMap<String, String>,
     funcs: &HashMap<String, Command>,
 ) -> String {
+    // A subsequent `eval_arith` may need the RHS to distinguish `x+=2` from a
+    // plain assignment when applying the integer attribute.
+    vars.pending_assignment_rhs = None;
     let mut out = String::new();
 
     for p in &w.0 {
         expand_part(p, vars, &mut out, aliases, funcs);
     }
 
+    vars.pending_assignment_rhs = Some(out.clone());
     out
 }
 
@@ -1142,11 +1150,7 @@ fn expand_part(
             if let Some((base, index)) = parse_array_subscript(name) {
                 if matches!(op, Some(ParamOp::Len)) {
                     if index == "@" || index == "*" {
-                        let len = if base == "FUNCNAME" {
-                            vars.func_names.len()
-                        } else {
-                            vars.array_assigned_len(base)
-                        };
+                        let len = vars.array_assigned_len(base);
                         out.push_str(&len.to_string());
                     } else {
                         let elem = if let Some(v) = vars.get_assoc_elem(base, index) {
@@ -1483,7 +1487,7 @@ fn expand_part(
 
             let val_opt = match clean_name {
                 "BASH_SOURCE" => vars.get("0"),
-                "BASH_LINENO" => Some("1".to_string()),
+                "BASH_LINENO" => vars.get("BASH_LINENO"),
                 "FUNCNAME" => vars.get("FUNCNAME"),
                 "EUID" => Some(unsafe { libc::geteuid() }.to_string()),
                 "UID" => Some(unsafe { libc::getuid() }.to_string()),
@@ -2745,7 +2749,34 @@ impl<'a> ArithParser<'a> {
     }
 }
 
+/// `name+=value` is parsed as a plain append followed by attribute
+/// application. For an integer variable bash evaluates the whole thing as
+/// `old + value` rather than evaluating the decimal concatenation.
+fn integer_append_value(expr: &str, vars: &mut ShellVars) -> Option<String> {
+    let rhs = vars.pending_assignment_rhs.take()?;
+    let names: Vec<String> = vars
+        .vars
+        .keys()
+        .chain(vars.exported.keys())
+        .cloned()
+        .collect();
+    for name in names {
+        if !vars.has_attr(&name, 'i') {
+            continue;
+        }
+        let old = vars.get(&name).unwrap_or_default();
+        if format!("{}{}", old, rhs) == expr {
+            let combined = format!("({}) + ({})", old, rhs);
+            return Some(eval_arith(&combined, vars));
+        }
+    }
+    None
+}
+
 pub fn eval_arith(expr: &str, vars: &mut ShellVars) -> String {
+    if let Some(value) = integer_append_value(expr, vars) {
+        return value;
+    }
     if expr.trim().is_empty() {
         return "0".to_string();
     }
