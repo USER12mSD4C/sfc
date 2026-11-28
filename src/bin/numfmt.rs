@@ -419,9 +419,9 @@ fn format_number(input: &str, cfg: &Config) -> Result<String, String> {
     } else {
         input
     };
-    let (numeric, unit) = split_number(input).ok_or_else(|| format!("invalid number: '{}'", input))?;
+    let (numeric, unit) = split_number(input).ok_or_else(|| format!("invalid number: ‘{}’", input))?;
     let (negative, num, den) =
-        parse_decimal(numeric).ok_or_else(|| format!("invalid number: '{}'", input))?;
+        parse_decimal(numeric).ok_or_else(|| format!("invalid number: ‘{}’", input))?;
 
     if cfg.from != Mode::None {
         let index = if unit.is_empty() {
@@ -443,7 +443,7 @@ fn format_number(input: &str, cfg: &Config) -> Result<String, String> {
         let factor = power(base, index);
         let num = num
             .checked_mul(factor)
-            .ok_or_else(|| format!("invalid number: '{}'", input))?;
+            .ok_or_else(|| format!("invalid number: ‘{}’", input))?;
         let result = round_value(num, den, cfg.round, negative);
         let mut out = if negative && result != 0 {
             format!("-{result}")
