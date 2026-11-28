@@ -99,14 +99,17 @@ fn parse_args() -> Result<Options, String> {
             }
             if let Some(value) = arg.strip_prefix("--suffix=") {
                 opts.backup_suffix = value.to_string();
+                opts.backup = true;
                 continue;
             }
             if arg.starts_with("-S") && arg.len() > 2 {
                 opts.backup_suffix = arg[2..].to_string();
+                opts.backup = true;
                 continue;
             }
             if arg == "-S" {
                 opts.backup_suffix = args.next().ok_or("-S requires argument")?;
+                opts.backup = true;
                 continue;
             }
 
