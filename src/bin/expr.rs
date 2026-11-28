@@ -164,91 +164,197 @@ fn index_chars(s: &str, chars: &str) -> usize {
     0
 }
 
-// Minimal anchored regex for GNU expr (BRE-ish subset): literals, ., *, \( \), [...], ^, $
+// Anchored BRE matcher supporting literals, ., [], ^, $, \( \), \|, \+, *, and backrefs.
 #[derive(Clone)]
-enum Atom { Any, Literal(char), Class { chars: Vec<char>, negated: bool } }
-fn parse_atom(re: &[char], ri: usize) -> Option<(Atom, usize)> {
-    if ri >= re.len() { return None; }
-    let c = re[ri];
-    if c == '.' { Some((Atom::Any, ri + 1)) }
-    else if c == '[' {
-        let mut j = ri + 1;
-        let negated = if j < re.len() && re[j] == '^' { j += 1; true } else { false };
-        let mut chars = Vec::new();
-        if j < re.len() && re[j] == ']' { chars.push(']'); j += 1; }
-        while j < re.len() && re[j] != ']' {
-            if j + 2 < re.len() && re[j + 1] == '-' && re[j + 2] != ']' {
-                let start = re[j] as u32; let end = re[j + 2] as u32;
-                let (lo, hi) = if start <= end { (start, end) } else { (end, start) };
-                for v in lo..=hi { if let Some(ch) = char::from_u32(v) { chars.push(ch); } }
-                j += 3;
-            } else { chars.push(re[j]); j += 1; }
-        }
-        if j < re.len() && re[j] == ']' { j += 1; }
-        Some((Atom::Class { chars, negated }, j))
-    } else if c == '\\' && ri + 1 < re.len() {
-        Some((Atom::Literal(re[ri + 1]), ri + 2))
-    } else { Some((Atom::Literal(c), ri + 1)) }
+enum ReNode {
+    Lit(char),
+    Any,
+    Class { chars: Vec<char>, neg: bool },
+    Repeat { node: Box<ReNode>, min: usize },
+    Group { index: usize, branches: Vec<Vec<ReNode>> },
+    Backref(usize),
+    End,
 }
-fn atom_matches(atom: &Atom, c: char) -> bool {
-    match atom {
-        Atom::Any => true,
-        Atom::Literal(l) => c == *l,
-        Atom::Class { chars, negated } => { let found = chars.contains(&c); if *negated { !found } else { found } }
+
+type Caps = Vec<Option<(usize, usize)>>;
+
+fn apply_quantifier(re: &[char], pos: &mut usize, node: ReNode, branch: &mut Vec<ReNode>) {
+    let (min, advance) = if *pos < re.len() && re[*pos] == '*' {
+        (0, 1)
+    } else if *pos + 1 < re.len() && re[*pos] == '\\' && re[*pos + 1] == '+' {
+        (1, 2)
+    } else {
+        branch.push(node);
+        return;
+    };
+    *pos += advance;
+    branch.push(ReNode::Repeat { node: Box::new(node), min });
+}
+
+fn parse_class(re: &[char], pos: &mut usize) -> ReNode {
+    *pos += 1;
+    let mut neg = false;
+    if *pos < re.len() && re[*pos] == '^' { neg = true; *pos += 1; }
+    let mut chars = Vec::new();
+    if *pos < re.len() && re[*pos] == ']' { chars.push(']'); *pos += 1; }
+    while *pos < re.len() && re[*pos] != ']' {
+        if *pos + 2 < re.len() && re[*pos + 1] == '-' && re[*pos + 2] != ']' {
+            let lo = (re[*pos] as u32).min(re[*pos + 2] as u32);
+            let hi = (re[*pos] as u32).max(re[*pos + 2] as u32);
+            for v in lo..=hi { if let Some(c) = char::from_u32(v) { chars.push(c); } }
+            *pos += 3;
+        } else {
+            chars.push(re[*pos]);
+            *pos += 1;
+        }
     }
+    if *pos < re.len() { *pos += 1; }
+    ReNode::Class { chars, neg }
 }
-fn match_here(s: &[char], si: usize, re: &[char], ri: usize, cap_start: &mut Option<usize>, cap_end: &mut Option<usize>, group_stack: &mut Vec<usize>) -> Option<usize> {
-    let mut si = si; let mut ri = ri;
-    loop {
-        if ri + 1 < re.len() && re[ri] == '\\' && re[ri + 1] == '(' {
-            let sp = group_stack.len(); group_stack.push(si);
-            let ss=*cap_start; let se=*cap_end;
-            let res = match_here(s, si, re, ri+2, cap_start, cap_end, group_stack);
-            if let Some(end_si) = res { return Some(end_si); }
-            group_stack.truncate(sp); *cap_start=ss; *cap_end=se; return None;
+
+fn parse_branches(re: &[char], pos: &mut usize, groups: &mut usize, in_group: bool) -> Vec<Vec<ReNode>> {
+    let mut branches: Vec<Vec<ReNode>> = vec![Vec::new()];
+    while *pos < re.len() {
+        if re[*pos] == '\\' && *pos + 1 < re.len() {
+            let next = re[*pos + 1];
+            match next {
+                ')' if in_group => { *pos += 2; break; }
+                '|' => { *pos += 2; branches.push(Vec::new()); }
+                '(' => {
+                    *pos += 2;
+                    let index = *groups + 1;
+                    *groups += 1;
+                    let inner = parse_branches(re, pos, groups, true);
+                    let node = ReNode::Group { index, branches: inner };
+                    apply_quantifier(re, pos, node, branches.last_mut().unwrap());
+                }
+                '1'..='9' => {
+                    let n = next as usize - '0' as usize;
+                    *pos += 2;
+                    let node = ReNode::Backref(n);
+                    apply_quantifier(re, pos, node, branches.last_mut().unwrap());
+                }
+                _ => {
+                    *pos += 2;
+                    let node = ReNode::Lit(next);
+                    apply_quantifier(re, pos, node, branches.last_mut().unwrap());
+                }
+            }
+            continue;
         }
-        if ri + 1 < re.len() && re[ri] == '\\' && re[ri + 1] == ')' {
-            if let Some(start) = group_stack.pop() {
-                let ss=*cap_start; let se=*cap_end;
-                if cap_start.is_none() { *cap_start = Some(start); *cap_end = Some(si); }
-                let res = match_here(s, si, re, ri+2, cap_start, cap_end, group_stack);
-                if res.is_some() { return res; }
-                *cap_start=ss; *cap_end=se; group_stack.push(start); return None;
+        let c = re[*pos];
+        match c {
+            '$' if *pos + 1 == re.len() => {
+                branches.last_mut().unwrap().push(ReNode::End);
+                *pos += 1;
+            }
+            '.' => {
+                *pos += 1;
+                apply_quantifier(re, pos, ReNode::Any, branches.last_mut().unwrap());
+            }
+            '[' => {
+                let node = parse_class(re, pos);
+                apply_quantifier(re, pos, node, branches.last_mut().unwrap());
+            }
+            _ => {
+                *pos += 1;
+                apply_quantifier(re, pos, ReNode::Lit(c), branches.last_mut().unwrap());
             }
         }
-        if ri >= re.len() { return Some(si); }
-        if re[ri] == '$' && ri + 1 == re.len() { return if si == s.len() { Some(si) } else { None }; }
-        if ri + 1 < re.len() && re[ri] == '\\' && (re[ri + 1] == '(' || re[ri + 1] == ')') { return None; }
-        let (atom, next_ri) = match parse_atom(re, ri) { Some(x)=>x, None=>return Some(si) };
-        if next_ri < re.len() && re[next_ri] == '*' {
-            let after_star = next_ri + 1;
-            let mut k = si;
-            while k < s.len() && atom_matches(&atom, s[k]) { k += 1; }
-            loop {
-                let ss=*cap_start; let se=*cap_end; let gs=group_stack.clone();
-                if let Some(res) = match_here(s, k, re, after_star, cap_start, cap_end, group_stack) { return Some(res); }
-                *cap_start=ss; *cap_end=se; *group_stack=gs;
-                if k == si { break; }
-                k -= 1;
-            }
-            return None;
-        }
-        if si < s.len() && atom_matches(&atom, s[si]) { si += 1; ri = next_ri; continue; } else { return None; }
     }
+    branches
 }
+
+// All end positions (with their capture state) reachable by matching `nodes` from `pos`.
+fn all_ends(nodes: &[ReNode], s: &[char], pos: usize, caps: &Caps) -> Vec<(usize, Caps)> {
+    if nodes.is_empty() { return vec![(pos, caps.clone())]; }
+    let head = &nodes[0];
+    let rest = &nodes[1..];
+    let mut out = Vec::new();
+    let single = |c: char, out: &mut Vec<(usize, Caps)>| {
+        if pos < s.len() && s[pos] == c {
+            out.extend(all_ends(rest, s, pos + 1, caps));
+        }
+    };
+    match head {
+        ReNode::Lit(c) => single(*c, &mut out),
+        ReNode::Any => {
+            if pos < s.len() { out.extend(all_ends(rest, s, pos + 1, caps)); }
+        }
+        ReNode::Class { chars, neg } => {
+            if pos < s.len() && (chars.contains(&s[pos]) != *neg) {
+                out.extend(all_ends(rest, s, pos + 1, caps));
+            }
+        }
+        ReNode::End => {
+            if pos == s.len() { out.extend(all_ends(rest, s, pos, caps)); }
+        }
+        ReNode::Backref(n) => {
+            if let Some(Some((a, b))) = caps.get(*n) {
+                let len = b - a;
+                if pos + len <= s.len() && s[pos..pos + len] == s[*a..*b] {
+                    out.extend(all_ends(rest, s, pos + len, caps));
+                }
+            }
+        }
+        ReNode::Group { index, branches } => {
+            for branch in branches {
+                for (end, mut updated) in all_ends(branch, s, pos, caps) {
+                    updated[*index] = Some((pos, end));
+                    out.extend(all_ends(rest, s, end, &updated));
+                }
+            }
+        }
+        ReNode::Repeat { node, min } => {
+            let mut current: Vec<(usize, Caps)> = vec![(pos, caps.clone())];
+            let mut levels: Vec<Vec<(usize, Caps)>> = vec![current.clone()];
+            for _ in 0..=s.len() {
+                let mut next = Vec::new();
+                for (p, c) in &current {
+                    for (end, updated) in all_ends(std::slice::from_ref(node), s, *p, c) {
+                        if end > *p { next.push((end, updated)); }
+                    }
+                }
+                if next.is_empty() { break; }
+                current = next;
+                levels.push(current.clone());
+            }
+            for (count, level) in levels.iter().enumerate() {
+                if count >= *min {
+                    for (p, c) in level { out.extend(all_ends(rest, s, *p, c)); }
+                }
+            }
+        }
+    }
+    out
+}
+
 fn regex_match_anchored(s: &str, re: &str) -> (usize, Option<String>) {
     let s_chars: Vec<char> = s.chars().collect();
     let re_chars: Vec<char> = re.chars().collect();
-    let mut ri = 0;
-    if ri < re_chars.len() && re_chars[ri] == '^' { ri += 1; }
-    let mut cap_start=None; let mut cap_end=None; let mut group_stack=Vec::new();
-    match match_here(&s_chars, 0, &re_chars, ri, &mut cap_start, &mut cap_end, &mut group_stack) {
-        Some(si) => {
-            let cap = if let (Some(a),Some(b))=(cap_start,cap_end) { Some(s_chars[a..b].iter().collect()) } else { None };
-            (si, cap)
+    let mut pos = 0usize;
+    let anchored = re_chars.first() == Some(&'^');
+    if anchored { pos = 1; }
+    let mut groups = 0usize;
+    let branches = parse_branches(&re_chars, &mut pos, &mut groups, false);
+    let caps = vec![None; groups + 1];
+    let starts: Vec<usize> = if anchored { vec![0] } else { (0..=s_chars.len()).collect() };
+    for start in starts {
+        let mut best: Option<(usize, Caps)> = None;
+        for branch in &branches {
+            for (end, final_caps) in all_ends(branch, &s_chars, start, &caps) {
+                if best.as_ref().map(|(e, _)| end > *e).unwrap_or(true) {
+                    best = Some((end, final_caps));
+                }
+            }
         }
-        None => (0, None),
+        if let Some((end, final_caps)) = best {
+            let cap = final_caps.get(1).and_then(|x| *x)
+                .map(|(a, b)| s_chars[a..b].iter().collect());
+            return (end, cap);
+        }
     }
+    (0, None)
 }
 
 fn main() {

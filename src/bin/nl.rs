@@ -24,6 +24,8 @@ struct Options {
     width: usize,
     sep: String,
     format: NumFormat,
+    start: usize,
+    increment: usize,
     files: Vec<PathBuf>,
 }
 
@@ -51,6 +53,8 @@ fn parse_args() -> Result<Options, String> {
     let mut width: usize = 6;
     let mut sep = "\t".to_string();
     let mut format = NumFormat::Rn;
+    let mut start = 1usize;
+    let mut increment = 1usize;
     let mut files: Vec<PathBuf> = Vec::new();
     let mut args = env::args_os().skip(1);
 
@@ -91,6 +95,22 @@ fn parse_args() -> Result<Options, String> {
             format = parse_format(rest)?;
         } else if let Some(val) = arg.strip_prefix("--number-format=") {
             format = parse_format(val)?;
+        } else if arg == "-v" || arg == "--starting-number" {
+            let val = args.next().ok_or("option requires an argument -- 'v'")?;
+            start = val.to_string_lossy().parse().map_err(|_| "invalid starting number")?;
+        } else if let Some(rest) = arg.strip_prefix("-v") {
+            if rest.is_empty() { return Err("option requires an argument -- 'v'".to_string()); }
+            start = rest.parse().map_err(|_| "invalid starting number")?;
+        } else if let Some(val) = arg.strip_prefix("--starting-number=") {
+            start = val.parse().map_err(|_| "invalid starting number")?;
+        } else if arg == "-i" || arg == "--increment" {
+            let val = args.next().ok_or("option requires an argument -- 'i'")?;
+            increment = val.to_string_lossy().parse().map_err(|_| "invalid increment")?;
+        } else if let Some(rest) = arg.strip_prefix("-i") {
+            if rest.is_empty() { return Err("option requires an argument -- 'i'".to_string()); }
+            increment = rest.parse().map_err(|_| "invalid increment")?;
+        } else if let Some(val) = arg.strip_prefix("--increment=") {
+            increment = val.parse().map_err(|_| "invalid increment")?;
         } else if arg == "--help" {
             print!("Usage: nl [OPTION]... [FILE]...\n");
             std::process::exit(0);
@@ -122,6 +142,16 @@ fn parse_args() -> Result<Options, String> {
                         let val = if rest.is_empty() { args.next().ok_or("option requires an argument -- 'n'")?.to_string_lossy().to_string() } else { rest };
                         format = parse_format(&val)?;
                     }
+                    'v' => {
+                        let rest: String = chars.collect();
+                        let val = if rest.is_empty() { args.next().ok_or("option requires an argument -- 'v'")?.to_string_lossy().to_string() } else { rest };
+                        start = val.parse().map_err(|_| "invalid starting number")?;
+                    }
+                    'i' => {
+                        let rest: String = chars.collect();
+                        let val = if rest.is_empty() { args.next().ok_or("option requires an argument -- 'i'")?.to_string_lossy().to_string() } else { rest };
+                        increment = val.parse().map_err(|_| "invalid increment")?;
+                    }
                     _ => return Err(format!("invalid option -- '{}'", c)),
                 }
             }
@@ -130,60 +160,116 @@ fn parse_args() -> Result<Options, String> {
         }
     }
 
-    Ok(Options { body, width, sep, format, files })
+    Ok(Options { body, width, sep, format, start, increment, files })
+}
+
+#[derive(Clone)]
+enum BreAtom {
+    Lit(u8),
+    Any,
+    Class { neg: bool, ranges: Vec<(u8, u8)> },
+}
+
+impl BreAtom {
+    fn matches(&self, c: u8) -> bool {
+        match self {
+            BreAtom::Lit(b) => *b == c,
+            BreAtom::Any => true,
+            BreAtom::Class { neg, ranges } => {
+                let hit = ranges.iter().any(|&(lo, hi)| c >= lo && c <= hi);
+                if *neg { !hit } else { hit }
+            }
+        }
+    }
+}
+
+fn parse_bre(pat: &[u8]) -> (bool, Vec<(BreAtom, bool)>, bool) {
+    let mut anchored_start = false;
+    let mut atoms: Vec<(BreAtom, bool)> = Vec::new();
+    let mut anchored_end = false;
+    let mut i = 0usize;
+    if pat.first() == Some(&b'^') {
+        anchored_start = true;
+        i = 1;
+    }
+    while i < pat.len() {
+        let c = pat[i];
+        if c == b'$' && i + 1 == pat.len() {
+            anchored_end = true;
+            break;
+        }
+        let atom = if c == b'.' {
+            i += 1;
+            BreAtom::Any
+        } else if c == b'[' {
+            let start = i + 1;
+            let mut end = start;
+            while end < pat.len() && pat[end] != b']' { end += 1; }
+            if end >= pat.len() {
+                i += 1;
+                BreAtom::Lit(b'[')
+            } else {
+                let mut class = &pat[start..end];
+                let neg = class.first() == Some(&b'^');
+                if neg { class = &class[1..]; }
+                let mut ranges = Vec::new();
+                let mut j = 0usize;
+                while j < class.len() {
+                    if j + 2 < class.len() && class[j + 1] == b'-' {
+                        ranges.push((class[j], class[j + 2]));
+                        j += 3;
+                    } else {
+                        ranges.push((class[j], class[j]));
+                        j += 1;
+                    }
+                }
+                i = end + 1;
+                BreAtom::Class { neg, ranges }
+            }
+        } else if c == b'\\' && i + 1 < pat.len() {
+            i += 2;
+            BreAtom::Lit(pat[i - 1])
+        } else {
+            i += 1;
+            BreAtom::Lit(c)
+        };
+
+        let star = i < pat.len() && pat[i] == b'*';
+        if star { i += 1; }
+        atoms.push((atom, star));
+    }
+    (anchored_start, atoms, anchored_end)
+}
+
+fn match_atoms(atoms: &[(BreAtom, bool)], idx: usize, line: &[u8], pos: usize) -> bool {
+    if idx == atoms.len() { return true; }
+    let (atom, star) = &atoms[idx];
+    if *star {
+        let mut end = pos;
+        while end < line.len() && atom.matches(line[end]) { end += 1; }
+        for p in (pos..=end).rev() {
+            if match_atoms(atoms, idx + 1, line, p) { return true; }
+        }
+        false
+    } else if pos < line.len() && atom.matches(line[pos]) {
+        match_atoms(atoms, idx + 1, line, pos + 1)
+    } else {
+        false
+    }
 }
 
 fn regex_matches(pat: &[u8], line: &[u8]) -> bool {
-    // Minimal matcher for common nl -bpREGEX cases: treat as regex with . * ^ $ [] and literals.
-    // Implement a simple backtracking matcher on bytes.
-    fn match_here(p: &[u8], l: &[u8]) -> bool {
-        if p.is_empty() { return true; }
-        if p.len() >= 2 && p[1] == b'*' {
-            return match_star(p[0], &p[2..], l);
+    let (anchored_start, atoms, anchored_end) = parse_bre(pat);
+    let starts: Box<dyn Iterator<Item = usize>> = if anchored_start {
+        Box::new(std::iter::once(0))
+    } else {
+        Box::new(0..=line.len())
+    };
+    for start in starts {
+        for end in start..=line.len() {
+            if anchored_end && end != line.len() { continue; }
+            if match_atoms(&atoms, 0, &line[..end], start) { return true; }
         }
-        if p[0] == b'$' && p.len() == 1 { return l.is_empty(); }
-        if !l.is_empty() && (p[0] == b'.' || p[0] == l[0]) {
-            return match_here(&p[1..], &l[1..]);
-        }
-        if p[0] == b'[' {
-            if let Some(end) = p.iter().position(|&b| b == b']') {
-                if end > 0 {
-                    let class = &p[1..end];
-                    let neg = class.first() == Some(&b'^');
-                    let class = if neg { &class[1..] } else { class };
-                    let mut ok = false;
-                    let mut i = 0;
-                    while i < class.len() {
-                        if i + 2 < class.len() && class[i + 1] == b'-' {
-                            if !l.is_empty() && l[0] >= class[i] && l[0] <= class[i + 2] { ok = true; }
-                            i += 3;
-                        } else {
-                            if !l.is_empty() && l[0] == class[i] { ok = true; }
-                            i += 1;
-                        }
-                    }
-                    if neg { ok = !ok && !l.is_empty(); }
-                    if ok { return match_here(&p[end + 1..], &l[1..]); }
-                }
-            }
-        }
-        false
-    }
-    fn match_star(c: u8, p: &[u8], l: &[u8]) -> bool {
-        let mut i = 0;
-        loop {
-            if match_here(p, &l[i..]) { return true; }
-            if i < l.len() && (c == b'.' || c == l[i]) { i += 1; } else { break; }
-        }
-        false
-    }
-
-    let p = pat;
-    if p.first() == Some(&b'^') {
-        return match_here(&p[1..], line);
-    }
-    for i in 0..=line.len() {
-        if match_here(p, &line[i..]) { return true; }
     }
     false
 }
@@ -229,7 +315,7 @@ fn process<R: BufRead, W: Write>(mut reader: R, out: &mut W, opts: &Options, lin
             out.write_all(num.as_bytes())?;
             out.write_all(opts.sep.as_bytes())?;
             out.write_all(content)?;
-            *line_num += 1;
+            *line_num += opts.increment;
         } else {
             // GNU nl emits a blank number field, but no separator.
             out.write_all(empty_prefix.as_bytes())?;
@@ -248,7 +334,7 @@ fn main() -> ExitCode {
     };
     let stdout = io::stdout();
     let mut out = io::BufWriter::new(stdout.lock());
-    let mut line_num: usize = 1;
+    let mut line_num: usize = opts.start;
     let mut had_error = false;
 
     if opts.files.is_empty() {
