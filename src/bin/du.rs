@@ -74,22 +74,41 @@ fn walk(
 
     if meta.is_dir() {
         total += meta.blocks() * 512;
-        for entry in fs::read_dir(path)? {
-            let entry = entry?;
-            let child = entry.path();
-            let child_size = walk(
-                &child,
-                depth + 1,
-                max_depth,
-                all,
-                print_dirs,
-                seen,
-                printer,
-            )?;
-            total += child_size;
-            let within = max_depth.is_none_or(|d| depth + 1 <= d);
-            if all && within && print_dirs && !child.is_dir() {
-                printer.line(child_size, &child);
+        match fs::read_dir(path) {
+            Ok(entries) => {
+                for entry in entries {
+                    let entry = match entry {
+                        Ok(e) => e,
+                        Err(e) => {
+                            eprintln!("du: cannot read directory entry: {}", io_message(&e));
+                            continue;
+                        }
+                    };
+                    let child = entry.path();
+                    let child_size = match walk(
+                        &child,
+                        depth + 1,
+                        max_depth,
+                        all,
+                        print_dirs,
+                        seen,
+                        printer,
+                    ) {
+                        Ok(size) => size,
+                        Err(e) => {
+                            eprintln!("du: cannot access '{}': {}", child.display(), io_message(&e));
+                            continue;
+                        }
+                    };
+                    total += child_size;
+                    let within = max_depth.is_none_or(|d| depth + 1 <= d);
+                    if all && within && print_dirs && !child.is_dir() {
+                        printer.line(child_size, &child);
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("du: cannot read directory '{}': {}", path.display(), io_message(&e));
             }
         }
         if print_dirs && max_depth.is_none_or(|d| depth <= d) {
@@ -132,6 +151,12 @@ fn main() -> ExitCode {
             targets.push(arg);
         } else if s == "--" {
             only_operands = true;
+        } else if s == "--help" {
+            println!("Usage: du [OPTION]... [FILE]...\n  -a, --all\n  -s, --summarize\n  -h, --human-readable\n  -d, --max-depth=N\n  -x, --one-file-system\n      --help     display this help and exit\n      --version  output version information and exit");
+            return ExitCode::SUCCESS;
+        } else if s == "--version" {
+            println!("du (sfc coreutils) 0.1.0");
+            return ExitCode::SUCCESS;
         } else if s == "--all" {
             all = true;
         } else if s == "--summarize" {

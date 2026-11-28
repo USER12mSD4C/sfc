@@ -123,6 +123,13 @@ fn set_e_suppressed_in_function_in_condition() {
 }
 
 #[test]
+fn substring_negative_length() {
+    check("v=abcdef; echo ${v:2:-2}", "cd\n");
+    check("v=abcdef; echo ${v: -3:-1}", "de\n");
+    check("a=(a b c d); echo ${a[@]:1:-1}", "b c\n");
+}
+
+#[test]
 fn local_array_assignment() {
     check("f() { local -a a=(x y); echo ${a[1]}; }; f", "y\n");
 }
