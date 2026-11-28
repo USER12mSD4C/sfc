@@ -252,6 +252,8 @@ struct Palette {
     purple: &'static str,
     blue: &'static str,
     gray: &'static str,
+    /// Brighter gray for comments, kept distinct from dim operator/flag gray.
+    comment: &'static str,
     bracket: &'static str,
     reset: &'static str,
 }
@@ -266,6 +268,7 @@ impl Palette {
             purple: "",
             blue: "",
             gray: "",
+            comment: "",
             bracket: "",
             reset: "",
         }
@@ -280,6 +283,7 @@ impl Palette {
             purple: "\x1b[35m",
             blue: "\x1b[34m",
             gray: "\x1b[90m",
+            comment: "\x1b[37m",
             bracket: "\x1b[1;4;34m",
             reset: "\x1b[0m",
         }
@@ -294,6 +298,7 @@ impl Palette {
             purple: "\x1b[38;5;183m",
             blue: "\x1b[38;5;117m",
             gray: "\x1b[38;5;245m",
+            comment: "\x1b[38;5;250m",
             bracket: "\x1b[1;4;38;5;117m",
             reset: "\x1b[0m",
         }
@@ -308,6 +313,7 @@ impl Palette {
             purple: "\x1b[38;2;203;166;247m",
             blue: "\x1b[38;2;137;180;250m",
             gray: "\x1b[38;2;90;90;90m",
+            comment: "\x1b[38;2;160;160;160m",
             bracket: "\x1b[1;4;38;2;137;180;250m",
             reset: "\x1b[0m",
         }
@@ -721,7 +727,7 @@ fn paint_line(
     for (start, end, kind) in spans {
         let color = match kind {
             SpanKind::Plain => "",
-            SpanKind::Comment => palette.gray,
+            SpanKind::Comment => palette.comment,
             SpanKind::Command => palette.green_bold,
             SpanKind::BadCommand => palette.red_bold,
             SpanKind::Assignment => palette.blue,
@@ -1805,9 +1811,10 @@ mod tests {
     }
 
     #[test]
-    fn leading_comment_is_gray() {
+    fn leading_comment_is_bright_gray() {
         let p = Palette::truecolor();
-        assert_eq!(hl("  # note"), format!("  {}# note{}", p.gray, p.reset));
+        assert_eq!(hl("  # note"), format!("  {}# note{}", p.comment, p.reset));
+        assert_ne!(p.comment, p.gray);
     }
 
     #[test]
@@ -1830,11 +1837,11 @@ mod tests {
     }
 
     #[test]
-    fn inline_comment_is_gray_but_quoted_hash_is_plain() {
+    fn inline_comment_is_bright_gray_but_quoted_hash_is_plain() {
         let p = Palette::truecolor();
         let out = hl("echo \"# not\" # yes");
-        assert!(out.contains(&format!("{}# yes{}", p.gray, p.reset)));
-        assert!(!out.contains(&format!("{}# not", p.gray)));
+        assert!(out.contains(&format!("{}# yes{}", p.comment, p.reset)));
+        assert!(!out.contains(&format!("{}# not", p.comment)));
     }
 
     #[test]
