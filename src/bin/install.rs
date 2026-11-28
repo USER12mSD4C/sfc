@@ -1,6 +1,7 @@
 use std::env;
 use std::ffi::CString;
 use std::fs;
+use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -17,6 +18,8 @@ struct Options {
     backup: bool,
     backup_suffix: String,
     mode: u32,
+    owner: Option<u32>,
+    group: Option<u32>,
     target_dir: Option<PathBuf>,
     operands: Vec<PathBuf>,
 }
@@ -34,6 +37,8 @@ impl Default for Options {
             backup: false,
             backup_suffix: "~".to_string(),
             mode: 0o755,
+            owner: None,
+            group: None,
             target_dir: None,
             operands: Vec::new(),
         }
@@ -49,6 +54,62 @@ fn parse_mode(s: &str) -> Result<u32, String> {
         return Err(format!("invalid mode: '{}'", s));
     }
     Ok(m)
+}
+
+fn numeric_or_name(s: &str, user: bool) -> Result<u32, String> {
+    if let Ok(id) = s.parse::<u32>() {
+        return Ok(id);
+    }
+    let name = CString::new(s).map_err(|_| {
+        if user {
+            format!("invalid user: '{}'", s)
+        } else {
+            format!("invalid group: '{}'", s)
+        }
+    })?;
+    unsafe {
+        if user {
+            let entry = libc::getpwnam(name.as_ptr());
+            if !entry.is_null() {
+                return Ok((*entry).pw_uid);
+            }
+        } else {
+            let entry = libc::getgrnam(name.as_ptr());
+            if !entry.is_null() {
+                return Ok((*entry).gr_gid);
+            }
+        }
+    }
+    Err(if user {
+        format!("invalid user: '{}'", s)
+    } else {
+        format!("invalid group: '{}'", s)
+    })
+}
+
+fn primary_gid(uid: u32) -> Option<u32> {
+    unsafe {
+        let entry = libc::getpwuid(uid);
+        if entry.is_null() {
+            None
+        } else {
+            Some((*entry).pw_gid)
+        }
+    }
+}
+
+fn chown_path(path: &Path, opts: &Options) -> io::Result<()> {
+    let (owner, group) = match (opts.owner, opts.group) {
+        (None, None) => return Ok(()),
+        (owner, group) => (owner.unwrap_or(u32::MAX), group.unwrap_or(u32::MAX)),
+    };
+    let path = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))?;
+    if unsafe { libc::chown(path.as_ptr(), owner, group) } < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
 }
 
 fn make_parents(path: &Path) -> std::io::Result<()> {
@@ -149,6 +210,26 @@ fn parse_args() -> Result<Options, String> {
                 opts.mode = parse_mode(&v)?;
                 i += 1;
             }
+            "-o" | "--owner" => {
+                let v = args
+                    .get(i)
+                    .map(|a| a.to_string_lossy().into_owned())
+                    .ok_or("option requires an argument -- 'owner'")?;
+                let uid = numeric_or_name(&v, true)?;
+                opts.owner = Some(uid);
+                if opts.group.is_none() {
+                    opts.group = primary_gid(uid);
+                }
+                i += 1;
+            }
+            "-g" | "--group" => {
+                let v = args
+                    .get(i)
+                    .map(|a| a.to_string_lossy().into_owned())
+                    .ok_or("option requires an argument -- 'group'")?;
+                opts.group = Some(numeric_or_name(&v, false)?);
+                i += 1;
+            }
             "-t" | "--target-directory" => {
                 let v = args
                     .get(i)
@@ -178,6 +259,14 @@ fn parse_args() -> Result<Options, String> {
             _ => {
                 if let Some(v) = s.strip_prefix("--mode=") {
                     opts.mode = parse_mode(v)?;
+                } else if let Some(v) = s.strip_prefix("--owner=") {
+                    let uid = numeric_or_name(v, true)?;
+                    opts.owner = Some(uid);
+                    if opts.group.is_none() {
+                        opts.group = primary_gid(uid);
+                    }
+                } else if let Some(v) = s.strip_prefix("--group=") {
+                    opts.group = Some(numeric_or_name(v, false)?);
                 } else if let Some(v) = s.strip_prefix("--target-directory=") {
                     opts.target_dir = Some(PathBuf::from(v));
                 } else if let Some(v) = s.strip_prefix("--suffix=") {
@@ -190,6 +279,14 @@ fn parse_args() -> Result<Options, String> {
                     }
                 } else if s.len() > 2 && s.starts_with("-m") {
                     opts.mode = parse_mode(&s[2..])?;
+                } else if s.len() > 2 && s.starts_with("-o") {
+                    let uid = numeric_or_name(&s[2..], true)?;
+                    opts.owner = Some(uid);
+                    if opts.group.is_none() {
+                        opts.group = primary_gid(uid);
+                    }
+                } else if s.len() > 2 && s.starts_with("-g") {
+                    opts.group = Some(numeric_or_name(&s[2..], false)?);
                 } else if s.len() > 2 && s.starts_with("-t") {
                     opts.target_dir = Some(PathBuf::from(&s[2..]));
                 } else if s.len() > 2 && s.starts_with("-S") {
@@ -234,6 +331,16 @@ fn main() -> ExitCode {
                 }
             } else if opts.verbose {
                 println!("creating directory '{}'", path.display());
+            }
+            if path.is_dir() {
+                if let Err(e) = chown_path(path, &opts) {
+                    eprintln!(
+                        "install: cannot change ownership of '{}': {}",
+                        path.display(),
+                        e
+                    );
+                    had_error = true;
+                }
             }
         }
         return if had_error {
@@ -284,6 +391,7 @@ fn main() -> ExitCode {
             continue;
         }
         if let Err(e) = fs::copy(src, &dest)
+            .and_then(|_| chown_path(&dest, &opts))
             .and_then(|_| fs::set_permissions(&dest, fs::Permissions::from_mode(opts.mode)))
         {
             eprintln!(
@@ -304,13 +412,15 @@ fn main() -> ExitCode {
                 );
                 had_error = true;
             }
-            if let Ok(meta) = fs::metadata(src) {
-                let path = match CString::new(dest.as_os_str().as_bytes()) {
-                    Ok(p) => p,
-                    Err(_) => continue,
-                };
-                unsafe {
-                    libc::chown(path.as_ptr(), meta.uid(), meta.gid());
+            if opts.owner.is_none() && opts.group.is_none() {
+                if let Ok(meta) = fs::metadata(src) {
+                    let path = match CString::new(dest.as_os_str().as_bytes()) {
+                        Ok(p) => p,
+                        Err(_) => continue,
+                    };
+                    unsafe {
+                        libc::chown(path.as_ptr(), meta.uid(), meta.gid());
+                    }
                 }
             }
         }

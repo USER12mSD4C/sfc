@@ -14,6 +14,7 @@ Compare sorted files FILE1 and FILE2 line by line.\n\
       --nocheck-order       do not check that the input is correctly sorted\n\
       --output-delimiter=STRING  use STRING instead of TAB as column delimiter\n\
   -z, --zero-terminated     line delimiter is NUL, not newline\n\
+      --total                 print a total line at the end\n\
       --help     display this help and exit\n\
       --version  output version information and exit";
 
@@ -21,6 +22,7 @@ struct Options {
     suppress: [bool; 3],
     check_order: bool,
     zero_terminated: bool,
+    total: bool,
     output_delimiter: Option<Vec<u8>>,
     files: Vec<PathBuf>,
 }
@@ -30,6 +32,7 @@ fn parse_args() -> Result<Options, String> {
         suppress: [false; 3],
         check_order: true,
         zero_terminated: false,
+        total: false,
         output_delimiter: None,
         files: Vec::new(),
     };
@@ -45,6 +48,7 @@ fn parse_args() -> Result<Options, String> {
                 "--check-order" => { opts.check_order = true; continue; }
                 "--nocheck-order" => { opts.check_order = false; continue; }
                 "--zero-terminated" => { opts.zero_terminated = true; continue; }
+                "--total" => { opts.total = true; continue; }
                 "--suppress-column-1" => { opts.suppress[0] = true; continue; }
                 _ if arg.starts_with("--output-delimiter=") => {
                     opts.output_delimiter = Some(arg["--output-delimiter=".len()..].as_bytes().to_vec());
@@ -125,6 +129,7 @@ fn main() {
 
     let out = io::stdout();
     let mut out = io::BufWriter::new(out.lock());
+    let mut counts = [0usize; 3];
     let mut i = 0usize;
     let mut j = 0usize;
     while i < f1.len() && j < f2.len() {
@@ -134,6 +139,7 @@ fn main() {
             std::cmp::Ordering::Greater => (1, &f2[j]),
             std::cmp::Ordering::Equal => (2, &f1[i]),
         };
+        counts[column] += 1;
         emit(
             &mut out,
             column,
@@ -149,10 +155,25 @@ fn main() {
         }
     }
     for line in &f1[i..] {
+        counts[0] += 1;
         emit(&mut out, 0, line, &opts.suppress, delim, opts.output_delimiter.as_deref());
     }
     for line in &f2[j..] {
+        counts[1] += 1;
         emit(&mut out, 1, line, &opts.suppress, delim, opts.output_delimiter.as_deref());
+    }
+
+    if opts.total {
+        let sep: &[u8] = opts.output_delimiter.as_deref().unwrap_or(b"\t");
+        for (idx, count) in counts.iter().enumerate() {
+            if idx > 0 {
+                let _ = out.write_all(sep);
+            }
+            let _ = write!(out, "{}", count);
+        }
+        let _ = out.write_all(sep);
+        let _ = out.write_all(b"total");
+        let _ = out.write_all(&[delim]);
     }
 
     let _ = out.flush();

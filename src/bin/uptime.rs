@@ -1,3 +1,4 @@
+use std::env;
 use std::fs;
 use std::io;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -20,21 +21,17 @@ fn user_count() -> usize {
     }
 }
 
-fn current_time() -> String {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as libc::time_t;
+fn format_time(secs: libc::time_t, format: &[u8]) -> String {
     let mut tm = unsafe { std::mem::zeroed::<libc::tm>() };
     unsafe {
         libc::localtime_r(&secs, &mut tm);
     }
-    let mut buf = [0u8; 16];
+    let mut buf = [0u8; 32];
     let len = unsafe {
         libc::strftime(
             buf.as_mut_ptr() as *mut libc::c_char,
             buf.len(),
-            b"%H:%M:%S\0".as_ptr() as *const libc::c_char,
+            format.as_ptr() as *const libc::c_char,
             &tm,
         )
     };
@@ -45,7 +42,35 @@ fn current_time() -> String {
     }
 }
 
+fn current_time() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as libc::time_t;
+    format_time(secs, b"%H:%M:%S\0")
+}
+
+fn boot_time() -> io::Result<String> {
+    let stat = fs::read_to_string("/proc/stat")?;
+    let btime: libc::time_t = stat
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("btime ")
+                .and_then(|value| value.trim().parse().ok())
+        })
+        .unwrap_or(0);
+    Ok(format_time(btime, b"%Y-%m-%d %H:%M:%S\0"))
+}
+
 fn main() -> io::Result<()> {
+    let since = env::args()
+        .skip(1)
+        .any(|arg| arg == "-s" || arg == "--since");
+    if since {
+        println!("{}", boot_time()?);
+        return Ok(());
+    }
+
     let uptime_text = fs::read_to_string("/proc/uptime")?;
     let uptime_secs: u64 = uptime_text
         .split_whitespace()

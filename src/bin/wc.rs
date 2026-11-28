@@ -1,7 +1,9 @@
 // src/bin/wc.rs
 use std::env;
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Read, Write};
+use std::os::unix::ffi::OsStringExt;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -14,6 +16,7 @@ Print newline, word, and byte counts for each FILE, and a total line if more tha
   -l, --lines            print the newline counts\n\
   -L, --max-line-length  print the maximum display width\n\
   -w, --words            print the word counts\n\
+      --files0-from=F    read input files from the NUL-terminated list in F\n\
       --help     display this help and exit\n\
       --version  output version information and exit";
 
@@ -24,6 +27,7 @@ struct Options {
     words: bool,
     max_line_len: bool,
     files: Vec<PathBuf>,
+    files0_from: Option<PathBuf>,
 }
 
 fn parse_args() -> Result<Options, String> {
@@ -34,6 +38,7 @@ fn parse_args() -> Result<Options, String> {
         words: false,
         max_line_len: false,
         files: Vec::new(),
+        files0_from: None,
     };
     let mut args = env::args().skip(1);
     let mut end_of_opts = false;
@@ -51,8 +56,28 @@ fn parse_args() -> Result<Options, String> {
                 println!("{}", VERSION);
                 std::process::exit(0);
             }
+            if arg == "--files0-from" {
+                let value = args.next().ok_or("option requires an argument -- '--files0-from'")?;
+                opts.files0_from = Some(PathBuf::from(value));
+                continue;
+            }
+            if let Some(value) = arg.strip_prefix("--files0-from=") {
+                opts.files0_from = Some(PathBuf::from(value));
+                continue;
+            }
+            match arg.as_str() {
+                "--bytes" => opts.bytes = true,
+                "--chars" => opts.chars = true,
+                "--lines" => opts.lines = true,
+                "--words" => opts.words = true,
+                "--max-line-length" => opts.max_line_len = true,
+                _ if arg.starts_with("--") => {
+                    return Err(format!("unrecognized option '{}'", arg));
+                }
+                _ => {}
+            }
             if arg.starts_with("--") {
-                return Err(format!("unrecognized option '{}'", arg));
+                continue;
             }
             for c in arg.chars().skip(1) {
                 match c {
@@ -76,16 +101,57 @@ fn parse_args() -> Result<Options, String> {
     Ok(opts)
 }
 
-#[inline]
-fn count_chars_in_slice(slice: &[u8]) -> usize {
-    std::str::from_utf8(slice)
-        .map(|s| s.chars().count())
-        .unwrap_or_else(|_| {
-            slice
-                .iter()
-                .filter(|&&b| b < 128 || (b & 0xC0) != 0x80)
-                .count()
-        })
+/// GNU wc counts characters according to the locale: bytes in the C locale,
+/// Unicode scalar values when a UTF-8 locale is selected.  Only explicit
+/// `LC_ALL`/`LC_CTYPE` overrides are honored, so the default environment's
+/// `LANG` does not change the byte-oriented behavior expected by the C locale.
+fn uses_utf8_locale() -> bool {
+    for key in ["LC_ALL", "LC_CTYPE"] {
+        if let Ok(value) = env::var(key) {
+            if !value.is_empty() {
+                return value.to_ascii_lowercase().contains("utf");
+            }
+        }
+    }
+    false
+}
+
+/// Count characters in `slice`, carrying an incomplete multibyte sequence
+/// over to the next call via `pending`.  Invalid bytes count as one character
+/// each, just like GNU wc in a UTF-8 locale.
+fn count_chars_stream(slice: &[u8], pending: &mut Vec<u8>) -> usize {
+    let mut data = std::mem::take(pending);
+    data.extend_from_slice(slice);
+    let mut count = 0;
+    let mut pos = 0;
+    while pos < data.len() {
+        match std::str::from_utf8(&data[pos..]) {
+            Ok(text) => {
+                count += text.chars().count();
+                pos = data.len();
+            }
+            Err(error) => {
+                let valid = error.valid_up_to();
+                if valid > 0 {
+                    count += std::str::from_utf8(&data[pos..pos + valid])
+                        .map(|s| s.chars().count())
+                        .unwrap_or(valid);
+                    pos += valid;
+                }
+                match error.error_len() {
+                    Some(len) => {
+                        count += 1;
+                        pos += len;
+                    }
+                    None => {
+                        pending.extend_from_slice(&data[pos..]);
+                        return count;
+                    }
+                }
+            }
+        }
+    }
+    count
 }
 
 struct Stats {
@@ -107,6 +173,8 @@ fn process<R: Read>(mut reader: R, opts: &Options) -> io::Result<Stats> {
     let mut buf = [0u8; 128 * 1024];
     let mut in_word = false;
     let mut current_line_len = 0;
+    let mut pending = Vec::new();
+    let count_utf8 = opts.chars && uses_utf8_locale();
 
     loop {
         let n = reader.read(&mut buf)?;
@@ -117,7 +185,11 @@ fn process<R: Read>(mut reader: R, opts: &Options) -> io::Result<Stats> {
         stats.bytes += n;
 
         if opts.chars {
-            stats.chars += count_chars_in_slice(slice);
+            if count_utf8 {
+                stats.chars += count_chars_stream(slice, &mut pending);
+            } else {
+                stats.chars += n;
+            }
         }
 
         if opts.lines || opts.max_line_len || opts.words {
@@ -143,6 +215,9 @@ fn process<R: Read>(mut reader: R, opts: &Options) -> io::Result<Stats> {
                 }
             }
         }
+    }
+    if count_utf8 {
+        stats.chars += pending.len();
     }
     if opts.max_line_len && current_line_len > stats.max_line_len {
         stats.max_line_len = current_line_len;
@@ -201,13 +276,34 @@ fn print_stats<W: Write>(
 }
 
 fn main() -> ExitCode {
-    let opts = match parse_args() {
+    let mut opts = match parse_args() {
         Ok(o) => o,
         Err(e) => {
             eprintln!("wc: {}", e);
             return ExitCode::from(1);
         }
     };
+
+    if let Some(list_path) = opts.files0_from.take() {
+        let mut data = Vec::new();
+        let read_result = if list_path == PathBuf::from("-") {
+            io::stdin().lock().read_to_end(&mut data)
+        } else {
+            File::open(&list_path).and_then(|mut f| f.read_to_end(&mut data))
+        };
+        if let Err(e) = read_result {
+            eprintln!("wc: {}: {}", list_path.display(), e);
+            return ExitCode::from(1);
+        }
+        if !data.ends_with(&[0]) && !data.is_empty() {
+            data.push(0);
+        }
+        opts.files = data
+            .split(|&b| b == 0)
+            .filter(|part| !part.is_empty())
+            .map(|part| PathBuf::from(OsString::from_vec(part.to_vec())))
+            .collect();
+    }
 
     let stdout = io::stdout();
     let mut w = BufWriter::with_capacity(64 * 1024, stdout.lock());
