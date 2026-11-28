@@ -81,16 +81,47 @@ fn transform_parameter(value: &str, kind: char, name: &str, vars: &ShellVars) ->
         'a' => {
             let base = name.split('[').next().unwrap_or(name);
             let mut attrs = String::new();
+            if vars.arrays.contains_key(base) {
+                attrs.push('a');
+            }
+            if vars.assoc.contains_key(base) {
+                attrs.push('A');
+            }
             if vars.exported.contains_key(base) {
                 attrs.push('x');
             }
             if vars.has_attr(base, 'i') {
                 attrs.push('i');
             }
-            if vars.has_attr(base, 'r') {
+            if vars.has_attr(base, 'l') {
+                attrs.push('l');
+            }
+            if vars.has_attr(base, 'u') {
+                attrs.push('u');
+            }
+            if vars.namerefs.contains_key(base) {
+                attrs.push('n');
+            }
+            if vars.readonly.contains(base) {
                 attrs.push('r');
             }
             attrs
+        }
+        'k' => {
+            let base = name.split('[').next().unwrap_or(name);
+            if name.contains('[') {
+                if vars.assoc.contains_key(base) {
+                    String::new()
+                } else {
+                    shell_quote_value(value)
+                }
+            } else if vars.assoc.contains_key(base) {
+                String::new()
+            } else if vars.arrays.contains_key(base) {
+                shell_quote_value(value)
+            } else {
+                String::new()
+            }
         }
         _ => value.to_string(),
     }

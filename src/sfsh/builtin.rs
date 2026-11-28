@@ -1,5 +1,5 @@
 use crate::sfsh::ast::Command as AstCommand;
-use crate::sfsh::exec::{execute_script, ExecResult};
+use crate::sfsh::exec::{execute_command, execute_script, ExecResult};
 use crate::sfsh::job::JobTable;
 use crate::sfsh::vars::ShellVars;
 use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
@@ -106,7 +106,9 @@ pub fn run_builtin(
         "getopt" => Some(ExecResult::Value(builtin_getopt(args))),
         "declare" | "typeset" => Some(ExecResult::Value(builtin_declare(args, vars))),
         "shopt" => Some(ExecResult::Value(builtin_shopt(args, vars))),
-        "mapfile" | "readarray" => Some(ExecResult::Value(builtin_mapfile(args, vars))),
+        "mapfile" | "readarray" => Some(ExecResult::Value(builtin_mapfile(
+            args, vars, aliases, funcs, jobs, shell_pgid,
+        ))),
         "time" => Some(ExecResult::Value(builtin_time(
             args, vars, aliases, funcs, jobs, shell_pgid,
         ))),
@@ -167,12 +169,16 @@ fn builtin_exit(args: &[String]) -> ExecResult {
 }
 
 fn builtin_export(args: &[String], vars: &mut ShellVars) -> i32 {
-    if args.len() == 1 {
+    if args.len() == 1 || args.iter().any(|a| a == "-p") {
         let mut keys: Vec<&String> = vars.exported.keys().collect();
         keys.sort();
         for k in keys {
             if let Some(v) = vars.exported.get(k) {
-                println!("export {}={}", k, shell_quote(v));
+                if args.len() == 1 {
+                    println!("export {}={}", k, shell_quote(v));
+                } else {
+                    println!("declare -x {}={}", k, declare_quote(v));
+                }
             }
         }
         return 0;
@@ -379,6 +385,42 @@ fn builtin_exec(args: &[String]) -> i32 {
     1
 }
 
+/// Map a `set -o` option name to its single-letter flag.
+pub(crate) fn set_option_char(name: &str) -> Option<char> {
+    let opts = [
+        ("allexport", 'a'),
+        ("braceexpand", 'B'),
+        ("emacs", 'E'),
+        ("errexit", 'e'),
+        ("errtrace", 'E'),
+        ("functrace", 'T'),
+        ("hashall", 'h'),
+        ("histexpand", 'H'),
+        ("history", 'H'),
+        ("ignoreeof", 'i'),
+        ("interactive-comments", 'I'),
+        ("keyword", 'k'),
+        ("monitor", 'm'),
+        ("noclobber", 'C'),
+        ("noexec", 'n'),
+        ("noglob", 'f'),
+        ("nolog", 'N'),
+        ("notify", 'b'),
+        ("nounset", 'u'),
+        ("onecmd", 't'),
+        ("physical", 'P'),
+        ("pipefail", 'p'),
+        ("posix", 'o'),
+        ("privileged", 'p'),
+        ("verbose", 'v'),
+        ("vi", 'V'),
+        ("xtrace", 'x'),
+    ];
+    opts.iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, c)| *c)
+}
+
 fn builtin_set(args: &[String], vars: &mut ShellVars) -> i32 {
     if args.len() == 2 && args[1] == "-o" {
         let opts = [
@@ -412,7 +454,7 @@ fn builtin_set(args: &[String], vars: &mut ShellVars) -> i32 {
         ];
         for (name, c) in opts {
             let on = vars.opts.get(&c).copied().unwrap_or(false);
-            println!("{}\t{}", name, if on { "on" } else { "off" });
+            println!("{:<15}\t{}", name, if on { "on" } else { "off" });
         }
         return 0;
     }
@@ -675,13 +717,22 @@ fn builtin_read(args: &[String], vars: &mut ShellVars) -> i32 {
     0
 }
 
-fn builtin_mapfile(args: &[String], vars: &mut ShellVars) -> i32 {
+fn builtin_mapfile(
+    args: &[String],
+    vars: &mut ShellVars,
+    aliases: &mut HashMap<String, String>,
+    funcs: &mut HashMap<String, AstCommand>,
+    jobs: &mut JobTable,
+    shell_pgid: i32,
+) -> i32 {
     let mut strip_trailing_delim = false;
     let mut delim = b'\n';
     let mut max: Option<usize> = None;
     let mut origin = 0usize;
     let mut skip = 0usize;
     let mut name = "MAPFILE".to_string();
+    let mut callback: Option<String> = None;
+    let mut quantum = 1usize;
     let mut i = 1usize;
 
     while i < args.len() {
@@ -698,7 +749,7 @@ fn builtin_mapfile(args: &[String], vars: &mut ShellVars) -> i32 {
             while let Some(c) = chars.next() {
                 match c {
                     't' => strip_trailing_delim = true,
-                    'd' | 'n' | 'O' | 's' | 'u' => {
+                    'd' | 'n' | 'O' | 's' | 'u' | 'C' | 'c' => {
                         let rest: String = chars.collect();
                         let value = if rest.is_empty() {
                             i += 1;
@@ -715,6 +766,8 @@ fn builtin_mapfile(args: &[String], vars: &mut ShellVars) -> i32 {
                             'n' => max = value.parse().ok(),
                             'O' => origin = value.parse().unwrap_or(0),
                             's' => skip = value.parse().unwrap_or(0),
+                            'C' => callback = Some(value),
+                            'c' => quantum = value.parse().unwrap_or(1).max(1),
                             _ => {}
                         }
                         break;
@@ -764,6 +817,27 @@ fn builtin_mapfile(args: &[String], vars: &mut ShellVars) -> i32 {
     drop(lock);
 
     for (offset, line) in lines.into_iter().enumerate() {
+        if let Some(ref cb) = callback {
+            // With a callback bash invokes the function instead of storing
+            // lines in the array.
+            if offset % quantum == 0 {
+                if let Some(func) = funcs.get(cb).cloned() {
+                    let old_pos = vars.positional.clone();
+                    vars.push_local();
+                    vars.func_depth += 1;
+                    vars.func_names.push(cb.clone());
+                    vars.set_positional(vec![(origin + offset).to_string(), line.clone()]);
+                    let _ = execute_command(
+                        &func, vars, aliases, funcs, jobs, shell_pgid, false, None,
+                    );
+                    vars.func_depth -= 1;
+                    vars.func_names.pop();
+                    vars.set_positional(old_pos);
+                    vars.pop_local();
+                }
+            }
+            continue;
+        }
         vars.set_array_elem(&name, origin + offset, &line);
     }
     if name != "MAPFILE" {
@@ -2680,13 +2754,17 @@ fn builtin_command(
 }
 
 fn builtin_readonly(args: &[String], vars: &mut ShellVars) -> i32 {
-    if args.len() == 1 {
+    if args.len() == 1 || args.iter().any(|a| a == "-p") {
         let mut names: Vec<&String> = vars.readonly.iter().collect();
         names.sort();
 
         for name in names {
             let val = vars.get(name).unwrap_or_default();
-            println!("readonly {}={}", name, shell_quote(&val));
+            if args.len() == 1 {
+                println!("readonly {}={}", name, shell_quote(&val));
+            } else {
+                println!("declare -r {}={}", name, declare_quote(&val));
+            }
         }
 
         return 0;
@@ -2776,16 +2854,28 @@ fn builtin_hash(args: &[String]) -> i32 {
 }
 
 fn builtin_caller(args: &[String], vars: &ShellVars) -> i32 {
-    let frame: usize = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
     if vars.func_depth == 0 {
         return 1;
     }
-    if frame < vars.func_depth {
-        println!("1 NULL");
-        0
-    } else {
-        1
+    if args.len() < 2 {
+        // Without an explicit frame bash reports the top-level frame as
+        // `1 NULL` and nested frames as `1 <source>`.
+        if vars.func_depth == 1 {
+            println!("1 NULL");
+        } else {
+            println!("1 {}", vars.argv0);
+        }
+        return 0;
     }
+    let frame: usize = args[1].parse().unwrap_or(0);
+    // `caller N` reports the caller of the Nth enclosing function. Top-level
+    // frames are not functions and produce no output (and status 1), like bash.
+    if vars.func_depth < 2 || frame >= vars.func_depth - 1 {
+        return 1;
+    }
+    let name = &vars.func_names[vars.func_depth - 2 - frame];
+    println!("1 {} {}", name, vars.argv0);
+    0
 }
 
 fn builtin_ulimit(args: &[String]) -> i32 {
@@ -2799,12 +2889,38 @@ fn builtin_ulimit(args: &[String]) -> i32 {
             "-H" => hard = true,
             "-S" => soft = true,
             "-a" => {
-                unsafe {
-                    let mut lim: libc::rlimit = std::mem::zeroed();
-                    if libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) == 0 {
-                        println!("open files                      (-n) {}", lim.rlim_cur);
+                fn rlim(resource: libc::__rlimit_resource_t, use_hard: bool) -> String {
+                    let mut lim: libc::rlimit = unsafe { std::mem::zeroed() };
+                    if unsafe { libc::getrlimit(resource, &mut lim) } != 0 {
+                        return "0".to_string();
+                    }
+                    let value = if use_hard { lim.rlim_max } else { lim.rlim_cur };
+                    if value == libc::RLIM_INFINITY {
+                        "unlimited".to_string()
+                    } else {
+                        value.to_string()
                     }
                 }
+                println!(
+                    "real-time non-blocking time  (microseconds, -R) {}",
+                    rlim(libc::RLIMIT_RTTIME, hard)
+                );
+                println!("core file size              (blocks, -c) {}", rlim(libc::RLIMIT_CORE, hard));
+                println!("data seg size               (kbytes, -d) {}", rlim(libc::RLIMIT_DATA, hard));
+                println!("scheduling priority                 (-e) {}", rlim(libc::RLIMIT_NICE, hard));
+                println!("file size                   (blocks, -f) {}", rlim(libc::RLIMIT_FSIZE, hard));
+                println!("pending signals                     (-i) {}", rlim(libc::RLIMIT_SIGPENDING, hard));
+                println!("max locked memory           (kbytes, -l) {}", rlim(libc::RLIMIT_MEMLOCK, hard));
+                println!("max memory size             (kbytes, -m) {}", rlim(libc::RLIMIT_RSS, hard));
+                println!("open files                          (-n) {}", rlim(libc::RLIMIT_NOFILE, hard));
+                println!("pipe size                (512 bytes, -p) {}", "8");
+                println!("POSIX message queues         (bytes, -q) {}", rlim(libc::RLIMIT_MSGQUEUE, hard));
+                println!("real-time priority                  (-r) {}", rlim(libc::RLIMIT_RTPRIO, hard));
+                println!("stack size                  (kbytes, -s) {}", rlim(libc::RLIMIT_STACK, hard));
+                println!("cpu time                   (seconds, -t) {}", rlim(libc::RLIMIT_CPU, hard));
+                println!("max user processes                  (-u) {}", rlim(libc::RLIMIT_NPROC, hard));
+                println!("virtual memory              (kbytes, -v) {}", rlim(libc::RLIMIT_AS, hard));
+                println!("file locks                          (-x) {}", rlim(libc::RLIMIT_LOCKS, hard));
                 return 0;
             }
             "-n" => resource = libc::RLIMIT_NOFILE,
@@ -2901,6 +3017,9 @@ fn declare_repr(name: &str, vars: &ShellVars) -> String {
     if vars.arrays.contains_key(name) {
         attrs.push('a');
     }
+    if vars.assoc.contains_key(name) {
+        attrs.push('A');
+    }
     if vars.has_attr(name, 'i') {
         attrs.push('i');
     }
@@ -2933,7 +3052,11 @@ fn declare_repr(name: &str, vars: &ShellVars) -> String {
         declare_quote(&vars.get(name).unwrap_or_default())
     };
 
-    format!("declare -{} {}={}", attrs, name, value)
+    if attrs.is_empty() {
+        format!("declare -- {}={}", name, value)
+    } else {
+        format!("declare -{} {}={}", attrs, name, value)
+    }
 }
 
 fn builtin_declare(args: &[String], vars: &mut ShellVars) -> i32 {
@@ -3099,14 +3222,13 @@ fn builtin_let(args: &[String], vars: &mut ShellVars) -> i32 {
     if args.len() < 2 {
         return 1;
     }
-    let expr = args[1..].join(" ");
-    let val = crate::sfsh::expand::eval_arith(&expr, vars);
-    let n: i64 = val.parse().unwrap_or(0);
-    if n != 0 {
-        0
-    } else {
-        1
+    let mut result = 1;
+    for expr in &args[1..] {
+        let val = crate::sfsh::expand::eval_arith(expr, vars);
+        let n: i64 = val.parse().unwrap_or(0);
+        result = if n != 0 { 0 } else { 1 };
     }
+    result
 }
 
 fn builtin_getopt(args: &[String]) -> i32 {
@@ -3576,11 +3698,7 @@ fn builtin_kill(args: &[String], jobs: &mut JobTable) -> i32 {
         }
 
         if arg == "-L" || arg == "--table" {
-            for n in 1..=31 {
-                if let Some(name) = signal_name(n) {
-                    println!("{:2}) SIG{}", n, name);
-                }
-            }
+            print_signal_table();
             return 0;
         }
 
@@ -3683,19 +3801,7 @@ fn builtin_kill(args: &[String], jobs: &mut JobTable) -> i32 {
         let targets = &args[i..];
 
         if targets.is_empty() {
-            let mut line = String::new();
-
-            for n in 1..=31 {
-                if let Some(name) = signal_name(n) {
-                    if !line.is_empty() {
-                        line.push(' ');
-                    }
-
-                    line.push_str(name);
-                }
-            }
-
-            println!("{}", line);
+            print_signal_table();
             return 0;
         }
 
@@ -3794,6 +3900,28 @@ fn parse_signal_spec(s: &str) -> Option<i32> {
     let name = upper.strip_prefix("SIG").unwrap_or(&upper);
 
     signal_number(name)
+}
+
+fn print_signal_table() {
+    let mut line = String::new();
+    let mut count = 0;
+    for n in 1..=31 {
+        if let Some(name) = signal_name(n) {
+            if count == 5 {
+                println!("{}", line);
+                line.clear();
+                count = 0;
+            }
+            if count > 0 {
+                line.push('\t');
+            }
+            line.push_str(&format!("{:2}) SIG{}", n, name));
+            count += 1;
+        }
+    }
+    if !line.is_empty() {
+        println!("{}", line);
+    }
 }
 
 fn signal_name(n: i32) -> Option<&'static str> {

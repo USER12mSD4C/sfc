@@ -1874,6 +1874,12 @@ fn eval_cond(
                 let name = crate::sfsh::parser::word_str(word);
                 return vars.get(&name).is_some();
             }
+            if op == "-o" {
+                let name = crate::sfsh::parser::word_str(word);
+                return crate::sfsh::builtin::set_option_char(&name)
+                    .and_then(|c| vars.opts.get(&c).copied())
+                    .unwrap_or(false);
+            }
             let val = expand_assignment(word, vars, aliases, funcs);
             eval_cond_unary(op, &val)
         }
