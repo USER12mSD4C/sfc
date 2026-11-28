@@ -20,6 +20,7 @@ enum Pred {
     Time(char, i8, i64),
     Newer(PathBuf),
     NewerMt(i64, u32),
+    SameFile(u64, u64),
     Inum(i8, i64),
     Perm(u32, u8),
     Empty,
@@ -69,6 +70,7 @@ struct Options {
 
 struct Ctx<'a> {
     path: PathBuf,
+    root: PathBuf,
     depth: i32,
     prune: bool,
     quit: bool,
@@ -297,6 +299,11 @@ impl ExprParser {
                 let v = self.need_arg(&flag);
                 let (secs, nanos) = parse_date(&v).unwrap_or_else(|| usage(&format!("invalid date '{v}' to '{flag}'")));
                 Pred::NewerMt(secs, nanos)
+            }
+            "-samefile" => {
+                let name = self.need_arg(&flag);
+                let m = fs::symlink_metadata(&name).unwrap_or_else(|e| usage(&format!("{name}: {e}")));
+                Pred::SameFile(m.dev(), m.ino())
             }
             "-inum" => {
                 let (s, n) = self.need_number(&flag);
@@ -925,6 +932,10 @@ fn eval_pred(p: &Pred, ctx: &mut Ctx) -> bool {
             },
             None => false,
         },
+        Pred::SameFile(dev, ino) => meta
+            .as_ref()
+            .map(|m| m.dev() == *dev && m.ino() == *ino)
+            .unwrap_or(false),
         Pred::Inum(sign, n) => meta.as_ref().map(|m| cmp_signed(m.ino() as i64, *sign, *n)).unwrap_or(false),
         Pred::Perm(mode, how) => match &meta {
             Some(m) => {
@@ -976,7 +987,7 @@ fn eval_pred(p: &Pred, ctx: &mut Ctx) -> bool {
             true
         }
         Pred::Printf(fmt) => {
-            let text = format_printf(fmt, &ctx.path, meta.as_ref());
+            let text = format_printf(fmt, &ctx.path, &ctx.root, meta.as_ref());
             let _ = ctx.out.write_all(text.as_bytes());
             true
         }
@@ -1024,8 +1035,13 @@ fn passwd_id(file: &str, name: &str) -> Option<u32> {
     None
 }
 
-fn format_printf(fmt: &str, path: &Path, meta: Option<&fs::Metadata>) -> String {
+fn format_printf(fmt: &str, path: &Path, root: &Path, meta: Option<&fs::Metadata>) -> String {
     let text = path.to_string_lossy();
+    let rel = path
+        .strip_prefix(root)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .into_owned();
     let name = path
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
@@ -1061,6 +1077,7 @@ fn format_printf(fmt: &str, path: &Path, meta: Option<&fs::Metadata>) -> String 
         }
         let Some(spec) = chars.next() else { break };
         let val = match spec {
+            'P' => rel.clone(),
             'p' => text.to_string(),
             'f' => name.clone(),
             'h' => parent.clone(),
@@ -1167,12 +1184,14 @@ fn main() {
     let mut out = io::BufWriter::new(stdout.lock());
     let mut ctx = Ctx {
         path: PathBuf::new(),
+        root: PathBuf::new(),
         depth: 0,
         prune: false,
         quit: false,
         out: &mut out,
     };
     for path in &opts.paths {
+        ctx.root = path.clone();
         visit(path, 0, &opts, &mut ctx);
         if ctx.quit {
             break;

@@ -329,3 +329,109 @@ fn find_inode_and_recent_time_predicates() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn sed_multi_file_stream_and_compound_scripts() {
+    use std::path::Path;
+
+    let dir = tmp("sed-stream");
+    fs::write(
+        dir.join("a"),
+        "alpha 1\nalpha 2\nbeta 3\nalpha 4\n",
+    )
+    .unwrap();
+    fs::write(dir.join("b"), "one\ntwo\nthree\n").unwrap();
+    let a = Path::new("a");
+    let b = Path::new("b");
+    let in_dir: Option<&Path> = Some(dir.as_path());
+
+    assert_eq!(
+        out(&run("sed", &["-n", "=", a.to_str().unwrap(), b.to_str().unwrap()], b"", in_dir)),
+        "1\n2\n3\n4\n5\n6\n7\n"
+    );
+    assert_eq!(
+        out(&run(
+            "sed",
+            &["-n", "1,2p", a.to_str().unwrap(), b.to_str().unwrap()],
+            b"",
+            in_dir
+        )),
+        "alpha 1\nalpha 2\n"
+    );
+    assert_eq!(
+        out(&run(
+            "sed",
+            &["-n", "$=", a.to_str().unwrap(), b.to_str().unwrap()],
+            b"",
+            in_dir
+        )),
+        "7\n"
+    );
+    assert_eq!(
+        out(&run(
+            "sed",
+            &["-s", "-n", "=", a.to_str().unwrap(), b.to_str().unwrap()],
+            b"",
+            in_dir
+        )),
+        "1\n2\n3\n4\n1\n2\n3\n"
+    );
+    assert_eq!(
+        out(&run("sed", &["s/a/X/;s/1/Y/", "a"], b"", in_dir)),
+        "Xlpha Y\nXlpha 2\nbetX 3\nXlpha 4\n"
+    );
+    assert_eq!(
+        out(&run("sed", &["-n", "/alpha/{=;p}", "a"], b"", in_dir)),
+        "1\nalpha 1\n2\nalpha 2\n4\nalpha 4\n"
+    );
+    assert_eq!(
+        out(&run("sed", &["y/abc/xyz/;s/x/Q/", "a"], b"", in_dir)),
+        "Qlphx 1\nQlphx 2\nyetQ 3\nQlphx 4\n"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn awk_printf_zero_padding_and_match_operators() {
+    assert_eq!(
+        out(&run("awk", &["BEGIN{print sprintf(\"%05.2f\", 3.1)}"], b"", None)),
+        "03.10\n"
+    );
+    assert_eq!(
+        out(&run(
+            "awk",
+            &["BEGIN{print (\"a\" ~ /a/), (\"b\" !~ /a/)}"],
+            b"",
+            None
+        )),
+        "1 1\n"
+    );
+    assert_eq!(
+        out(&run("awk", &["BEGIN{print sprintf(\"%08.3e\", 3.1)}"], b"", None)),
+        "3.100e+00\n"
+    );
+}
+
+#[test]
+fn find_printf_directives_and_samefile() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tmp("find-printf");
+    fs::write(dir.join("a"), "abc\n").unwrap();
+    let mode = format!("{:o}", fs::metadata(dir.join("a")).unwrap().permissions().mode() & 0o777);
+
+    let formatted = run(
+        "find",
+        &[".", "-maxdepth", "1", "-printf", "%P|%p|%f|%h|%y|%s|%m\n"],
+        b"",
+        Some(&dir),
+    );
+    let lines = sorted(&String::from_utf8_lossy(&formatted.stdout));
+    assert!(lines.contains(&format!("a|./a|a|.|f|4|{mode}")));
+
+    let same = run("find", &[".", "-samefile", "a", "-print"], b"", Some(&dir));
+    assert_eq!(sorted(&String::from_utf8_lossy(&same.stdout)), vec!["./a"]);
+
+    let _ = fs::remove_dir_all(&dir);
+}

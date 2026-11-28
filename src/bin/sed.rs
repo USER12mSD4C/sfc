@@ -11,6 +11,8 @@ const HELP: &str = "Usage: sed [OPTION]... {script} [input-file]...\n\
   -f file, --file=file      add script file contents to the commands\n\
   -i[SUFFIX], --in-place[=SUFFIX]\n\
                             edit files in place\n\
+  -s, --separate            consider files as separate rather than as a single\n\
+                            continuous long stream\n\
   -E, -r, --regexp-extended use extended regular expressions\n\
   -z, --null-data           separate lines by NUL bytes\n\
       --help                display this help and exit\n\
@@ -43,6 +45,8 @@ enum Command {
         global: bool,
         print: bool,
         nth: usize,
+        /// An empty pattern `//` reuses the most recent regular expression.
+        reuse_last: bool,
     },
     Delete,
     /// `D`: delete the first line of the pattern space and restart the script.
@@ -66,6 +70,9 @@ enum Command {
     Branch(Option<String>),
     BranchIf(Option<String>),
     Label(String),
+    /// Start of a `{ ... }` group; the payload is the index of its `}`.
+    GroupStart(usize),
+    GroupEnd,
 }
 
 fn make_instruction(range: Range, negated: bool, cmd: Command) -> Instruction {
@@ -87,6 +94,7 @@ struct Options {
     scripts: Vec<String>,
     script_files: Vec<PathBuf>,
     inplace: Option<Option<String>>,
+    separate: bool,
     extended: bool,
     null_data: bool,
     files: Vec<PathBuf>,
@@ -108,6 +116,7 @@ fn parse_args() -> Options {
         scripts: Vec::new(),
         script_files: Vec::new(),
         inplace: None,
+        separate: false,
         extended: false,
         null_data: false,
         files: Vec::new(),
@@ -149,6 +158,7 @@ fn parse_args() -> Options {
             }
             "-E" | "-r" | "--regexp-extended" => o.extended = true,
             "-z" | "--null-data" => o.null_data = true,
+            "-s" | "--separate" => o.separate = true,
             "-i" | "--in-place" => o.inplace = Some(None),
             "--in-place=SUFFIX" => o.inplace = Some(Some(a[17..].to_string())),
             _ if a.starts_with("--expression=") => o.scripts.push(a[13..].to_string()),
@@ -161,6 +171,7 @@ fn parse_args() -> Options {
                         'n' => o.quiet = true,
                         'E' | 'r' => o.extended = true,
                         'z' => o.null_data = true,
+                        's' => o.separate = true,
                         'i' => {
                             let rest: String = chars.collect();
                             o.inplace = Some(if rest.is_empty() { None } else { Some(rest) });
@@ -257,6 +268,64 @@ fn unescape_text(s: &str) -> String {
     out
 }
 
+/// Skip one address starting at `i`, returning the position just past it.
+/// If there is no address at `i`, `i` itself is returned.
+fn skip_address(bytes: &[u8], mut i: usize) -> Option<usize> {
+    match *bytes.get(i)? {
+        b'/' => {
+            let end = find_delim(bytes, i + 1, b'/')?;
+            Some(end + 1)
+        }
+        b'$' => Some(i + 1),
+        b'+' | b'~' => {
+            i += 1;
+            while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+                i += 1;
+            }
+            Some(i)
+        }
+        b'0'..=b'9' => {
+            while bytes.get(i).is_some_and(|b| b.is_ascii_digit() || *b == b'~') {
+                i += 1;
+            }
+            Some(i)
+        }
+        _ => Some(i),
+    }
+}
+
+/// Find the command letter of a command token, skipping addresses and
+/// negations. This lets the splitter distinguish an address regex from the
+/// delimiters of `s` and `y` commands.
+fn leading_command(token: &[u8]) -> Option<u8> {
+    let mut i = 0;
+    while matches!(token.get(i), Some(b'!' | b' ' | b'\t')) {
+        i += 1;
+    }
+    i = skip_address(token, i)?;
+    if token.get(i) == Some(&b',') {
+        i = skip_address(token, i + 1)?;
+    }
+    while matches!(token.get(i), Some(b'!' | b' ' | b'\t')) {
+        i += 1;
+    }
+    let c = *token.get(i)?;
+    (!c.is_ascii_digit() && c != b'/' && c != b'$').then_some(c)
+}
+
+/// Skip `fields` closing delimiters of a delimited construct, starting at
+/// its opening delimiter. Returns the position just past the last one.
+fn skip_fields(script: &[u8], from: usize, delim: u8, fields: usize) -> usize {
+    let mut pos = from;
+    for _ in 0..fields {
+        match find_delim(script, pos + 1, delim) {
+            Some(end) => pos = end,
+            None => return script.len(),
+        }
+    }
+    pos + 1
+}
+
 fn split_script(script: &str) -> Vec<String> {
     let bytes = script.as_bytes();
     let mut out = Vec::new();
@@ -265,23 +334,43 @@ fn split_script(script: &str) -> Vec<String> {
     while i < bytes.len() {
         match bytes[i] {
             b'\\' => i += 2,
-            b'\n' | b';' => {
-                let part = &script[start..i];
+            b'{' => {
+                // `{` terminates the command carrying the group's address;
+                // include it in that token.
+                let part = &script[start..=i];
                 if !part.trim().is_empty() {
                     out.push(part.trim().to_string());
                 }
                 start = i + 1;
                 i += 1;
             }
-            b'/' => {
-                // Skip over /regex/ so semicolons inside are not separators.
-                if let Some(end) = find_delim(bytes, i + 1, b'/') {
-                    i = end + 1;
+            b'\n' | b';' | b'}' => {
+                let part = &script[start..i];
+                if !part.trim().is_empty() {
+                    out.push(part.trim().to_string());
+                }
+                if bytes[i] == b'}' {
+                    out.push("}".to_string());
+                }
+                start = i + 1;
+                i += 1;
+            }
+            _ => {
+                let fields = match leading_command(&bytes[start..i]) {
+                    // `s/pat/repl/flags` and `y/src/dst/` each have two
+                    // more delimiters after the opening one.
+                    Some(b's') | Some(b'y') => 2,
+                    // A regex address (including the second half of a
+                    // range) has one closing delimiter.
+                    None if bytes[i] == b'/' => 1,
+                    _ => 0,
+                };
+                if fields > 0 {
+                    i = skip_fields(bytes, i, bytes[i], fields);
                 } else {
                     i += 1;
                 }
             }
-            _ => i += 1,
         }
     }
     let part = &script[start..];
@@ -496,6 +585,7 @@ fn parse_instruction(raw: &str, mode: Mode) -> Result<Instruction, String> {
                 global,
                 print,
                 nth,
+                reuse_last: pat.is_empty(),
             }
         }
         b'd' => Command::Delete,
@@ -536,6 +626,8 @@ fn parse_instruction(raw: &str, mode: Mode) -> Result<Instruction, String> {
         b'b' => Command::Branch(if rest.trim().is_empty() { None } else { Some(rest.trim().to_string()) }),
         b't' => Command::BranchIf(if rest.trim().is_empty() { None } else { Some(rest.trim().to_string()) }),
         b':' => Command::Label(rest.trim().to_string()),
+        b'{' if rest.trim().is_empty() => Command::GroupStart(0),
+        b'}' if rest.trim().is_empty() => Command::GroupEnd,
         _ => return Err(format!("unknown command: '{first}'")),
     };
     Ok(make_instruction(
@@ -546,14 +638,41 @@ fn parse_instruction(raw: &str, mode: Mode) -> Result<Instruction, String> {
 }
 
 fn parse_script(script: &str, mode: Mode) -> Result<Vec<Instruction>, String> {
-    let mut out = Vec::new();
+    let mut out: Vec<Instruction> = Vec::new();
+    let mut groups: Vec<usize> = Vec::new();
     for part in split_script(script) {
         if part.is_empty() {
             continue;
         }
-        out.push(parse_instruction(&part, mode)?);
+        let mut inst = parse_instruction(&part, mode)?;
+        match &mut inst.cmd {
+            Command::GroupStart(_) => groups.push(out.len()),
+            Command::GroupEnd => {
+                let Some(open) = groups.pop() else {
+                    return Err("unexpected '}'".to_string());
+                };
+                let end = out.len();
+                if let Command::GroupStart(target) = &mut out[open].cmd {
+                    *target = end;
+                }
+            }
+            _ => {}
+        }
+        out.push(inst);
+    }
+    if !groups.is_empty() {
+        return Err("unmatched '{'".to_string());
     }
     Ok(out)
+}
+
+/// Range and negation state must be reset when input files are treated as
+/// separate streams.
+fn reset_address_state(instructions: &mut [Instruction]) {
+    for inst in instructions {
+        inst.active = false;
+        inst.range_start_line = None;
+    }
 }
 
 fn address_matches(addr: &Address, line: usize, text: &str, last: usize) -> bool {
@@ -593,6 +712,8 @@ struct SedState {
     pattern: String,
     hold: String,
     line: usize,
+    /// Most recent regular expression, used by an empty `s//` pattern.
+    last_re: Option<Regex>,
     substituted: bool,
     quit: bool,
     auto_print: bool,
@@ -604,6 +725,7 @@ struct SedState {
 fn run_script(
     instructions: &mut [Instruction],
     lines: &[String],
+    last: usize,
     idx: &mut usize,
     delim: u8,
     quiet: bool,
@@ -616,21 +738,21 @@ fn run_script(
         let inst = &mut instructions[pc];
         let addr_hit = match (&inst.range.start, &inst.range.end) {
             (None, _) => true,
-            (Some(start), None) => address_matches(start, state.line, &state.pattern, lines.len()),
+            (Some(start), None) => address_matches(start, state.line, &state.pattern, last),
             (Some(start), Some(end)) => {
                 if inst.active {
-                    if range_end_matches(end, state.line, &state.pattern, lines.len(), inst.range_start_line) {
+                    if range_end_matches(end, state.line, &state.pattern, last, inst.range_start_line) {
                         inst.active = false;
                         inst.range_start_line = None;
                     }
                     true
-                } else if address_matches(start, state.line, &state.pattern, lines.len()) {
+                } else if address_matches(start, state.line, &state.pattern, last) {
                     inst.range_start_line = Some(state.line);
                     let end_hit = range_end_matches(
                         end,
                         state.line,
                         &state.pattern,
-                        lines.len(),
+                        last,
                         inst.range_start_line,
                     );
                     if end_hit {
@@ -648,9 +770,22 @@ fn run_script(
             }
         };
         let run = if inst.negated { !addr_hit } else { addr_hit };
+        if !run {
+            // An unselected brace group skips its body and its closing `}`.
+            if let Command::GroupStart(end) = &inst.cmd {
+                pc = end + 1;
+                continue;
+            }
+        }
         if run {
             match inst.cmd.clone() {
-                Command::Substitute { re, repl, global, print, nth } => {
+                Command::Substitute { re, repl, global, print, nth, reuse_last } => {
+                    let re = if reuse_last {
+                        state.last_re.clone().unwrap_or(re)
+                    } else {
+                        re
+                    };
+                    state.last_re = Some(re.clone());
                     let text = state.pattern.clone();
                     let mut result = String::new();
                     let mut from = 0usize;
@@ -757,7 +892,9 @@ fn run_script(
                         write_line(out, &line, delim)?;
                     }
                     if *idx + 1 >= lines.len() {
-                        state.quit = true;
+                        // End of the current file: stop this cycle, but keep
+                        // processing any remaining input files.
+                        state.auto_print = false;
                         return Ok(());
                     }
                     *idx += 1;
@@ -767,10 +904,12 @@ fn run_script(
                 }
                 Command::NextLine => {
                     if *idx + 1 >= lines.len() {
+                        // No more input in this file: end the script for this
+                        // cycle (and print normally unless -n is in effect).
                         if !quiet {
                             write_line(out, &state.pattern, delim)?;
                         }
-                        state.quit = true;
+                        state.auto_print = false;
                         return Ok(());
                     }
                     *idx += 1;
@@ -830,7 +969,7 @@ fn run_script(
                         }
                     }
                 }
-                Command::Label(_) => {}
+                Command::Label(_) | Command::GroupStart(_) | Command::GroupEnd => {}
             }
         }
         pc += 1;
@@ -878,41 +1017,52 @@ fn write_line(out: &mut impl Write, text: &str, delim: u8) -> io::Result<()> {
     Ok(())
 }
 
-fn process(
-    instructions: &mut [Instruction],
-    input: &str,
-    delim: u8,
-    quiet: bool,
-    filename: Option<&str>,
-    out: &mut impl Write,
-) -> io::Result<()> {
-    let mut lines: Vec<String> = input
-        .split(delim as char)
-        .map(|s| s.to_string())
-        .collect();
+fn split_lines(input: &str, delim: u8) -> Vec<String> {
+    if input.is_empty() {
+        return Vec::new();
+    }
+    let mut lines: Vec<String> = input.split(delim as char).map(|s| s.to_string()).collect();
     if input.ends_with(delim as char) && lines.last().is_some_and(|s| s.is_empty()) {
         lines.pop();
     }
-    let mut state = SedState {
+    lines
+}
+
+fn new_state() -> SedState {
+    SedState {
         pattern: String::new(),
         hold: String::new(),
         line: 0,
+        last_re: None,
         substituted: false,
         quit: false,
         auto_print: true,
         restart: false,
         appended: Vec::new(),
-    };
+    }
+}
+
+fn process(
+    instructions: &mut [Instruction],
+    lines: &[String],
+    last: usize,
+    base: usize,
+    delim: u8,
+    quiet: bool,
+    filename: Option<&str>,
+    out: &mut impl Write,
+    state: &mut SedState,
+) -> io::Result<()> {
     let mut idx = 0usize;
     while idx < lines.len() {
         if !state.restart {
             state.pattern = lines[idx].clone();
-            state.line = idx + 1;
+            state.line = base + idx + 1;
             state.substituted = false;
         }
         state.restart = false;
         state.auto_print = true;
-        run_script(instructions, &lines, &mut idx, delim, quiet, filename, out, &mut state)?;
+        run_script(instructions, lines, last, &mut idx, delim, quiet, filename, out, state)?;
         if state.quit {
             break;
         }
@@ -943,13 +1093,15 @@ fn main() {
         }
     }
     let delim = if opts.null_data { 0 } else { b'\n' };
-    let stdout = io::stdout();
-    let mut out = io::BufWriter::new(stdout.lock());
+    // GNU sed treats multiple files as one stream unless -s is given. -i
+    // implies -s.
+    let separate = opts.separate || opts.inplace.is_some();
 
+    let mut inputs: Vec<(Option<String>, String)> = Vec::new();
     if opts.files.is_empty() {
         let mut input = String::new();
         io::stdin().read_to_string(&mut input).ok();
-        process(&mut instructions, &input, delim, opts.quiet, None, &mut out).ok();
+        inputs.push((None, input));
     } else {
         for path in &opts.files {
             let input = match fs_read(path) {
@@ -959,26 +1111,70 @@ fn main() {
                     std::process::exit(1);
                 }
             };
-            let name = path.to_string_lossy();
-            if let Some(suffix) = &opts.inplace {
-                let mut edited = Vec::new();
-                process(&mut instructions, &input, delim, opts.quiet, Some(&name), &mut edited).ok();
-                let target = match suffix {
-                    None => path.clone(),
-                    Some(s) => {
-                        let mut p = path.clone();
-                        let mut name = p.file_name().unwrap().to_string_lossy().into_owned();
-                        name.push_str(s);
-                        p.set_file_name(name);
-                        p
-                    }
-                };
-                if let Err(e) = std::fs::write(&target, &edited) {
-                    eprintln!("sed: couldn't write {}: {}", target.display(), e);
-                }
-            } else {
-                process(&mut instructions, &input, delim, opts.quiet, Some(&name), &mut out).ok();
-            }
+            inputs.push((Some(path.to_string_lossy().into_owned()), input));
         }
+    }
+    let file_lines: Vec<Vec<String>> = inputs
+        .iter()
+        .map(|(_, input)| split_lines(input, delim))
+        .collect();
+    let total_lines: usize = file_lines.iter().map(Vec::len).sum();
+
+    let stdout = io::stdout();
+    let mut out = io::BufWriter::new(stdout.lock());
+    let mut state = new_state();
+    let mut base = 0usize;
+    for ((name, _), lines) in inputs.iter().zip(file_lines.iter()) {
+        if state.quit {
+            break;
+        }
+        if separate {
+            state = new_state();
+            reset_address_state(&mut instructions);
+        }
+        let last = if separate { lines.len() } else { total_lines };
+        let stream_base = if separate { 0 } else { base };
+        if let Some(suffix) = &opts.inplace {
+            let mut edited = Vec::new();
+            process(
+                &mut instructions,
+                lines,
+                last,
+                stream_base,
+                delim,
+                opts.quiet,
+                name.as_deref(),
+                &mut edited,
+                &mut state,
+            )
+            .ok();
+            let target = match suffix {
+                None => PathBuf::from(name.as_deref().unwrap_or("-")),
+                Some(s) => {
+                    let mut p = PathBuf::from(name.as_deref().unwrap_or("-"));
+                    let mut file_name = p.file_name().unwrap().to_string_lossy().into_owned();
+                    file_name.push_str(s);
+                    p.set_file_name(file_name);
+                    p
+                }
+            };
+            if let Err(e) = std::fs::write(&target, &edited) {
+                eprintln!("sed: couldn't write {}: {}", target.display(), e);
+            }
+        } else {
+            process(
+                &mut instructions,
+                lines,
+                last,
+                stream_base,
+                delim,
+                opts.quiet,
+                name.as_deref(),
+                &mut out,
+                &mut state,
+            )
+            .ok();
+        }
+        base += lines.len();
     }
 }

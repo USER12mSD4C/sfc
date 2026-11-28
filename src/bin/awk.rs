@@ -246,8 +246,8 @@ impl Lexer {
             }
             let two: String = self.chars[self.pos..].iter().take(2).collect();
             let ops = [
-                "**", "==", "!=", "<=", ">=", "&&", "||", "++", "--", "+=", "-=", "*=", "/=", "%=",
-                "^=", "~=", ">>", "<<",
+                "**", "==", "!=", "!~", "<=", ">=", "&&", "||", "++", "--", "+=", "-=", "*=", "/=",
+                "%=", "^=", "~=", ">>", "<<",
             ];
             if ops.contains(&two.as_str()) {
                 self.next();
@@ -1000,7 +1000,12 @@ impl Interp {
                 }
                 if *op == '~' || *op == 'N' {
                     let text = self.eval(a)?.text();
-                    let pat = self.eval(b)?.text();
+                    // A regex literal on the right is the pattern itself; evaluating
+                    // it would test it against $0 instead of the left operand.
+                    let pat = match &**b {
+                        Expr::Regex(r) => r.clone(),
+                        _ => self.eval(b)?.text(),
+                    };
                     let re = Regex::new(&pat, Mode::Ere).map_err(|e| format!("invalid regex: {e}"))?;
                     let hit = re.is_match(&text);
                     return Ok(Val::Num(((*op == '~') == hit) as i32 as f64));
@@ -1737,7 +1742,13 @@ fn format_printf(fmt: &str, args: &[Val]) -> String {
             }
             'e' | 'E' => {
                 let n = v.num();
+                let marker = if spec == 'e' { 'e' } else { 'E' };
                 let mut s = if spec == 'e' { format!("{:.*e}", p, n.abs()) } else { format!("{:.*E}", p, n.abs()) };
+                if let Some(at) = s.find(marker) {
+                    let head = s[..=at].to_string();
+                    let exp: i32 = s[at + 1..].parse().unwrap_or(0);
+                    s = format!("{head}{}{:02}", if exp < 0 { '-' } else { '+' }, exp.abs());
+                }
                 if n < 0.0 { s = format!("-{s}"); } else if sign { s = format!("+{s}"); } else if space { s = format!(" {s}"); }
                 s
             }
@@ -1768,7 +1779,10 @@ fn format_printf(fmt: &str, args: &[Val]) -> String {
             if left {
                 out.push_str(&text);
                 out.push_str(&" ".repeat(pad));
-            } else if zero && precision.is_none() && matches!(spec, 'd' | 'i' | 'o' | 'x' | 'X' | 'f' | 'e' | 'E' | 'g' | 'G') {
+            } else if zero
+                && matches!(spec, 'd' | 'i' | 'o' | 'x' | 'X' | 'f' | 'e' | 'E' | 'g' | 'G')
+                && (precision.is_none() || matches!(spec, 'f' | 'e' | 'E' | 'g' | 'G'))
+            {
                 let mut chars = text.chars();
                 let first = chars.next().unwrap_or('\0');
                 if matches!(first, '+' | '-' | ' ') {
