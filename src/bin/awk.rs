@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use std::ffi::CString;
 use std::fs;
 use std::io::{self, Read, Write};
+use std::process::{Child, ChildStdin, Command, Stdio};
 
 const VERSION: &str = "awk (sfc coreutils) 1.6.0";
 const HELP: &str = "Usage: awk [-F sepstring] [-v var=value] [--] 'program' [file...]\n";
@@ -166,6 +167,7 @@ fn format_num_fmt(n: f64, fmt: &str) -> String {
     if n.is_infinite() {
         return if n > 0.0 { "inf" } else { "-inf" }.to_string();
     }
+    let n = if n == 0.0 { 0.0 } else { n };
     if n == n.trunc() && n.abs() < 1e15 {
         return format!("{:.0}", n);
     }
@@ -264,9 +266,17 @@ enum Expr {
 }
 
 #[derive(Clone, Debug)]
+enum Redir {
+    Write(Box<Expr>),
+    Append(Box<Expr>),
+    Pipe(Box<Expr>),
+}
+
+#[derive(Clone, Debug)]
 enum Stmt {
     Block(Vec<Stmt>),
-    Print(Vec<Expr>, Option<u8>),
+    Print(Vec<Expr>, Option<Redir>),
+    Printf(Expr, Vec<Expr>, Option<Redir>),
     If(Expr, Box<Stmt>, Option<Box<Stmt>>),
     While(Expr, Box<Stmt>),
     DoWhile(Box<Stmt>, Expr),
@@ -579,31 +589,42 @@ impl Parser {
         }
         if self.eat_ident("print") || self.eat_ident("printf") {
             let is_printf = matches!(self.toks.get(self.pos - 1), Some(Tok::Ident(i)) if i == "printf");
+
+            fn parse_print_args(p: &mut Parser) -> Result<Vec<Expr>, String> {
+                let mut args = Vec::new();
+                if p.op(";") || p.op("}") || matches!(p.peek(), Tok::Eof) {
+                    return Ok(args);
+                }
+                if p.op(">") || p.op(">>") || p.op("|") {
+                    return Ok(args);
+                }
+                args.push(p.parse_expr(0)?);
+                while p.eat_op(",") {
+                    args.push(p.parse_expr(0)?);
+                }
+                Ok(args)
+            }
+
+            let args = parse_print_args(self)?;
             let redir = if self.op(">") || self.op(">>") || self.op("|") {
                 let o = if let Tok::Op(s) = self.next() { s } else { String::new() };
-                Some(if o == ">>" { b'>' } else if o == "|" { b'|' } else { b'>' })
+                let target = self.parse_expr(0)?;
+                Some(match o.as_str() {
+                    ">>" => Redir::Append(Box::new(target)),
+                    "|" => Redir::Pipe(Box::new(target)),
+                    _ => Redir::Write(Box::new(target)),
+                })
             } else {
                 None
             };
-            let mut args = Vec::new();
-            if !self.op(";") && !self.op("}") && !matches!(self.peek(), Tok::Eof) {
-                args.push(self.parse_expr(0)?);
-                while self.eat_op(",") {
-                    args.push(self.parse_expr(0)?);
-                }
-            }
             if is_printf {
                 if args.is_empty() {
                     return Ok(Stmt::Null);
                 }
-                let fmt = args.remove(0);
-                return Ok(Stmt::Block(vec![
-                    Stmt::ExprStmt(Expr::Call("__printf".to_string(), {
-                        let mut v = vec![fmt];
-                        v.extend(args);
-                        v
-                    })),
-                ]));
+                let mut it = args.into_iter();
+                let fmt = it.next().unwrap();
+                let rest: Vec<Expr> = it.collect();
+                return Ok(Stmt::Printf(fmt, rest, redir));
             }
             return Ok(Stmt::Print(args, redir));
         }
@@ -961,6 +982,8 @@ struct Interp {
     input_pos: usize,
     input_name: String,
     getline_files: HashMap<String, (String, usize)>,
+    redir_files: HashMap<String, fs::File>,
+    redir_pipes: HashMap<String, (Child, ChildStdin)>,
 }
 
 #[derive(Clone)]
@@ -1020,6 +1043,8 @@ impl Interp {
             input_pos: 0,
             input_name: String::new(),
             getline_files: HashMap::new(),
+            redir_files: HashMap::new(),
+            redir_pipes: HashMap::new(),
         }
     }
 
@@ -1063,6 +1088,78 @@ impl Interp {
         let ofs = self.get("OFS").text();
         let joined = self.fields[1..].join(&ofs);
         self.fields[0] = joined;
+    }
+
+    fn write_redirected(&mut self, redir: Option<&Redir>, line: &str, ors: &str) -> Result<(), String> {
+        let Some(redir) = redir else {
+            self.output.extend_from_slice(line.as_bytes());
+            self.output.extend_from_slice(ors.as_bytes());
+            return Ok(());
+        };
+        match redir {
+            Redir::Write(e) | Redir::Append(e) => {
+                let name = self.eval(e)?.text();
+                let append = matches!(redir, Redir::Append(_));
+                let file = if let Some(f) = self.redir_files.get_mut(&name) {
+                    f
+                } else {
+                    let f = std::fs::OpenOptions::new()
+                        .create(true)
+                        .write(true)
+                        .append(append)
+                        .truncate(!append)
+                        .open(&name)
+                        .map_err(|e| format!("{}: {e}", name))?;
+                    self.redir_files.insert(name.clone(), f);
+                    self.redir_files.get_mut(&name).unwrap()
+                };
+                file.write_all(line.as_bytes()).map_err(|e| e.to_string())?;
+                file.write_all(ors.as_bytes()).map_err(|e| e.to_string())?;
+                Ok(())
+            }
+            Redir::Pipe(e) => {
+                let name = self.eval(e)?.text();
+                if !self.redir_pipes.contains_key(&name) {
+                    let mut child = Command::new("sfsh")
+                        .arg("-c")
+                        .arg(&name)
+                        .stdin(Stdio::piped())
+                        .spawn()
+                        .map_err(|e| format!("{name}: {e}"))?;
+                    let stdin = child.stdin.take().ok_or_else(|| format!("{name}: no stdin"))?;
+                    self.redir_pipes.insert(name.clone(), (child, stdin));
+                }
+                let (_, stdin) = self.redir_pipes.get_mut(&name).unwrap();
+                stdin.write_all(line.as_bytes()).map_err(|e| e.to_string())?;
+                stdin.write_all(ors.as_bytes()).map_err(|e| e.to_string())?;
+                Ok(())
+            }
+        }
+    }
+
+    fn close_file(&mut self, name: &str) -> i32 {
+        if let Some(mut f) = self.redir_files.remove(name) {
+            let _ = f.flush();
+            0
+        } else if let Some((mut child, stdin)) = self.redir_pipes.remove(name) {
+            drop(stdin);
+            match child.wait() {
+                Ok(status) => status.code().unwrap_or(127),
+                Err(_) => -1,
+            }
+        } else {
+            -1
+        }
+    }
+
+    fn flush_redirs(&mut self) {
+        for (_, mut f) in self.redir_files.drain() {
+            let _ = f.flush();
+        }
+        for (_, (mut child, stdin)) in self.redir_pipes.drain() {
+            drop(stdin);
+            let _ = child.wait();
+        }
     }
 
     fn field(&self, index: usize) -> Val {
@@ -1353,6 +1450,15 @@ impl Interp {
             self.output.extend_from_slice(text.as_bytes());
             return Ok(Val::Num(text.len() as f64));
         }
+        if name == "close" {
+            let target = if let Some(a) = args.first() {
+                self.eval(a)?.text()
+            } else {
+                String::new()
+            };
+            let res = self.close_file(&target);
+            return Ok(Val::Num(res as f64));
+        }
         if let Some((params, body)) = self.funcs.get(name).cloned() {
             let mut saved = HashMap::new();
             for (i, p) in params.iter().enumerate() {
@@ -1591,14 +1697,20 @@ impl Interp {
                     Flow::Exit(2)
                 }
             },
-            Stmt::Print(args, _redir) => {
+            Stmt::Print(args, redir) => {
                 let mut parts = Vec::new();
                 let ofmt = self.get("OFMT").text();
                 for a in args {
-                    let s = self.eval(a).map(|v| match v {
-                        Val::Num(n) => format_num_fmt(n, &ofmt),
-                        Val::Str(s) => s,
-                    }).unwrap_or_default();
+                    let s = match self.eval(a) {
+                        Ok(v) => match v {
+                            Val::Num(n) => format_num_fmt(n, &ofmt),
+                            Val::Str(s) => s,
+                        },
+                        Err(err) => {
+                            eprintln!("awk: {err}");
+                            return Flow::Exit(2);
+                        }
+                    };
                     parts.push(s);
                 }
                 let ofs = self.get("OFS").text();
@@ -1608,9 +1720,40 @@ impl Interp {
                 } else {
                     parts.join(&ofs)
                 };
-                self.output.extend_from_slice(line.as_bytes());
-                self.output.extend_from_slice(ors.as_bytes());
-                Flow::Normal
+                match self.write_redirected(redir.as_ref(), &line, &ors) {
+                    Ok(()) => Flow::Normal,
+                    Err(err) => {
+                        eprintln!("awk: {err}");
+                        Flow::Exit(2)
+                    }
+                }
+            }
+            Stmt::Printf(fmt_expr, args, redir) => {
+                let fmt = match self.eval(fmt_expr) {
+                    Ok(v) => v.text(),
+                    Err(err) => {
+                        eprintln!("awk: {err}");
+                        return Flow::Exit(2);
+                    }
+                };
+                let mut vals = Vec::new();
+                for a in args {
+                    match self.eval(a) {
+                        Ok(v) => vals.push(v),
+                        Err(err) => {
+                            eprintln!("awk: {err}");
+                            return Flow::Exit(2);
+                        }
+                    }
+                }
+                let text = format_printf(&fmt, &vals);
+                match self.write_redirected(redir.as_ref(), &text, "") {
+                    Ok(()) => Flow::Normal,
+                    Err(err) => {
+                        eprintln!("awk: {err}");
+                        Flow::Exit(2)
+                    }
+                }
             }
             Stmt::If(c, t, e) => {
                 let hit = self.eval(c).map(|v| v.truthy()).unwrap_or(false);
@@ -1984,13 +2127,13 @@ fn format_printf(fmt: &str, args: &[Val]) -> String {
                 char::from_u32(n).unwrap_or('\0').to_string()
             }
             'f' => {
-                let n = v.num();
+                let n = if v.num() == 0.0 { 0.0 } else { v.num() };
                 let mut s = format!("{:.*}", p, n.abs());
-                if n < 0.0 { s = format!("-{s}"); } else if sign { s = format!("+{s}"); } else if space { s = format!(" {s}"); }
+                if n.is_sign_negative() && n != 0.0 { s = format!("-{s}"); } else if sign { s = format!("+{s}"); } else if space { s = format!(" {s}"); }
                 s
             }
             'e' | 'E' => {
-                let n = v.num();
+                let n = if v.num() == 0.0 { 0.0 } else { v.num() };
                 let marker = if spec == 'e' { 'e' } else { 'E' };
                 let mut s = if spec == 'e' { format!("{:.*e}", p, n.abs()) } else { format!("{:.*E}", p, n.abs()) };
                 if let Some(at) = s.find(marker) {
@@ -1998,24 +2141,19 @@ fn format_printf(fmt: &str, args: &[Val]) -> String {
                     let exp: i32 = s[at + 1..].parse().unwrap_or(0);
                     s = format!("{head}{}{:02}", if exp < 0 { '-' } else { '+' }, exp.abs());
                 }
-                if n < 0.0 { s = format!("-{s}"); } else if sign { s = format!("+{s}"); } else if space { s = format!(" {s}"); }
+                if n.is_sign_negative() && n != 0.0 { s = format!("-{s}"); } else if sign { s = format!("+{s}"); } else if space { s = format!(" {s}"); }
                 s
             }
             'g' | 'G' => {
-                let n = v.num();
+                let n = if v.num() == 0.0 { 0.0 } else { v.num() };
                 let pr = if p == 0 { 1 } else { p };
                 let mut s = format!("{:.*}", pr, n.abs());
-                // simple g: trim trailing zeros when no explicit precision behavior needed
-                if precision.is_none() {
-                    if s.contains('.') {
-                        s = s.trim_end_matches('0').trim_end_matches('.').to_string();
-                    }
-                } else {
+                if precision.is_none() || s.contains('.') {
                     if s.contains('.') {
                         s = s.trim_end_matches('0').trim_end_matches('.').to_string();
                     }
                 }
-                if n < 0.0 { s = format!("-{s}"); } else if sign { s = format!("+{s}"); } else if space { s = format!(" {s}"); }
+                if n.is_sign_negative() && n != 0.0 { s = format!("-{s}"); } else if sign { s = format!("+{s}"); } else if space { s = format!(" {s}"); }
                 s
             }
             'o' => format!("{:o}", v.num() as i64),
@@ -2171,6 +2309,7 @@ fn main() {
             let flow = interp.exec_block(body);
             if let Flow::Exit(code) = flow {
                 interp.exit_code = code;
+                interp.flush_redirs();
                 let _ = io::stdout().write_all(&interp.output);
                 std::process::exit(code);
             }
@@ -2233,6 +2372,7 @@ fn main() {
             }
         }
     }
+    interp.flush_redirs();
     let stdout = io::stdout();
     let mut out = stdout.lock();
     let _ = out.write_all(&interp.output);

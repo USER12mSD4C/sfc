@@ -67,6 +67,8 @@ enum Command {
     /// `W`: append pattern space up to first newline to a file.
     WriteFirst(String),
     Transliterate(Vec<char>, Vec<char>),
+    /// `z`: empty the pattern space (GNU extension).
+    Clear,
     Number,
     Quit(usize),
     Next,
@@ -78,6 +80,9 @@ enum Command {
     List,
     Branch(Option<String>),
     BranchIf(Option<String>),
+    /// `T label`: branch when no substitution has succeeded since the last
+    /// input line was read (the inverse of `t`).
+    BranchUnless(Option<String>),
     Label(String),
     /// Start of a `{ ... }` group; the payload is the index of its `}`.
     GroupStart(usize),
@@ -641,6 +646,7 @@ fn parse_instruction(raw: &str, mode: Mode) -> Result<Instruction, String> {
             let dst = &after[..bend];
             Command::Transliterate(src.chars().collect(), dst.chars().collect())
         }
+        b'z' if rest.trim().is_empty() => Command::Clear,
         b'=' => Command::Number,
         b'q' => {
             let code = rest.trim().parse().unwrap_or(0);
@@ -657,6 +663,7 @@ fn parse_instruction(raw: &str, mode: Mode) -> Result<Instruction, String> {
         b'l' => Command::List,
         b'b' => Command::Branch(if rest.trim().is_empty() { None } else { Some(rest.trim().to_string()) }),
         b't' => Command::BranchIf(if rest.trim().is_empty() { None } else { Some(rest.trim().to_string()) }),
+        b'T' => Command::BranchUnless(if rest.trim().is_empty() { None } else { Some(rest.trim().to_string()) }),
         b':' => Command::Label(rest.trim().to_string()),
         b'{' if rest.trim().is_empty() => Command::GroupStart(0),
         b'}' if rest.trim().is_empty() => Command::GroupEnd,
@@ -816,6 +823,9 @@ fn run_script(
     let mut pc = 0usize;
     while pc < instructions.len() && !state.quit {
         let inst = &mut instructions[pc];
+        // Set when the current line is the last one selected by a two-address
+        // range; `c text` uses this to emit its text only once per range.
+        let mut range_final = false;
         let addr_hit = match (&inst.range.start, &inst.range.end) {
             (None, _) => true,
             (Some(start), None) => {
@@ -851,6 +861,7 @@ fn run_script(
                         inst.active = false;
                         inst.range_start_line = None;
                     }
+                    range_final = end_hit;
                     true
                 } else {
                     let start_hit = match address_matches(start, state.line, &state.pattern, last, &state.last_re) {
@@ -886,6 +897,7 @@ fn run_script(
                         } else {
                             inst.active = true;
                         }
+                        range_final = end_hit;
                         // The line that starts the range is also selected, even
                         // when the end address matches it as well.
                         true
@@ -982,7 +994,13 @@ fn run_script(
                 Command::Append(s) => state.appended.push(s),
                 Command::Insert(s) => write_line(out, &s, delim)?,
                 Command::Change(s) => {
-                    write_line(out, &s, delim)?;
+                    // With two addresses the text belongs to the whole range:
+                    // emit it only on the range's final line. A negated `c`
+                    // still applies to each selected line individually.
+                    let defer = !inst.negated && inst.range.end.is_some() && !range_final;
+                    if !defer {
+                        write_line(out, &s, delim)?;
+                    }
                     flush_cycle_end(out, state, delim)?;
                     state.auto_print = false;
                     return Ok(());
@@ -1008,6 +1026,7 @@ fn run_script(
                         .map(|c| src.iter().position(|&s| s == c).map(|i| dst.get(i).copied().unwrap_or(c)).unwrap_or(c))
                         .collect();
                 }
+                Command::Clear => state.pattern.clear(),
                 Command::Quit(code) => {
                     state.exit_code = code;
                     if !quiet && state.auto_print {
@@ -1087,6 +1106,23 @@ fn run_script(
                     let taken = state.substituted;
                     // Every `t` execution clears the flag, whether or not
                     // the branch is actually taken.
+                    state.substituted = false;
+                    if taken {
+                        if let Some(label) = label {
+                            if let Some(target) = instructions.iter().position(|i| matches!(&i.cmd, Command::Label(l) if l == &label)) {
+                                pc = target;
+                                continue;
+                            }
+                        } else {
+                            pc = instructions.len();
+                            continue;
+                        }
+                    }
+                }
+                Command::BranchUnless(label) => {
+                    let taken = !state.substituted;
+                    // Like `t`, every `T` execution clears the substitution
+                    // flag, whether or not the branch is taken.
                     state.substituted = false;
                     if taken {
                         if let Some(label) = label {

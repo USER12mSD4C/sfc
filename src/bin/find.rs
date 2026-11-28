@@ -1,7 +1,8 @@
 use sfc::regex::{Mode, Regex};
+use std::collections::HashMap;
 use std::env;
-use std::fs;
-use std::io::{self, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufWriter, Write};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -37,6 +38,8 @@ enum Pred {
     Prune,
     Print(bool),
     Printf(String),
+    Fprint(PathBuf, bool),
+    Fprintf(PathBuf, String),
     Ls,
     Exec(Vec<String>),
     Delete,
@@ -57,7 +60,17 @@ enum Expr {
 
 fn has_action(e: &Expr) -> bool {
     match e {
-        Expr::Pred(Pred::Print(_) | Pred::Printf(_) | Pred::Exec(_) | Pred::Delete | Pred::Quit | Pred::Prune | Pred::Ls) => true,
+        Expr::Pred(
+            Pred::Print(_)
+            | Pred::Printf(_)
+            | Pred::Fprint(_, _)
+            | Pred::Fprintf(_, _)
+            | Pred::Exec(_)
+            | Pred::Delete
+            | Pred::Quit
+            | Pred::Prune
+            | Pred::Ls,
+        ) => true,
         Expr::Pred(_) => false,
         Expr::Not(x) | Expr::And(_, x) | Expr::Or(_, x) | Expr::Comma(_, x) => {
             has_action(x) || match e {
@@ -74,6 +87,7 @@ struct Options {
     maxdepth: Option<i32>,
     mindepth: Option<i32>,
     depth_first: bool,
+    output_files: Vec<PathBuf>,
 }
 
 struct Ctx<'a> {
@@ -82,7 +96,25 @@ struct Ctx<'a> {
     depth: i32,
     prune: bool,
     quit: bool,
+    now: (i64, u32),
     out: &'a mut dyn Write,
+    files: HashMap<PathBuf, BufWriter<File>>,
+}
+
+impl Ctx<'_> {
+    fn output_file(&mut self, path: &Path) -> Option<&mut BufWriter<File>> {
+        if !self.files.contains_key(path) {
+            let file = match OpenOptions::new().write(true).create(true).append(true).open(path) {
+                Ok(f) => f,
+                Err(e) => {
+                    eprintln!("find: cannot open '{}': {}", path.display(), e);
+                    return None;
+                }
+            };
+            self.files.insert(path.to_path_buf(), BufWriter::new(file));
+        }
+        self.files.get_mut(path)
+    }
 }
 
 fn usage(msg: &str) -> ! {
@@ -134,6 +166,7 @@ fn parse_args() -> Options {
         maxdepth: None,
         mindepth: None,
         depth_first: false,
+        output_files: Vec::new(),
     };
     let mut expr = parser.parse_comma();
     if parser.pos != parser.toks.len() {
@@ -148,6 +181,7 @@ fn parse_args() -> Options {
         maxdepth: parser.maxdepth,
         mindepth: parser.mindepth,
         depth_first: parser.depth_first,
+        output_files: parser.output_files,
     }
 }
 
@@ -157,6 +191,7 @@ struct ExprParser {
     maxdepth: Option<i32>,
     mindepth: Option<i32>,
     depth_first: bool,
+    output_files: Vec<PathBuf>,
 }
 
 impl ExprParser {
@@ -195,6 +230,12 @@ impl ExprParser {
             .parse()
             .unwrap_or_else(|_| usage(&format!("invalid number '{v}' to '{flag}'")));
         (sign, n)
+    }
+
+    fn output_file(&mut self, flag: &str) -> PathBuf {
+        let path = PathBuf::from(self.need_arg(flag));
+        self.output_files.push(path.clone());
+        path
     }
 
     fn parse_comma(&mut self) -> Expr {
@@ -365,6 +406,13 @@ impl ExprParser {
             "-print" => Pred::Print(false),
             "-print0" => Pred::Print(true),
             "-printf" => Pred::Printf(self.need_arg(&flag)),
+            "-fprint" => Pred::Fprint(self.output_file(&flag), false),
+            "-fprint0" => Pred::Fprint(self.output_file(&flag), true),
+            "-fprintf" => {
+                let file = self.output_file(&flag);
+                let fmt = self.need_arg(&flag);
+                Pred::Fprintf(file, fmt)
+            }
             "-exec" | "-execdir" => {
                 let mut parts = Vec::new();
                 while let Some(a) = self.next() {
@@ -396,7 +444,7 @@ impl ExprParser {
             }
             "-noleaf" | "-xdev" | "-mount" | "-follow" | "-nowarn" | "-daystart" => Pred::Noop,
             "-ls" => Pred::Ls,
-            "-fls" | "-fprint" | "-fprint0" | "-fprintf" | "-ok" | "-okdir" => {
+            "-fls" | "-ok" | "-okdir" => {
                 let _ = self.need_arg(&flag);
                 Pred::Noop
             }
@@ -1021,6 +1069,31 @@ fn cmp_signed(actual: i64, sign: i8, wanted: i64) -> bool {
     }
 }
 
+/// Compare a file's age against `-mtime`/`-mmin` style arguments.  GNU find
+/// anchors these tests at the time the program started: minute tests use a
+/// 60-second window ending at that instant, day tests a 86400-second window
+/// ending one day after it (and allow one extra second for `-n`).
+fn time_age_matches(stamp: Option<(i64, u32)>, now: (i64, u32), minutes: bool, sign: i8, n: i64) -> bool {
+    const NANOS_PER_SEC: i128 = 1_000_000_000;
+    let Some((secs, nanos)) = stamp else { return false };
+    let age = (now.0 as i128 - secs as i128) * NANOS_PER_SEC + (now.1 as i128 - nanos as i128);
+    let unit = (if minutes { 60 } else { 86400 }) as i128 * NANOS_PER_SEC;
+    let threshold = n as i128 * unit;
+    if minutes {
+        match sign {
+            1 => age > threshold,
+            -1 => age < threshold,
+            _ => age >= threshold - unit && age < threshold,
+        }
+    } else {
+        match sign {
+            1 => age > threshold + unit,
+            -1 => age < threshold + NANOS_PER_SEC,
+            _ => age >= threshold && age < threshold + unit,
+        }
+    }
+}
+
 fn eval_pred(p: &Pred, ctx: &mut Ctx) -> bool {
     let meta = fs::symlink_metadata(&ctx.path).ok();
     match p {
@@ -1046,19 +1119,13 @@ fn eval_pred(p: &Pred, ctx: &mut Ctx) -> bool {
         },
         Pred::Time(kind, sign, n) => {
             let Some(m) = &meta else { return false };
-            let time = match kind {
-                'm' | 'M' => m.modified().ok(),
-                'a' | 'A' => m.accessed().ok(),
-                'c' | 'C' => m.created().ok(),
-                _ => None,
+            let stat_kind = match kind {
+                'M' => 'm',
+                'A' => 'a',
+                'C' => 'c',
+                other => *other,
             };
-            let Some(time) = time else { return false };
-            let age = SystemTime::now()
-                .duration_since(time)
-                .unwrap_or_default()
-                .as_secs() as i64
-                / if matches!(kind, 'M' | 'A' | 'C') { 60 } else { 86400 };
-            cmp_signed(age, *sign, *n)
+            time_age_matches(stat_time(m, stat_kind), ctx.now, matches!(kind, 'M' | 'A' | 'C'), *sign, *n)
         }
         Pred::Newer(other) => {
             let (Some(m), Some(o)) = (meta.as_ref(), fs::metadata(other).ok()) else { return false };
@@ -1142,6 +1209,21 @@ fn eval_pred(p: &Pred, ctx: &mut Ctx) -> bool {
         Pred::Printf(fmt) => {
             let text = format_printf(fmt, &ctx.path, &ctx.root, meta.as_ref());
             let _ = ctx.out.write_all(text.as_bytes());
+            true
+        }
+        Pred::Fprint(file, nul) => {
+            let text = ctx.path.to_string_lossy().into_owned();
+            if let Some(out) = ctx.output_file(file) {
+                let _ = out.write_all(text.as_bytes());
+                let _ = out.write_all(if *nul { b"\0" } else { b"\n" });
+            }
+            true
+        }
+        Pred::Fprintf(file, fmt) => {
+            let text = format_printf(fmt, &ctx.path, &ctx.root, meta.as_ref());
+            if let Some(out) = ctx.output_file(file) {
+                let _ = out.write_all(text.as_bytes());
+            }
             true
         }
         Pred::Ls => {
@@ -1396,7 +1478,19 @@ fn walk_dir(dir: &Path, depth: i32, opts: &Options, ctx: &mut Ctx) {
 }
 
 fn main() {
+    let now = now_time();
     let opts = parse_args();
+    let mut files = HashMap::new();
+    for path in &opts.output_files {
+        if !files.contains_key(path) {
+            match OpenOptions::new().write(true).create(true).truncate(true).open(path) {
+                Ok(f) => {
+                    files.insert(path.clone(), BufWriter::new(f));
+                }
+                Err(e) => eprintln!("find: cannot open '{}': {}", path.display(), e),
+            }
+        }
+    }
     let stdout = io::stdout();
     let mut out = io::BufWriter::new(stdout.lock());
     let mut ctx = Ctx {
@@ -1405,7 +1499,9 @@ fn main() {
         depth: 0,
         prune: false,
         quit: false,
+        now,
         out: &mut out,
+        files,
     };
     for path in &opts.paths {
         ctx.root = path.clone();

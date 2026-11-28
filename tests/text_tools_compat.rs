@@ -681,3 +681,86 @@ fn find_uid_predicate_and_ls_action() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn sed_z_t_commands_and_range_change() {
+    let dir = tmp("sed-round6");
+    fs::write(dir.join("a"), "alpha 1\nalpha 2\nbeta 3\nalpha 4\n").unwrap();
+
+    let zero = run("sed", &["-n", "z;p", "a"], b"", Some(&dir));
+    assert_eq!(String::from_utf8_lossy(&zero.stdout), "\n\n\n\n");
+
+    let branch = run("sed", &["-n", "1T end; p; :end", "a"], b"", Some(&dir));
+    assert_eq!(
+        String::from_utf8_lossy(&branch.stdout),
+        "alpha 2\nbeta 3\nalpha 4\n"
+    );
+
+    let change = run("sed", &["1,3c changed", "a"], b"", Some(&dir));
+    assert_eq!(String::from_utf8_lossy(&change.stdout), "changed\nalpha 4\n");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn awk_negative_zero_and_output_redirection() {
+    let zero = run("awk", &["BEGIN{print -0.0}"], b"", None);
+    assert_eq!(String::from_utf8_lossy(&zero.stdout), "0\n");
+
+    let dir = tmp("awk-redirect");
+    let redirected = run(
+        "awk",
+        &["{print > \"out\"} END{close(\"out\")}"],
+        b"alpha 1\nalpha 2\n",
+        Some(&dir),
+    );
+    assert!(redirected.status.success());
+    assert!(redirected.stdout.is_empty());
+    assert_eq!(
+        fs::read_to_string(dir.join("out")).unwrap(),
+        "alpha 1\nalpha 2\n"
+    );
+
+    let piped = run(
+        "awk",
+        &["BEGIN{print \"hello\" | \"cat > piped\"; print close(\"cat > piped\")}"],
+        b"",
+        Some(&dir),
+    );
+    assert_eq!(String::from_utf8_lossy(&piped.stdout), "0\n");
+    assert_eq!(fs::read_to_string(dir.join("piped")).unwrap(), "hello\n");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn find_minutes_comparison_and_fprintf() {
+    let dir = tmp("find-round6");
+    fs::write(dir.join("a"), "abc\n").unwrap();
+
+    let newer = run("find", &[".", "-name", "a", "-mmin", "+0", "-print"], b"", Some(&dir));
+    assert_eq!(
+        sorted(&String::from_utf8_lossy(&newer.stdout)),
+        vec!["./a"]
+    );
+
+    let formatted = run(
+        "find",
+        &[".", "-maxdepth", "1", "-name", "a", "-fprintf", "out", "%p\\n"],
+        b"",
+        Some(&dir),
+    );
+    assert!(formatted.status.success());
+    assert_eq!(fs::read_to_string(dir.join("out")).unwrap(), "./a\n");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn od_character_output_uses_gnu_escapes() {
+    let rendered = run("od", &["-An", "-c"], b"a\0\n\t", None);
+    assert_eq!(
+        String::from_utf8_lossy(&rendered.stdout),
+        "   a  \\0  \\n  \\t\n"
+    );
+}
