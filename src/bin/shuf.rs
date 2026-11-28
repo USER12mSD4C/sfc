@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::env;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -7,13 +8,53 @@ use std::process::ExitCode;
 struct Options {
     head_count: Option<usize>,
     repeat: bool,
+    echo: bool,
+    input_range: Option<(u64, u64)>,
+    output: Option<PathBuf>,
     random_source: Option<PathBuf>,
     files: Vec<PathBuf>,
+}
+
+const TRY_HELP: &str = "\nTry 'shuf --help' for more information.";
+
+fn parse_input_range(s: &str) -> Result<(u64, u64), String> {
+    let invalid = || format!("invalid input range: '{}'", s);
+    let (lo, hi) = s.split_once('-').ok_or_else(invalid)?;
+    let min: u64 = lo.trim_start().parse().map_err(|_| invalid())?;
+    let max: u64 = hi.trim_start().parse().map_err(|_| invalid())?;
+    if min > max { return Err(invalid()); }
+    // The number of values (max - min + 1) must be representable.
+    max.checked_sub(min).and_then(|span| span.checked_add(1)).ok_or_else(invalid)?;
+    Ok((min, max))
+}
+
+fn print_help() {
+    print!(concat!(
+        "Usage: shuf [OPTION]... [FILE]\n",
+        "  or:  shuf -e [OPTION]... [ARG]...\n",
+        "  or:  shuf -i LO-HI [OPTION]...\n",
+        "Write a random permutation of the input lines to standard output.\n",
+        "\n",
+        "With no FILE, or when FILE is -, read standard input.\n",
+        "\n",
+        "Mandatory arguments to long options are mandatory for short options too.\n",
+        "  -e, --echo                treat each ARG as an input line\n",
+        "  -i, --input-range=LO-HI   treat each number LO through HI as an input line\n",
+        "  -n, --head-count=COUNT    output at most COUNT lines\n",
+        "  -o, --output=FILE         write result to FILE instead of standard output\n",
+        "      --random-source=FILE  get random bytes from FILE\n",
+        "  -r, --repeat              output lines can be repeated\n",
+        "      --help                display this help and exit\n",
+        "      --version             output version information and exit\n",
+    ));
 }
 
 fn parse_args() -> Result<Options, String> {
     let mut head_count: Option<usize> = None;
     let mut repeat = false;
+    let mut echo = false;
+    let mut input_range: Option<(u64, u64)> = None;
+    let mut output: Option<PathBuf> = None;
     let mut random_source: Option<PathBuf> = None;
     let mut files: Vec<PathBuf> = Vec::new();
     let mut args = env::args_os().skip(1);
@@ -32,6 +73,25 @@ fn parse_args() -> Result<Options, String> {
             head_count = Some(rest.parse().map_err(|_| format!("invalid line count: '{}'", rest))?);
         } else if let Some(val) = arg.strip_prefix("--head-count=") {
             head_count = Some(val.parse().map_err(|_| format!("invalid line count: '{}'", val))?);
+        } else if arg == "-e" || arg == "--echo" {
+            echo = true;
+        } else if arg == "-i" || arg == "--input-range" {
+            let val = args.next().ok_or("option requires an argument -- 'i'")?;
+            let s = val.to_string_lossy();
+            input_range = Some(parse_input_range(&s)?);
+        } else if let Some(rest) = arg.strip_prefix("-i") {
+            if rest.is_empty() { return Err("option requires an argument -- 'i'".to_string()); }
+            input_range = Some(parse_input_range(rest)?);
+        } else if let Some(val) = arg.strip_prefix("--input-range=") {
+            input_range = Some(parse_input_range(val)?);
+        } else if arg == "-o" || arg == "--output" {
+            let val = args.next().ok_or("option requires an argument -- 'o'")?;
+            output = Some(PathBuf::from(val));
+        } else if let Some(rest) = arg.strip_prefix("-o") {
+            if rest.is_empty() { return Err("option requires an argument -- 'o'".to_string()); }
+            output = Some(PathBuf::from(rest));
+        } else if let Some(val) = arg.strip_prefix("--output=") {
+            output = Some(PathBuf::from(val));
         } else if arg == "-r" || arg == "--repeat" {
             repeat = true;
         } else if arg == "--random-source" {
@@ -46,7 +106,7 @@ fn parse_args() -> Result<Options, String> {
             }
             random_source = Some(PathBuf::from(val));
         } else if arg == "--help" {
-            print!("Usage: shuf [OPTION]... [FILE]\n");
+            print_help();
             std::process::exit(0);
         } else if arg == "--version" {
             println!("shuf (sfc coreutils) 1.6.0");
@@ -58,10 +118,23 @@ fn parse_args() -> Result<Options, String> {
             while let Some(c) = chars.next() {
                 match c {
                     'r' => repeat = true,
+                    'e' => echo = true,
                     'n' => {
                         let rest: String = chars.collect();
                         let val = if rest.is_empty() { args.next().ok_or("option requires an argument -- 'n'")?.to_string_lossy().to_string() } else { rest };
                         head_count = Some(val.parse().map_err(|_| format!("invalid line count: '{}'", val))?);
+                        break;
+                    }
+                    'i' => {
+                        let rest: String = chars.collect();
+                        let val = if rest.is_empty() { args.next().ok_or("option requires an argument -- 'i'")?.to_string_lossy().to_string() } else { rest };
+                        input_range = Some(parse_input_range(&val)?);
+                        break;
+                    }
+                    'o' => {
+                        let rest: String = chars.collect();
+                        let val = if rest.is_empty() { args.next().ok_or("option requires an argument -- 'o'")?.to_string_lossy().to_string() } else { rest };
+                        output = Some(PathBuf::from(val));
                         break;
                     }
                     _ => return Err(format!("invalid option -- '{}'", c)),
@@ -71,7 +144,15 @@ fn parse_args() -> Result<Options, String> {
             files.push(PathBuf::from(arg_os));
         }
     }
-    Ok(Options { head_count, repeat, random_source, files })
+
+    if input_range.is_some() && echo {
+        return Err(format!("cannot combine -e and -i options{}", TRY_HELP));
+    }
+    if input_range.is_some() && !files.is_empty() {
+        return Err(format!("extra operand '{}'{}", files[0].display(), TRY_HELP));
+    }
+
+    Ok(Options { head_count, repeat, echo, input_range, output, random_source, files })
 }
 
 // GNU shuf's random source uses a buffered integer with rejection sampling,
@@ -186,33 +267,97 @@ fn read_lines<R: BufRead>(mut reader: R, lines: &mut Vec<Vec<u8>>) -> io::Result
     Ok(())
 }
 
+// Input lines are either buffered from stdin/files/arguments, or generated
+// from an inclusive numeric range.  For a range, only positions touched by
+// the shuffle are stored, so a huge -i range with a small -n stays cheap.
+enum Input {
+    Lines(Vec<Vec<u8>>),
+    Range { min: u64, len: u64, moved: HashMap<u64, u64> },
+}
+
+impl Input {
+    fn range(min: u64, max: u64) -> Self {
+        Input::Range { min, len: max - min + 1, moved: HashMap::new() }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Input::Lines(lines) => lines.len(),
+            Input::Range { len, .. } => *len as usize,
+        }
+    }
+
+    fn swap(&mut self, i: usize, j: usize) {
+        match self {
+            Input::Lines(lines) => lines.swap(i, j),
+            Input::Range { min, moved, .. } => {
+                if i == j { return; }
+                let (i, j) = (i as u64, j as u64);
+                let a = *moved.get(&i).unwrap_or(&(*min + i));
+                let b = *moved.get(&j).unwrap_or(&(*min + j));
+                moved.insert(i, b);
+                moved.insert(j, a);
+            }
+        }
+    }
+
+    fn write_at<W: Write>(&self, i: usize, out: &mut W) -> io::Result<()> {
+        match self {
+            Input::Lines(lines) => out.write_all(&lines[i]),
+            Input::Range { min, moved, .. } => {
+                let i = i as u64;
+                let value = *moved.get(&i).unwrap_or(&(min + i));
+                writeln!(out, "{}", value)
+            }
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let opts = match parse_args() {
         Ok(o) => o,
         Err(e) => { eprintln!("shuf: {}", e); return ExitCode::from(1); }
     };
 
-    let mut lines: Vec<Vec<u8>> = Vec::new();
     let mut had_error = false;
-    if opts.files.is_empty() || (opts.files.len() == 1 && opts.files[0].as_os_str() == "-") {
-        if let Err(e) = read_lines(io::stdin().lock(), &mut lines) { eprintln!("shuf: {}", e); had_error = true; }
+    let mut input = if let Some((min, max)) = opts.input_range {
+        Input::range(min, max)
     } else {
-        for path in &opts.files {
-            if path.as_os_str() == "-" {
-                if let Err(e) = read_lines(io::stdin().lock(), &mut lines) { eprintln!("shuf: -: {}", e); had_error = true; }
-            } else {
-                match File::open(path) {
-                    Ok(f) => { if let Err(e) = read_lines(BufReader::new(f), &mut lines) { eprintln!("shuf: {}: {}", path.display(), e); had_error = true; } }
-                    Err(e) => { eprintln!("shuf: {}: {}", path.display(), e); had_error = true; }
+        let mut lines: Vec<Vec<u8>> = Vec::new();
+        if opts.echo {
+            // With -e, operands are the input lines; there is no stdin input.
+            for arg in &opts.files {
+                let mut line = arg.as_os_str().as_encoded_bytes().to_vec();
+                line.push(b'\n');
+                lines.push(line);
+            }
+        } else if opts.files.is_empty() || (opts.files.len() == 1 && opts.files[0].as_os_str() == "-") {
+            if let Err(e) = read_lines(io::stdin().lock(), &mut lines) { eprintln!("shuf: {}", e); had_error = true; }
+        } else {
+            for path in &opts.files {
+                if path.as_os_str() == "-" {
+                    if let Err(e) = read_lines(io::stdin().lock(), &mut lines) { eprintln!("shuf: -: {}", e); had_error = true; }
+                } else {
+                    match File::open(path) {
+                        Ok(f) => { if let Err(e) = read_lines(BufReader::new(f), &mut lines) { eprintln!("shuf: {}: {}", path.display(), e); had_error = true; } }
+                        Err(e) => { eprintln!("shuf: {}: {}", path.display(), e); had_error = true; }
+                    }
                 }
             }
         }
-    }
+        Input::Lines(lines)
+    };
 
     let stdout = io::stdout();
-    let mut out = io::BufWriter::new(stdout.lock());
+    let mut out: Box<dyn Write + '_> = match &opts.output {
+        Some(path) => match File::create(path) {
+            Ok(file) => Box::new(io::BufWriter::new(file)),
+            Err(e) => { eprintln!("shuf: {}: {}", path.display(), e); return ExitCode::from(1); }
+        },
+        None => Box::new(io::BufWriter::new(stdout.lock())),
+    };
 
-    if lines.is_empty() {
+    if input.len() == 0 {
         return if had_error { ExitCode::from(1) } else { ExitCode::from(0) };
     }
 
@@ -230,23 +375,23 @@ fn main() -> ExitCode {
         }
     };
 
-    let count = opts.head_count.unwrap_or(lines.len());
+    let n = input.len();
+    let count = opts.head_count.unwrap_or(n);
     if opts.repeat {
         for _ in 0..count {
-            let idx = rng.choose(lines.len());
-            if let Err(e) = out.write_all(&lines[idx]) { eprintln!("shuf: {}", e); return ExitCode::from(1); }
+            let idx = rng.choose(n);
+            if let Err(e) = input.write_at(idx, &mut out) { eprintln!("shuf: {}", e); return ExitCode::from(1); }
         }
     } else {
         // Match GNU's partial Fisher-Yates permutation: select `take`
         // positions from the front, swapping each with a random later slot.
-        let take = count.min(lines.len());
-        let n = lines.len();
+        let take = count.min(n);
         for i in 0..take {
             let j = i + rng.choose(n - i);
-            lines.swap(i, j);
+            input.swap(i, j);
         }
-        for line in lines.iter().take(take) {
-            if let Err(e) = out.write_all(line) { eprintln!("shuf: {}", e); return ExitCode::from(1); }
+        for i in 0..take {
+            if let Err(e) = input.write_at(i, &mut out) { eprintln!("shuf: {}", e); return ExitCode::from(1); }
         }
     }
 

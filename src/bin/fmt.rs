@@ -25,17 +25,6 @@ fn advance_width(from: usize, s: &str) -> usize {
     col
 }
 
-fn line_width(tokens: &[(String, String)], indent: &str) -> usize {
-    let mut col = advance_width(0, indent);
-    for (i, (word, sep)) in tokens.iter().enumerate() {
-        if i > 0 {
-            col = advance_width(col, sep);
-        }
-        col = advance_width(col, word);
-    }
-    col
-}
-
 fn parse_args() -> Result<Options, String> {
     let mut width: usize = 75;
     let mut collapse_spaces = false;
@@ -100,17 +89,51 @@ fn parse_args() -> Result<Options, String> {
     Ok(Options { width, collapse_spaces, split_only, tagged, files })
 }
 
-// (word, whitespace before it, first word of an input line)
-fn words_with_separators(line: &str) -> Vec<(String, String, bool)> {
-    let mut result = Vec::new();
+struct Token {
+    word: String,
+    sep: String,
+    width: usize,
+    paren: bool,
+    punct: bool,
+    period: bool,
+    final_word: bool,
+}
+
+fn is_punct(c: char) -> bool {
+    c.is_ascii_punctuation() || (!c.is_ascii() && !c.is_alphanumeric() && !c.is_whitespace())
+}
+
+// Mimic GNU's classification of punctuation attached to a word.
+fn word_flags(word: &str) -> (bool, bool, bool) {
+    let first = word.chars().next().unwrap_or(' ');
+    let paren = matches!(first, '(' | '[' | '\'' | '`' | '"');
+    let last = word.chars().last().unwrap_or(' ');
+    let punct = is_punct(last);
+    let core = word.trim_end_matches(|c| matches!(c, ')' | ']' | '\'' | '"'));
+    let period = core.chars().last().map_or(false, |c| matches!(c, '.' | '?' | '!'));
+    (paren, punct, period)
+}
+
+// Split one input line into words with their preceding whitespace.
+fn tokenize_line(line: &str) -> Vec<Token> {
+    let mut result: Vec<Token> = Vec::new();
     let mut sep = String::new();
     let mut word = String::new();
-    let mut line_start = true;
     for c in line.chars() {
         if c.is_whitespace() {
             if !word.is_empty() {
-                result.push((std::mem::take(&mut word), std::mem::take(&mut sep), line_start));
-                line_start = false;
+                let width = advance_width(0, &word);
+                let (paren, punct, period) = word_flags(&word);
+                let sep_width = advance_width(0, &sep);
+                result.push(Token {
+                    word: std::mem::take(&mut word),
+                    sep: std::mem::take(&mut sep),
+                    width,
+                    paren,
+                    punct,
+                    period,
+                    final_word: period && sep_width > 1,
+                });
             }
             sep.push(c);
         } else {
@@ -118,9 +141,26 @@ fn words_with_separators(line: &str) -> Vec<(String, String, bool)> {
         }
     }
     if !word.is_empty() {
-        result.push((word, sep, line_start));
+        let width = advance_width(0, &word);
+        let (paren, punct, period) = word_flags(&word);
+        let final_word = period && advance_width(0, &sep) > 1;
+        result.push(Token {
+            word,
+            sep,
+            width,
+            paren,
+            punct,
+            period,
+            final_word,
+        });
     }
     result
+}
+
+// Cost of being D columns away from the goal; squared as in GNU fmt.
+fn square_cost(d: i128) -> i128 {
+    let d = d.saturating_mul(10);
+    d.saturating_mul(d)
 }
 
 fn process<R: BufRead, W: Write>(
@@ -136,74 +176,94 @@ fn process<R: BufRead, W: Write>(
 
     let flush_para = |paragraph: &mut Vec<String>, out: &mut W| -> io::Result<()> {
         if paragraph.is_empty() { return Ok(()); }
-        let mut tokens: Vec<(String, String, bool)> = Vec::new();
+        let mut tokens: Vec<Token> = Vec::new();
         for (i, text) in paragraph.iter().enumerate() {
-            for (word, sep, start) in words_with_separators(text) {
+            for (j, mut tok) in tokenize_line(text).into_iter().enumerate() {
                 // Joining two input lines always uses one blank.
-                let sep = if i > 0 && start { " ".to_string() } else { sep };
-                tokens.push((word, sep, start && i == 0));
+                if i > 0 && j == 0 || collapse_spaces && !(i == 0 && j == 0) {
+                    tok.sep = " ".to_string();
+                }
+                tokens.push(tok);
             }
         }
         paragraph.clear();
         if tokens.is_empty() { return Ok(()); }
-
-        let indent = tokens[0].1.clone();
-        let indent_len = indent.chars().count();
-
-        let mut lines: Vec<Vec<(String, String)>> = Vec::new();
-        let mut cur: Vec<(String, String)> = Vec::new();
-        let mut cur_len = indent_len;
-        for (i, (word, sep, _)) in tokens.iter().enumerate() {
-            let sep = if collapse_spaces { " ".to_string() } else { sep.clone() };
-            if i == 0 {
-                cur.push((word.clone(), String::new()));
-                cur_len = advance_width(cur_len, word);
-                continue;
-            }
-            let after_sep = advance_width(cur_len, &sep);
-            let after_word = advance_width(after_sep, word);
-            if after_word <= width {
-                cur.push((word.clone(), sep));
-                cur_len = after_word;
-            } else {
-                lines.push(std::mem::take(&mut cur));
-                cur.push((word.clone(), String::new()));
-                cur_len = advance_width(indent_len, word);
-            }
+        if let Some(last) = tokens.last_mut() {
+            last.period = true;
+            last.final_word = true;
         }
-        lines.push(cur);
 
-        // GNU fmt avoids a very short final line by moving one word from the
-        // previous line when it fits.
-        if lines.len() >= 2 {
-            let last_idx = lines.len() - 1;
-            let last_len = line_width(&lines[last_idx], &indent);
-            if lines[last_idx].len() == 1
-                && last_len < width / 2
-                && lines[last_idx - 1].len() > 1
-            {
-                let moved = lines[last_idx - 1].pop().unwrap();
-                let candidate = last_len + 1 + moved.0.chars().count();
-                if candidate <= width {
-                    let leading = lines[last_idx][0].1.clone();
-                    lines[last_idx].insert(0, (moved.0, leading));
-                    if lines[last_idx].len() > 1 {
-                        lines[last_idx][1].1 = " ".to_string();
+        let indent = tokens[0].sep.clone();
+        let indent_width = advance_width(0, &indent) as i128;
+        let n = tokens.len();
+        let limit = width as i128;
+        // GNU fmt prefers lines about 93.5% of the maximum width, and uses
+        // dynamic programming instead of a purely greedy break, so that
+        // short final lines are avoided without wrapping other lines early.
+        let goal = limit * 187 / 200;
+        const INF: i128 = i128::MAX / 8;
+
+        let mut best = vec![INF; n + 1];
+        let mut next_break = vec![n; n + 1];
+        let mut line_len = vec![limit; n + 1];
+        best[n] = 0;
+
+        for start in (0..n).rev() {
+            let mut best_cost = INF;
+            let mut len = indent_width + tokens[start].width as i128;
+            let mut w = start;
+            loop {
+                w += 1;
+                let mut cost = 0i128;
+                if w < n {
+                    cost = cost.saturating_add(square_cost(goal - len));
+                    if next_break[w] != n {
+                        cost = cost.saturating_add(square_cost(len - line_len[w]) / 2);
                     }
-                } else {
-                    lines[last_idx - 1].push(moved);
+                }
+                cost = cost.saturating_add(best[w]);
+                if cost < best_cost {
+                    best_cost = cost;
+                    next_break[start] = w;
+                    line_len[start] = len;
+                }
+                if w == n { break; }
+                let after_sep = advance_width(len as usize, &tokens[w].sep) as i128;
+                len = after_sep + tokens[w].width as i128;
+                if len > limit { break; }
+            }
+
+            let mut base = 4900i128;
+            if start > 0 {
+                let prev = start - 1;
+                if tokens[prev].period {
+                    if tokens[prev].final_word { base -= 2500; } else { base += 360000; }
+                } else if tokens[prev].punct {
+                    base -= 1600;
+                } else if start > 1 && tokens[start - 2].final_word {
+                    base += 40000 / (tokens[prev].width as i128 + 2);
                 }
             }
+            if tokens[start].paren {
+                base -= 1600;
+            } else if tokens[start].final_word {
+                base += 22500 / (tokens[start].width as i128 + 2);
+            }
+            best[start] = best_cost.saturating_add(base);
         }
 
-        for line in lines {
+        let mut pos = 0;
+        while pos < n {
+            let end = next_break[pos];
             let mut rendered = indent.clone();
-            for (word, sep) in line {
-                rendered.push_str(&sep);
-                rendered.push_str(&word);
+            rendered.push_str(&tokens[pos].word);
+            for tok in &tokens[pos + 1..end] {
+                rendered.push_str(&tok.sep);
+                rendered.push_str(&tok.word);
             }
             out.write_all(rendered.as_bytes())?;
             out.write_all(b"\n")?;
+            pos = end;
         }
         Ok(())
     };
