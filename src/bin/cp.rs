@@ -21,6 +21,7 @@ Copy SOURCE to DEST, or multiple SOURCE(s) to DIRECTORY.\n\
   -n, --no-clobber             do not overwrite an existing file\n\
   -p                           same as --preserve=mode,ownership,timestamps\n\
       --preserve[=ATTR_LIST]   preserve mode,ownership,timestamps,links,all\n\
+      --no-preserve=ATTR_LIST  don't preserve the specified attributes\n\
   -R, -r, --recursive          copy directories recursively\n\
       --reflink[=WHEN]         control clone/CoW copies (auto,always,never)\n\
       --sparse[=WHEN]          control creation of sparse files\n\
@@ -59,6 +60,9 @@ struct Options {
     preserve_ownership: bool,
     preserve_timestamps: bool,
     preserve_links: bool,
+    // GNU cp gives a newly created file the default (0666 & ~umask) mode when
+    // --no-preserve=mode (or --no-preserve=all) is in effect for mode.
+    default_mode: bool,
     reflink: When,
     sparse: When,
     target_dir: Option<PathBuf>,
@@ -82,6 +86,32 @@ fn parse_backup_control(value: &str) -> Result<BackupMode, String> {
     }
 }
 
+fn set_preserve_attrs(opts: &mut Options, attrs: &str, preserve: bool) -> Result<(), String> {
+    for attr in attrs.split(',') {
+        match attr {
+            "mode" => {
+                opts.preserve_mode = preserve;
+                opts.default_mode = !preserve;
+            }
+            "ownership" => opts.preserve_ownership = preserve,
+            "timestamps" => opts.preserve_timestamps = preserve,
+            "links" => opts.preserve_links = preserve,
+            // context and xattr are never copied by this implementation, so
+            // accepting them here only needs to clear them when negated.
+            "context" | "xattr" => {}
+            "all" => {
+                opts.preserve_mode = preserve;
+                opts.preserve_ownership = preserve;
+                opts.preserve_timestamps = preserve;
+                opts.preserve_links = preserve;
+                opts.default_mode = !preserve;
+            }
+            _ => return Err(format!("invalid attribute: {}", attr)),
+        }
+    }
+    Ok(())
+}
+
 fn parse_args() -> Result<Options, String> {
     let mut opts = Options {
         recursive: false,
@@ -95,6 +125,7 @@ fn parse_args() -> Result<Options, String> {
         preserve_ownership: false,
         preserve_timestamps: false,
         preserve_links: false,
+        default_mode: false,
         reflink: When::Never,
         sparse: When::Auto,
         target_dir: None,
@@ -126,29 +157,24 @@ fn parse_args() -> Result<Options, String> {
                 std::process::exit(0);
             }
 
-            if arg.starts_with("--preserve=") {
-                let attrs = &arg[11..];
-                for attr in attrs.split(',') {
-                    match attr {
-                        "mode" => opts.preserve_mode = true,
-                        "ownership" => opts.preserve_ownership = true,
-                        "timestamps" => opts.preserve_timestamps = true,
-                        "links" => opts.preserve_links = true,
-                        "all" => {
-                            opts.preserve_mode = true;
-                            opts.preserve_ownership = true;
-                            opts.preserve_timestamps = true;
-                            opts.preserve_links = true;
-                        }
-                        _ => return Err(format!("invalid attribute: {}", attr)),
-                    }
-                }
+            if let Some(attrs) = arg.strip_prefix("--preserve=") {
+                set_preserve_attrs(&mut opts, attrs, true)?;
                 continue;
             }
             if arg == "--preserve" {
                 opts.preserve_mode = true;
                 opts.preserve_ownership = true;
                 opts.preserve_timestamps = true;
+                opts.default_mode = false;
+                continue;
+            }
+            if let Some(attrs) = arg.strip_prefix("--no-preserve=") {
+                set_preserve_attrs(&mut opts, attrs, false)?;
+                continue;
+            }
+            if arg == "--no-preserve" {
+                let attrs = args.next().ok_or("--no-preserve requires an argument")?;
+                set_preserve_attrs(&mut opts, &attrs, false)?;
                 continue;
             }
             if arg.starts_with("--reflink=") {
@@ -252,6 +278,7 @@ fn parse_args() -> Result<Options, String> {
                         opts.preserve_mode = true;
                         opts.preserve_ownership = true;
                         opts.preserve_timestamps = true;
+                        opts.default_mode = false;
                     }
                     'd' => {
                         opts.preserve_links = true;
@@ -265,6 +292,7 @@ fn parse_args() -> Result<Options, String> {
                         opts.preserve_mode = true;
                         opts.preserve_ownership = true;
                         opts.preserve_timestamps = true;
+                        opts.default_mode = false;
                     }
                     'r' | 'R' => opts.recursive = true,
                     'b' => opts.backup = BackupMode::Simple,
@@ -660,7 +688,7 @@ fn copy_file(src: &Path, dest: &Path, meta: &fs::Metadata, opts: &Options) -> io
     let mut dest_file = OpenOptions::new()
         .write(true)
         .create(true)
-        .mode(meta.mode())
+        .mode(if opts.default_mode { 0o666 } else { meta.mode() })
         .open(dest)?;
 
     let src_fd = src_file.as_raw_fd();
@@ -838,7 +866,7 @@ fn copy_dir_inner(
         }
     }
 
-    if created || opts.preserve_mode {
+    if (created && !opts.default_mode) || opts.preserve_mode {
         // Restore the source mode after copying (the temporary 0700 was only
         // to make a read-only source directory writable during the copy).
         unsafe {
