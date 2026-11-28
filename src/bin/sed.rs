@@ -59,7 +59,7 @@ enum Command {
     Change(String),
     Transliterate(Vec<char>, Vec<char>),
     Number,
-    Quit,
+    Quit(usize),
     Next,
     NextLine,
     Hold(bool),
@@ -613,7 +613,10 @@ fn parse_instruction(raw: &str, mode: Mode) -> Result<Instruction, String> {
             Command::Transliterate(src.chars().collect(), dst.chars().collect())
         }
         b'=' => Command::Number,
-        b'q' => Command::Quit,
+        b'q' => {
+            let code = rest.trim().parse().unwrap_or(0);
+            Command::Quit(code)
+        }
         b'n' => Command::Next,
         b'N' => Command::NextLine,
         b'h' => Command::Hold(false),
@@ -716,6 +719,7 @@ struct SedState {
     last_re: Option<Regex>,
     substituted: bool,
     quit: bool,
+    exit_code: usize,
     auto_print: bool,
     /// Set by `D` when the script must restart on the current pattern space.
     restart: bool,
@@ -874,7 +878,8 @@ fn run_script(
                         .map(|c| src.iter().position(|&s| s == c).map(|i| dst.get(i).copied().unwrap_or(c)).unwrap_or(c))
                         .collect();
                 }
-                Command::Quit => {
+                Command::Quit(code) => {
+                    state.exit_code = code;
                     if !quiet && state.auto_print {
                         write_line(out, &state.pattern, delim)?;
                     }
@@ -1036,6 +1041,7 @@ fn new_state() -> SedState {
         last_re: None,
         substituted: false,
         quit: false,
+        exit_code: 0,
         auto_print: true,
         restart: false,
         appended: Vec::new(),
@@ -1120,11 +1126,10 @@ fn main() {
         .collect();
     let total_lines: usize = file_lines.iter().map(Vec::len).sum();
 
-    let stdout = io::stdout();
-    let mut out = io::BufWriter::new(stdout.lock());
+    let mut out: Vec<u8> = Vec::new();
     let mut state = new_state();
     let mut base = 0usize;
-    for ((name, _), lines) in inputs.iter().zip(file_lines.iter()) {
+    for ((name, input), lines) in inputs.iter().zip(file_lines.iter()) {
         if state.quit {
             break;
         }
@@ -1148,6 +1153,9 @@ fn main() {
                 &mut state,
             )
             .ok();
+            if delim == 0 && !input.ends_with('\0') && edited.last() == Some(&0) {
+                edited.pop();
+            }
             let target = match suffix {
                 None => PathBuf::from(name.as_deref().unwrap_or("-")),
                 Some(s) => {
@@ -1176,5 +1184,15 @@ fn main() {
             .ok();
         }
         base += lines.len();
+    }
+    if delim == 0
+        && !inputs.last().is_some_and(|(_, input)| input.ends_with('\0'))
+        && out.last() == Some(&0)
+    {
+        out.pop();
+    }
+    io::stdout().write_all(&out).ok();
+    if state.exit_code != 0 {
+        std::process::exit(state.exit_code as i32);
     }
 }

@@ -19,7 +19,7 @@ enum Pred {
     Size(char, i8, i64),
     Time(char, i8, i64),
     Newer(PathBuf),
-    NewerMt(i64, u32),
+    NewerXY(char, i64, u32),
     SameFile(u64, u64),
     Inum(i8, i64),
     Perm(u32, u8),
@@ -295,10 +295,15 @@ impl ExprParser {
                 Pred::Time('C', s, n)
             }
             "-newer" => Pred::Newer(PathBuf::from(self.need_arg(&flag))),
-            "-newermt" => {
+            "-newermt" | "-newerat" | "-newerct" => {
                 let v = self.need_arg(&flag);
                 let (secs, nanos) = parse_date(&v).unwrap_or_else(|| usage(&format!("invalid date '{v}' to '{flag}'")));
-                Pred::NewerMt(secs, nanos)
+                let kind = match flag.as_str() {
+                    "-newerat" => 'a',
+                    "-newerct" => 'c',
+                    _ => 'm',
+                };
+                Pred::NewerXY(kind, secs, nanos)
             }
             "-samefile" => {
                 let name = self.need_arg(&flag);
@@ -388,6 +393,7 @@ struct Tm {
 
 extern "C" {
     fn localtime_r(timep: *const i64, result: *mut Tm) -> *mut Tm;
+    fn strftime(s: *mut i8, max: usize, format: *const i8, tm: *const Tm) -> usize;
 }
 
 fn local_offset(secs: i64) -> i64 {
@@ -398,6 +404,23 @@ fn local_offset(secs: i64) -> i64 {
             0
         } else {
             tm.tm_gmtoff
+        }
+    }
+}
+
+fn strftime_field(secs: i64, code: char) -> String {
+    let fmt = [b'%', code as u8, 0u8];
+    let mut buf = [0u8; 256];
+    unsafe {
+        let mut tm: Tm = std::mem::zeroed();
+        if localtime_r(&secs, &mut tm).is_null() {
+            return String::new();
+        }
+        let n = strftime(buf.as_mut_ptr() as *mut i8, buf.len(), fmt.as_ptr() as *const i8, &tm);
+        if n == 0 {
+            String::new()
+        } else {
+            String::from_utf8_lossy(&buf[..n]).into_owned()
         }
     }
 }
@@ -836,30 +859,68 @@ fn glob_match(pat: &str, text: &str, ignore_case: bool) -> bool {
     Regex::new(&p, Mode::Ere).map(|r| r.is_match(&t)).unwrap_or_else(|_| re.is_match(text))
 }
 
-fn file_type(path: &Path) -> char {
-    match fs::symlink_metadata(path) {
-        Ok(m) => {
-            let ft = m.file_type();
-            if ft.is_symlink() {
-                'l'
-            } else if ft.is_dir() {
-                'd'
-            } else if ft.is_file() {
-                'f'
-            } else if ft.is_block_device() {
-                'b'
-            } else if ft.is_char_device() {
-                'c'
-            } else if ft.is_fifo() {
-                'p'
-            } else if ft.is_socket() {
-                's'
-            } else {
-                '?'
-            }
-        }
-        Err(_) => '?',
+fn file_type_char(ft: fs::FileType) -> char {
+    if ft.is_symlink() {
+        'l'
+    } else if ft.is_dir() {
+        'd'
+    } else if ft.is_file() {
+        'f'
+    } else if ft.is_block_device() {
+        'b'
+    } else if ft.is_char_device() {
+        'c'
+    } else if ft.is_fifo() {
+        'p'
+    } else if ft.is_socket() {
+        's'
+    } else {
+        '?'
     }
+}
+
+fn file_type(path: &Path) -> char {
+    fs::symlink_metadata(path).map(|m| file_type_char(m.file_type())).unwrap_or('?')
+}
+
+fn target_type(path: &Path) -> char {
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => fs::metadata(path)
+            .map(|m| file_type_char(m.file_type()))
+            .unwrap_or('N'),
+        _ => file_type(path),
+    }
+}
+
+fn stat_time(m: &fs::Metadata, kind: char) -> Option<(i64, u32)> {
+    match kind {
+        'T' | 'm' => m
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| (d.as_secs() as i64, d.subsec_nanos())),
+        'A' | 'a' => m
+            .accessed()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| (d.as_secs() as i64, d.subsec_nanos())),
+        'C' | 'c' => Some((m.ctime(), m.ctime_nsec() as u32)),
+        _ => None,
+    }
+}
+
+fn passwd_name(file: &str, id: u32) -> Option<String> {
+    let data = fs::read_to_string(file).ok()?;
+    for line in data.lines() {
+        let mut fields = line.split(':');
+        let name = fields.next()?;
+        let _ = fields.next()?;
+        let uid = fields.next()?;
+        if uid.parse::<u32>().ok() == Some(id) {
+            return Some(name.to_string());
+        }
+    }
+    None
 }
 
 fn size_units(size: u64, unit: char) -> i64 {
@@ -922,14 +983,8 @@ fn eval_pred(p: &Pred, ctx: &mut Ctx) -> bool {
             let (Some(m), Some(o)) = (meta.as_ref(), fs::metadata(other).ok()) else { return false };
             m.modified().ok() > o.modified().ok()
         }
-        Pred::NewerMt(secs, nanos) => match &meta {
-            Some(m) => match m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()) {
-                Some(d) => {
-                    let stamp = (d.as_secs() as i64, d.subsec_nanos());
-                    stamp > (*secs, *nanos)
-                }
-                None => false,
-            },
+        Pred::NewerXY(kind, secs, nanos) => match &meta {
+            Some(m) => stat_time(m, *kind).map(|stamp| stamp > (*secs, *nanos)).unwrap_or(false),
             None => false,
         },
         Pred::SameFile(dev, ino) => meta
@@ -1052,6 +1107,7 @@ fn format_printf(fmt: &str, path: &Path, root: &Path, meta: Option<&fs::Metadata
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| ".".to_string());
     let ty = file_type(path).to_string();
+    let target_ty = target_type(path).to_string();
     let mut out = String::new();
     let mut chars = fmt.chars().peekable();
     while let Some(c) = chars.next() {
@@ -1082,26 +1138,57 @@ fn format_printf(fmt: &str, path: &Path, root: &Path, meta: Option<&fs::Metadata
             'f' => name.clone(),
             'h' => parent.clone(),
             'y' => ty.clone(),
+            'Y' => target_ty.clone(),
             's' => meta.map(|m| m.len().to_string()).unwrap_or_default(),
             'n' => meta.map(|m| m.nlink().to_string()).unwrap_or_default(),
             'm' => meta.map(|m| format!("{:o}", m.permissions().mode() & 0o7777)).unwrap_or_default(),
-            'T' => {
-                if chars.peek() == Some(&'@') {
-                    chars.next();
-                    meta.and_then(|m| m.modified().ok())
-                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                        .map(|d| format!("{}.{:09}", d.as_secs(), d.subsec_nanos()))
-                        .unwrap_or_default()
-                } else {
-                    String::new()
+            'u' => meta
+                .map(|m| passwd_name("/etc/passwd", m.uid()).unwrap_or_else(|| m.uid().to_string()))
+                .unwrap_or_default(),
+            'g' => meta
+                .map(|m| passwd_name("/etc/group", m.gid()).unwrap_or_else(|| m.gid().to_string()))
+                .unwrap_or_default(),
+            'k' => meta.map(|m| (m.blocks() / 2).to_string()).unwrap_or_default(),
+            'b' => meta.map(|m| m.blocks().to_string()).unwrap_or_default(),
+            'l' => fs::read_link(path)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            'D' => meta.map(|m| m.dev().to_string()).unwrap_or_default(),
+            'i' => meta.map(|m| m.ino().to_string()).unwrap_or_default(),
+            'T' | 'A' | 'C' => {
+                let Some(field) = chars.next() else {
+                    out.push('%');
+                    out.push(spec);
+                    break;
+                };
+                let stamp = meta.and_then(|m| stat_time(m, spec));
+                match field {
+                    '@' => stamp
+                        .map(|(secs, nanos)| format!("{secs}.{:010}", nanos as u64 * 10))
+                        .unwrap_or_default(),
+                    '+' => match stamp {
+                        Some((secs, nanos)) => format!(
+                            "{}+{}.{:010}",
+                            strftime_field(secs, 'F'),
+                            strftime_field(secs, 'T').split('.').next().unwrap_or(""),
+                            nanos as u64 * 10
+                        ),
+                        None => String::new(),
+                    },
+                    c if c.is_ascii() => match stamp {
+                        Some((secs, nanos)) => {
+                            let base = strftime_field(secs, c);
+                            match c {
+                                'S' | 'T' => format!("{base}.{:010}", nanos as u64 * 10),
+                                _ => base,
+                            }
+                        }
+                        None => String::new(),
+                    },
+                    c => format!("%{spec}{c}"),
                 }
             }
             'd' => parent.clone(),
-            'D' => path
-                .canonicalize()
-                .ok()
-                .and_then(|p| p.parent().map(|p| p.to_string_lossy().into_owned()))
-                .unwrap_or_default(),
             '\n' => "\n".to_string(),
             '\t' => "\t".to_string(),
             '\\' => "\\".to_string(),

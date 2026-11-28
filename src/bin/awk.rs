@@ -20,8 +20,11 @@ impl Val {
         }
     }
     fn text(&self) -> String {
+        self.text_with("%.6g")
+    }
+    fn text_with(&self, fmt: &str) -> String {
         match self {
-            Val::Num(n) => format_num(*n),
+            Val::Num(n) => format_num_fmt(*n, fmt),
             Val::Str(s) => s.clone(),
         }
     }
@@ -41,7 +44,7 @@ fn parse_num(s: &str) -> f64 {
     t.parse::<f64>().unwrap_or(0.0)
 }
 
-fn format_num(n: f64) -> String {
+fn format_num_fmt(n: f64, fmt: &str) -> String {
     if n.is_nan() {
         return "nan".to_string();
     }
@@ -51,8 +54,80 @@ fn format_num(n: f64) -> String {
     if n == n.trunc() && n.abs() < 1e15 {
         return format!("{:.0}", n);
     }
-    let s = format!("{n:.6}");
-    s.trim_end_matches('0').trim_end_matches('.').to_string()
+    format_with_g_fmt(n, fmt)
+}
+
+fn format_with_g_fmt(n: f64, fmt: &str) -> String {
+    // Minimal AWK-style %g: parse precision from formats like %.6g / %g.
+    let bytes = fmt.as_bytes();
+    let mut i = 0usize;
+    if i < bytes.len() && bytes[i] == b'%' {
+        i += 1;
+    }
+    while i < bytes.len() && matches!(bytes[i], b'-' | b'+' | b' ' | b'#' | b'0') {
+        i += 1;
+    }
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    let mut prec: usize = 6;
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        let mut p = String::new();
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            p.push(bytes[i] as char);
+            i += 1;
+        }
+        if !p.is_empty() {
+            prec = p.parse().unwrap_or(6);
+        }
+    }
+    if prec == 0 {
+        prec = 1;
+    }
+    let spec = bytes.get(i).copied().unwrap_or(b'g');
+    let upper = spec == b'G';
+    let abs = n.abs();
+    let exp = if abs == 0.0 {
+        0i32
+    } else {
+        abs.log10().floor() as i32
+    };
+    let mut s = if exp < -4 || exp >= prec as i32 {
+        let eprec = prec.saturating_sub(1);
+        let mut s = if upper {
+            format!("{:.*E}", eprec, abs)
+        } else {
+            format!("{:.*e}", eprec, abs)
+        };
+        if let Some(at) = s.find(if upper { 'E' } else { 'e' }) {
+            let head = s[..=at].to_string();
+            let e: i32 = s[at + 1..].parse().unwrap_or(0);
+            s = format!("{head}{}{:02}", if e < 0 { '-' } else { '+' }, e.abs());
+        }
+        s
+    } else {
+        let decimals = (prec as i32 - 1 - exp).max(0) as usize;
+        format!("{:.*}", decimals, abs)
+    };
+    if s.contains('.') {
+        // trim trailing zeros for %g
+        if let Some(eidx) = s.find(['e', 'E']) {
+            let mut mant = s[..eidx].to_string();
+            let tail = s[eidx..].to_string();
+            if mant.contains('.') {
+                mant = mant.trim_end_matches('0').trim_end_matches('.').to_string();
+            }
+            s = format!("{mant}{tail}");
+        } else {
+            s = s.trim_end_matches('0').trim_end_matches('.').to_string();
+        }
+    }
+    if n.is_sign_negative() && n != 0.0 {
+        format!("-{s}")
+    } else {
+        s
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -90,6 +165,7 @@ enum Stmt {
     Return(Option<Expr>),
     ExprStmt(Expr),
     Delete(String, Box<Expr>),
+    DeleteArray(String),
     Null,
 }
 
@@ -514,12 +590,14 @@ impl Parser {
         }
         if self.eat_ident("delete") {
             if let Tok::Ident(name) = self.next() {
-                self.expect_op("[")?;
-                let key = self.parse_expr(0)?;
-                self.expect_op("]")?;
-                return Ok(Stmt::Delete(name, Box::new(key)));
+                if self.eat_op("[") {
+                    let key = self.parse_expr(0)?;
+                    self.expect_op("]")?;
+                    return Ok(Stmt::Delete(name, Box::new(key)));
+                }
+                return Ok(Stmt::DeleteArray(name));
             }
-            return Err("expected array element after delete".into());
+            return Err("expected array name after delete".into());
         }
         Ok(Stmt::ExprStmt(self.parse_expr(0)?))
     }
@@ -838,6 +916,17 @@ impl Interp {
         }
     }
 
+    fn convfmt(&self) -> String {
+        self.get("CONVFMT").text()
+    }
+
+    fn val_to_str(&self, v: &Val) -> String {
+        match v {
+            Val::Num(n) => format_num_fmt(*n, &self.convfmt()),
+            Val::Str(s) => s.clone(),
+        }
+    }
+
     fn set(&mut self, name: &str, v: Val) {
         self.vars.insert(name.to_string(), Cell::Scalar(v.clone()));
         if name == "NF" {
@@ -994,8 +1083,10 @@ impl Interp {
             }
             Expr::Binary(op, a, b) => {
                 if *op == ' ' {
-                    let x = self.eval(a)?.text();
-                    let y = self.eval(b)?.text();
+                    let av = self.eval(a)?;
+                    let bv = self.eval(b)?;
+                    let x = self.val_to_str(&av);
+                    let y = self.val_to_str(&bv);
                     return Ok(Val::Str(format!("{x}{y}")));
                 }
                 if *op == '~' || *op == 'N' {
@@ -1084,12 +1175,14 @@ impl Interp {
             (Val::Num(x), Val::Num(y)) => x.partial_cmp(y).unwrap_or(Ordering::Equal),
             (Val::Str(x), Val::Str(y)) => x.cmp(y),
             _ => {
-                let ax = a.num();
-                let bx = b.num();
-                if ax.partial_cmp(&bx).is_some() && (a.text().parse::<f64>().is_ok() && b.text().parse::<f64>().is_ok()) {
-                    ax.partial_cmp(&bx).unwrap()
+                let a_is_num_str = matches!(a, Val::Str(_)) && !a.text().trim().is_empty() && a.text().trim().parse::<f64>().is_ok();
+                let b_is_num_str = matches!(b, Val::Str(_)) && !b.text().trim().is_empty() && b.text().trim().parse::<f64>().is_ok();
+                let a_num = matches!(a, Val::Num(_)) || a_is_num_str;
+                let b_num = matches!(b, Val::Num(_)) || b_is_num_str;
+                if a_num && b_num {
+                    a.num().partial_cmp(&b.num()).unwrap_or(Ordering::Equal)
                 } else {
-                    a.text().cmp(&b.text())
+                    self.val_to_str(a).cmp(&self.val_to_str(b))
                 }
             }
         };
@@ -1100,7 +1193,17 @@ impl Interp {
         match (a, b) {
             (Val::Num(x), Val::Num(y)) => (x - y).abs() < f64::EPSILON,
             (Val::Str(x), Val::Str(y)) => x == y,
-            _ => a.text() == b.text(),
+            _ => {
+                let a_is_num_str = matches!(a, Val::Str(_)) && !a.text().trim().is_empty() && a.text().trim().parse::<f64>().is_ok();
+                let b_is_num_str = matches!(b, Val::Str(_)) && !b.text().trim().is_empty() && b.text().trim().parse::<f64>().is_ok();
+                let a_num = matches!(a, Val::Num(_)) || a_is_num_str;
+                let b_num = matches!(b, Val::Num(_)) || b_is_num_str;
+                if a_num && b_num {
+                    (a.num() - b.num()).abs() < f64::EPSILON
+                } else {
+                    self.val_to_str(a) == self.val_to_str(b)
+                }
+            }
         }
     }
 
@@ -1121,7 +1224,7 @@ impl Interp {
             }
             Expr::Field(idx) => {
                 let n = self.eval(idx)?.num() as usize;
-                self.set_field(n, value.text());
+                self.set_field(n, self.val_to_str(&value));
             }
             _ => return Err("invalid assignment target".into()),
         }
@@ -1175,12 +1278,16 @@ impl Interp {
         }
         Ok(match name {
             "length" => {
-                let s = if vals.is_empty() {
-                    self.fields.first().cloned().unwrap_or_default()
-                } else {
-                    vals[0].text()
-                };
-                Val::Num(s.chars().count() as f64)
+                if vals.is_empty() {
+                    let s = self.fields.first().cloned().unwrap_or_default();
+                    return Ok(Val::Num(s.chars().count() as f64));
+                }
+                if let Some(Expr::Var(name)) = args.first() {
+                    if let Some(Cell::Array(a)) = self.vars.get(name) {
+                        return Ok(Val::Num(a.len() as f64));
+                    }
+                }
+                Val::Num(vals[0].text().chars().count() as f64)
             }
             "substr" => {
                 let s = vals.first().map(|v| v.text()).unwrap_or_default();
@@ -1318,9 +1425,27 @@ impl Interp {
                 Val::Num(0.0)
             }
             "system" => {
-                let cmd = vals.first().map(|v| v.text()).unwrap_or_default();
-                let status = std::process::Command::new("sfsh").arg("-c").arg(cmd).status().ok();
-                Val::Num(status.map(|s| s.code().unwrap_or(0) as f64 * 256.0).unwrap_or(-1.0))
+                let cmd = vals.first().map(|v| self.val_to_str(v)).unwrap_or_default();
+                let status = std::process::Command::new("sfsh").arg("-c").arg(&cmd).status();
+                let code = match status {
+                    Ok(s) => {
+                        if let Some(c) = s.code() {
+                            c as f64
+                        } else {
+                            #[cfg(unix)]
+                            {
+                                use std::os::unix::process::ExitStatusExt;
+                                s.signal().map(|sig| 128.0 + sig as f64).unwrap_or(127.0)
+                            }
+                            #[cfg(not(unix))]
+                            {
+                                127.0
+                            }
+                        }
+                    }
+                    Err(_) => -1.0,
+                };
+                Val::Num(code)
             }
             "getline" => {
                 // handled in eval for forms with redirection/var; builtin fallback
@@ -1353,8 +1478,13 @@ impl Interp {
             },
             Stmt::Print(args, _redir) => {
                 let mut parts = Vec::new();
+                let ofmt = self.get("OFMT").text();
                 for a in args {
-                    parts.push(self.eval(a).map(|v| v.text()).unwrap_or_default());
+                    let s = self.eval(a).map(|v| match v {
+                        Val::Num(n) => format_num_fmt(n, &ofmt),
+                        Val::Str(s) => s,
+                    }).unwrap_or_default();
+                    parts.push(s);
                 }
                 let ofs = self.get("OFS").text();
                 let ors = self.get("ORS").text();
@@ -1454,6 +1584,10 @@ impl Interp {
                 if let Some(Cell::Array(a)) = self.vars.get_mut(name) {
                     a.remove(&k);
                 }
+                Flow::Normal
+            }
+            Stmt::DeleteArray(name) => {
+                self.vars.insert(name.clone(), Cell::Array(HashMap::new()));
                 Flow::Normal
             }
         }
