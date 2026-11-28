@@ -504,6 +504,14 @@ fn format_number(input: &str, cfg: &Config) -> Result<String, String> {
             let q = num / divisor;
             let label = unit_label(cfg.to, index);
             if q < 10 {
+                if label.is_empty() {
+                    let rounded = round_value(num, divisor, cfg.round, negative);
+                    let mut text = rounded.to_string();
+                    if negative && num != 0 {
+                        text.insert(0, '-');
+                    }
+                    break (text, String::new());
+                }
                 let tenths = round_value(
                     num.checked_mul(10).unwrap_or(u128::MAX),
                     divisor,

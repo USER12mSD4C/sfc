@@ -37,6 +37,7 @@ struct Options {
     zero: bool,
     header: bool,
     ignore_case: bool,
+    check_order: bool,
     files: Vec<PathBuf>,
 }
 
@@ -70,6 +71,7 @@ fn parse_args() -> Result<Options, String> {
         zero: false,
         header: false,
         ignore_case: false,
+        check_order: true,
         files: Vec::new(),
     };
     let mut args = env::args_os().skip(1);
@@ -84,8 +86,8 @@ fn parse_args() -> Result<Options, String> {
                 "--zero-terminated" => { opts.zero = true; continue; }
                 "--header" => { opts.header = true; continue; }
                 "--ignore-case" => { opts.ignore_case = true; continue; }
-                "--nocheck-order" => { continue; }
-                "--check-order" => { continue; }
+                "--nocheck-order" => { opts.check_order = false; continue; }
+                "--check-order" => { opts.check_order = true; continue; }
                 _ => {}
             }
             if arg.starts_with("--") { return Err(format!("unrecognized option '{}'", arg)); }
@@ -204,6 +206,33 @@ fn write_pair<W: Write>(
     out.write_all(if opts.zero { b"\0" } else { b"\n" })
 }
 
+fn check_sorted(
+    lines: &[Vec<u8>],
+    fields: &[Vec<&[u8]>],
+    field: usize,
+    ignore_case: bool,
+    name: &str,
+) -> bool {
+    let mut previous: Option<&[u8]> = None;
+    let mut unsorted = false;
+    for (idx, row) in fields.iter().enumerate() {
+        let current = key(row, field);
+        if let Some(prev) = previous {
+            if cmp_keys(prev, current, ignore_case) == std::cmp::Ordering::Greater {
+                eprintln!(
+                    "join: {}:{}: is not sorted: {}",
+                    name,
+                    idx + 1,
+                    String::from_utf8_lossy(&lines[idx])
+                );
+                unsorted = true;
+            }
+        }
+        previous = Some(current);
+    }
+    unsorted
+}
+
 fn main() {
     let opts = match parse_args() {
         Ok(o) => o,
@@ -231,6 +260,27 @@ fn main() {
     };
     let fields1: Vec<Vec<&[u8]>> = lines1.iter().map(|l| split_fields(l, opts.sep)).collect();
     let fields2: Vec<Vec<&[u8]>> = lines2.iter().map(|l| split_fields(l, opts.sep)).collect();
+
+    let mut unsorted = false;
+    if opts.check_order {
+        unsorted |= check_sorted(
+            &lines1,
+            &fields1,
+            opts.field1,
+            opts.ignore_case,
+            &opts.files[0].to_string_lossy(),
+        );
+        unsorted |= check_sorted(
+            &lines2,
+            &fields2,
+            opts.field2,
+            opts.ignore_case,
+            &opts.files[1].to_string_lossy(),
+        );
+        if unsorted {
+            eprintln!("join: input is not in sorted order");
+        }
+    }
 
     let out = io::stdout();
     let mut out = io::BufWriter::new(out.lock());
@@ -296,4 +346,7 @@ fn main() {
         j += 1;
     }
     let _ = out.flush();
+    if unsorted {
+        std::process::exit(1);
+    }
 }

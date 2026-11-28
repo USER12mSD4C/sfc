@@ -8,6 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 struct Options {
     number_lines: bool,
     width: usize,
+    columns: usize,
     omit_header: bool,
     header: Option<String>,
     page_length: Option<usize>,
@@ -20,6 +21,7 @@ struct Options {
 fn parse_args() -> Result<Options, String> {
     let mut number_lines = false;
     let mut width: usize = 72;
+    let mut columns = 1usize;
     let mut omit_header = false;
     let mut header: Option<String> = None;
     let mut page_length: Option<usize> = None;
@@ -34,6 +36,13 @@ fn parse_args() -> Result<Options, String> {
         if arg == "--" {
             for a in args.by_ref() { files.push(PathBuf::from(a)); }
             break;
+        } else if let Some(val) = arg.strip_prefix("--columns=") {
+            columns = val.parse::<usize>().map_err(|_| "invalid number of columns")?.max(1);
+        } else if arg == "--columns" {
+            let val = args.next().ok_or("option requires an argument -- 'columns'")?;
+            columns = val.to_string_lossy().parse::<usize>().map_err(|_| "invalid number of columns")?.max(1);
+        } else if arg.len() > 1 && arg.starts_with('-') && arg[1..].chars().all(|c| c.is_ascii_digit()) {
+            columns = arg[1..].parse::<usize>().map_err(|_| "invalid number of columns")?.max(1);
         } else if arg == "-n" || arg == "--number" {
             number_lines = true;
         } else if arg == "-t" || arg == "--omit-header" {
@@ -125,6 +134,7 @@ fn parse_args() -> Result<Options, String> {
     Ok(Options {
         number_lines,
         width,
+        columns,
         omit_header: omit_header || page_length.map(|n| n <= 10).unwrap_or(false),
         header,
         page_length,
@@ -281,6 +291,71 @@ fn read_input_lines(path: &PathBuf) -> io::Result<Vec<String>> {
     Ok(lines)
 }
 
+fn process_columns<R: BufRead, W: Write>(
+    reader: R,
+    out: &mut W,
+    opts: &Options,
+    name: &str,
+) -> io::Result<()> {
+    let mut lines = Vec::new();
+    for line in reader.lines() {
+        lines.push(line?);
+    }
+    let page_len = opts.page_length.unwrap_or(66);
+    let body_capacity = page_len.saturating_sub(10).max(1);
+    let header_name = opts.header.as_deref().unwrap_or(name);
+    let ts = format_timestamp(name);
+    let per_page = body_capacity * opts.columns;
+    let mut page = 1usize;
+    let mut start = 0usize;
+
+    loop {
+        if !opts.omit_header {
+            print_header(out, header_name, page, &ts, opts.width)?;
+        }
+        let end = (start + per_page).min(lines.len());
+        let chunk = &lines[start..end];
+
+        // GNU fills each column in turn, taking ceil(remaining / columns)
+        // lines for the current column.
+        let mut bounds = Vec::new();
+        let mut consumed = 0usize;
+        for col in 0..opts.columns {
+            let remaining_cols = opts.columns - col;
+            let take = (chunk.len() - consumed).div_ceil(remaining_cols);
+            bounds.push((consumed, consumed + take));
+            consumed += take;
+        }
+        let rows = bounds[0].1 - bounds[0].0;
+        for row in 0..rows {
+            let cells: Vec<String> = bounds
+                .iter()
+                .map(|&(from, _to)| {
+                    let idx = from + row;
+                    if idx < chunk.len() {
+                        chunk[idx].clone()
+                    } else {
+                        String::new()
+                    }
+                })
+                .collect();
+            let present = bounds.iter().any(|&(from, to)| from + row < to);
+            if present {
+                write_merge_row(out, &cells, opts)?;
+            }
+        }
+        if !opts.omit_header {
+            print_trailer(out, 5 + rows.max(1), page_len)?;
+        }
+        start = end;
+        if start >= lines.len() {
+            break;
+        }
+        page += 1;
+    }
+    Ok(())
+}
+
 fn write_merge_row<W: Write>(out: &mut W, cells: &[String], opts: &Options) -> io::Result<()> {
     let mut col = 0usize;
     for (idx, cell) in cells.iter().enumerate() {
@@ -359,11 +434,18 @@ fn main() -> ExitCode {
 
     for path in &opts.files {
         let name = if path.as_os_str() == "-" { "".to_string() } else { path.to_string_lossy().to_string() };
+        let process = |reader: Box<dyn BufRead>, out: &mut io::BufWriter<io::StdoutLock<'_>>, opts: &Options, name: &str| {
+            if opts.columns > 1 {
+                process_columns(reader, out, opts, name)
+            } else {
+                process_file(reader, out, opts, name)
+            }
+        };
         let res = if path.as_os_str() == "-" {
-            process_file(io::stdin().lock(), &mut out, &opts, &name)
+            process(Box::new(io::stdin().lock()), &mut out, &opts, &name)
         } else {
             match File::open(path) {
-                Ok(f) => process_file(BufReader::new(f), &mut out, &opts, &name),
+                Ok(f) => process(Box::new(BufReader::new(f)), &mut out, &opts, &name),
                 Err(e) => { eprintln!("pr: {}: {}", path.display(), e); had_error = true; continue; }
             }
         };

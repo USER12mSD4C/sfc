@@ -121,6 +121,12 @@ fn parse_args(args: &[OsString]) -> Result<Config, String> {
                             .map_err(|_| format!("od: invalid number of bytes '{value}'"))?,
                     );
                 }
+                b'j' => {
+                    let value = option_value(&body[1..], args, &mut i)?;
+                    cfg.skip = value
+                        .parse()
+                        .map_err(|_| format!("od: invalid skip bytes '{value}'"))?;
+                }
                 b't' => {
                     let value = option_value(&body[1..], args, &mut i)?;
                     cfg.style = style_from_str(&value)?;
