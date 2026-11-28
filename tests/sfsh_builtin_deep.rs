@@ -62,7 +62,7 @@ fn command_v_verbose() {
 #[test]
 fn set_o_lists_options() {
     let o = run("set -o | grep pipefail");
-    assert_eq!(String::from_utf8_lossy(&o.stdout), "pipefail\toff\n");
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "pipefail       \toff\n");
 }
 
 #[test]
