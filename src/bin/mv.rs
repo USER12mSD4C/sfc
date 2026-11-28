@@ -281,8 +281,9 @@ fn main() -> ExitCode {
             if opts.interactive {
                 eprint!("mv: overwrite '{}'? ", final_dest.display());
                 let mut ans = String::new();
-                io::stdin().read_line(&mut ans).unwrap_or(0);
-                if !ans.starts_with('y') && !ans.starts_with('Y') {
+                let read = io::stdin().read_line(&mut ans).unwrap_or(0);
+                if read == 0 || (!ans.starts_with('y') && !ans.starts_with('Y')) {
+                    had_error = true;
                     continue;
                 }
             }
