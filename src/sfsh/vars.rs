@@ -7,6 +7,8 @@ pub struct ShellVars {
     pub arrays: HashMap<String, Vec<String>>,
     pub positional: Vec<String>,
     pub last_status: i32,
+    /// Set when an unbound variable is expanded with `set -u`.
+    pub nounset_error: bool,
     pub last_bg_pid: u32,
     pub shell_pid: u32,
     pub opts: HashMap<char, bool>,
@@ -37,6 +39,7 @@ impl ShellVars {
             arrays: HashMap::new(),
             positional: Vec::new(),
             last_status: 0,
+            nounset_error: false,
             last_bg_pid: 0,
             shell_pid: std::process::id(),
             opts,

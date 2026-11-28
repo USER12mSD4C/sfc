@@ -618,7 +618,10 @@ fn expand_part(
             let unset = val_opt.is_none();
 
             if unset && vars.opts.get(&'u').copied().unwrap_or(false) && op.is_none() {
-                eprintln!("sfsh: {}: unbound variable", clean_name);
+                if !vars.nounset_error {
+                    eprintln!("sfsh: {}: unbound variable", clean_name);
+                }
+                vars.nounset_error = true;
             }
 
             let mut val = val_opt.unwrap_or_default();
