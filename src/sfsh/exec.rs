@@ -1515,6 +1515,7 @@ fn execute_pipeline(
     }
 
     let mut last_status = 0;
+    let mut statuses: Vec<String> = Vec::new();
     let pipefail = vars.opts.get(&'p').copied().unwrap_or(false);
 
     for child in children {
@@ -1522,6 +1523,7 @@ fn execute_pipeline(
             match waitpid(child, Some(WaitPidFlag::WUNTRACED)) {
                 Ok(status) => {
                     let st = extract_status(status);
+                    statuses.push(st.to_string());
 
                     if !pipefail || st != 0 {
                         last_status = st;
@@ -1539,6 +1541,7 @@ fn execute_pipeline(
         }
     }
 
+    vars.set_array("PIPESTATUS", statuses);
     if shell_pgid > 0 && is_interactive() {
         unsafe {
             libc::tcsetpgrp(0, shell_pgid);

@@ -72,10 +72,61 @@ fn array_indices(base: &str, vars: &ShellVars) -> Vec<String> {
     }
 }
 
+fn array_assignment_repr(base: &str, vars: &ShellVars) -> String {
+    if let Some(map) = vars.get_assoc(base) {
+        let mut keys: Vec<&String> = map.keys().collect();
+        keys.sort();
+        let parts: Vec<String> = keys
+            .iter()
+            .map(|k| format!("[{}]={}", k, double_quote_value(&map[*k])))
+            .collect();
+        format!("declare -A {}=({} )", base, parts.join(" "))
+    } else {
+        let arr = vars.get_array(base).cloned().unwrap_or_default();
+        let parts: Vec<String> = arr
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| v.as_str() != crate::sfsh::vars::ARRAY_UNSET)
+            .map(|(i, v)| format!("[{}]={}", i, double_quote_value(v)))
+            .collect();
+        format!("declare -a {}=({})", base, parts.join(" "))
+    }
+}
+
+fn scalar_assignment_repr(name: &str, value: &str, vars: &ShellVars) -> String {
+    let mut attrs = String::new();
+    if vars.exported.contains_key(name) {
+        attrs.push('x');
+    }
+    if vars.readonly.contains(name) {
+        attrs.push('r');
+    }
+    for c in ['i', 'l', 'u'] {
+        if vars.has_attr(name, c) {
+            attrs.push(c);
+        }
+    }
+    if vars.namerefs.contains_key(name) {
+        attrs.push('n');
+    }
+    if attrs.is_empty() {
+        format!("{}={}", name, shell_quote_value(value))
+    } else {
+        format!("declare -{} {}={}", attrs, name, shell_quote_value(value))
+    }
+}
+
 fn transform_parameter(value: &str, kind: char, name: &str, vars: &ShellVars) -> String {
     match kind {
         'Q' => shell_quote_value(value),
         'U' => value.to_uppercase(),
+        'u' => {
+            let mut chars = value.chars();
+            match chars.next() {
+                Some(c) => c.to_uppercase().collect::<String>() + chars.as_str(),
+                None => String::new(),
+            }
+        }
         'L' => value.to_lowercase(),
         'E' => value
             .replace('\\', "\\\\")
@@ -84,16 +135,10 @@ fn transform_parameter(value: &str, kind: char, name: &str, vars: &ShellVars) ->
             .replace('\r', "\\r"),
         'A' => {
             let base = name.split('[').next().unwrap_or(name);
-            if vars.arrays.contains_key(base) {
-                format!("declare -a {}={}", base, shell_quote_value(value))
+            if vars.arrays.contains_key(base) || vars.assoc.contains_key(base) {
+                array_assignment_repr(base, vars)
             } else {
-                let exported = vars.exported.contains_key(base);
-                format!(
-                    "declare -{}{}={}",
-                    if exported { "x" } else { "" },
-                    base,
-                    double_quote_value(value)
-                )
+                scalar_assignment_repr(name, value, vars)
             }
         }
         'a' => {
@@ -550,6 +595,9 @@ fn expand_dquote_fields(
             }
             if let Some((base, index)) = parse_array_subscript(name) {
                 if index == "@" {
+                    if *kind == 'A' {
+                        return vec![array_assignment_repr(base, vars)];
+                    }
                     let vals = vars.array_values(base);
                     return vals
                         .iter()
@@ -1037,6 +1085,11 @@ fn expand_part(
                     return;
                 }
 
+                if matches!(op, Some(ParamOp::Transform('A'))) && index == "@" {
+                    out.push_str(&array_assignment_repr(base, vars));
+                    return;
+                }
+
                 if index == "@" || index == "*" {
                     let mut arr = vars.array_values(base);
 
@@ -1393,7 +1446,16 @@ fn expand_part(
                         val = keys.join(" ");
                     }
                     ParamOp::Transform(kind) => {
-                        val = transform_parameter(&val, *kind, name, vars);
+                        val = if *kind == 'A' {
+                            let base = name.split('[').next().unwrap_or(name);
+                            if vars.arrays.contains_key(base) || vars.assoc.contains_key(base) {
+                                array_assignment_repr(base, vars)
+                            } else {
+                                transform_parameter(&val, *kind, name, vars)
+                            }
+                        } else {
+                            transform_parameter(&val, *kind, name, vars)
+                        };
                     }
                 }
             }
