@@ -1,18 +1,20 @@
 use std::env;
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 struct Options {
     head_count: Option<usize>,
     repeat: bool,
+    random_source: Option<PathBuf>,
     files: Vec<PathBuf>,
 }
 
 fn parse_args() -> Result<Options, String> {
     let mut head_count: Option<usize> = None;
     let mut repeat = false;
+    let mut random_source: Option<PathBuf> = None;
     let mut files: Vec<PathBuf> = Vec::new();
     let mut args = env::args_os().skip(1);
 
@@ -32,6 +34,17 @@ fn parse_args() -> Result<Options, String> {
             head_count = Some(val.parse().map_err(|_| format!("invalid line count: '{}'", val))?);
         } else if arg == "-r" || arg == "--repeat" {
             repeat = true;
+        } else if arg == "--random-source" {
+            let val = args.next().ok_or("option requires an argument -- 'random-source'")?;
+            if random_source.is_some() {
+                return Err("multiple random sources specified".to_string());
+            }
+            random_source = Some(PathBuf::from(val));
+        } else if let Some(val) = arg.strip_prefix("--random-source=") {
+            if random_source.is_some() {
+                return Err("multiple random sources specified".to_string());
+            }
+            random_source = Some(PathBuf::from(val));
         } else if arg == "--help" {
             print!("Usage: shuf [OPTION]... [FILE]\n");
             std::process::exit(0);
@@ -58,7 +71,86 @@ fn parse_args() -> Result<Options, String> {
             files.push(PathBuf::from(arg_os));
         }
     }
-    Ok(Options { head_count, repeat, files })
+    Ok(Options { head_count, repeat, random_source, files })
+}
+
+// GNU shuf's random source uses a buffered integer with rejection sampling,
+// so a deterministic byte stream produces the same permutation as GNU.
+struct RandSource<R: Read> {
+    source: R,
+    randnum: u64,
+    randmax: u64,
+}
+
+impl<R: Read> RandSource<R> {
+    fn new(source: R) -> Self {
+        Self { source, randnum: 0, randmax: 0 }
+    }
+
+    fn genmax(&mut self, genmax: u64) -> u64 {
+        let mut randnum = self.randnum;
+        let mut randmax = self.randmax;
+        let choices = genmax + 1;
+
+        loop {
+            if randmax < genmax {
+                let mut needed = 0usize;
+                let mut rmax = randmax;
+                loop {
+                    rmax = (rmax << 8) + u8::MAX as u64;
+                    needed += 1;
+                    if rmax >= genmax { break; }
+                }
+                let mut buf = vec![0u8; needed];
+                if self.source.read_exact(&mut buf).is_err() {
+                    // GNU pads exhausted sources with zero bytes.
+                    buf.fill(0);
+                }
+                for byte in buf {
+                    randnum = (randnum << 8) + byte as u64;
+                    randmax = (randmax << 8) + u8::MAX as u64;
+                    if randmax >= genmax { break; }
+                }
+            }
+
+            if randmax == genmax {
+                self.randnum = 0;
+                self.randmax = 0;
+                return randnum;
+            }
+
+            let excess_choices = randmax - genmax;
+            let unusable_choices = excess_choices % choices;
+            let last_usable_choice = randmax - unusable_choices;
+            let reduced_randnum = randnum % choices;
+            if randnum <= last_usable_choice {
+                self.randnum = randnum / choices;
+                self.randmax = excess_choices / choices;
+                return reduced_randnum;
+            }
+            randnum = reduced_randnum;
+            randmax = unusable_choices - 1;
+        }
+    }
+
+    fn choose(&mut self, n: usize) -> usize {
+        if n <= 1 { return 0; }
+        self.genmax(n as u64 - 1) as usize
+    }
+}
+
+enum Rng {
+    Xor(u64),
+    Source(RandSource<BufReader<File>>),
+}
+
+impl Rng {
+    fn choose(&mut self, n: usize) -> usize {
+        match self {
+            Rng::Xor(state) => (xorshift64(state) as usize) % n,
+            Rng::Source(source) => source.choose(n),
+        }
+    }
 }
 
 fn xorshift64(state: &mut u64) -> u64 {
@@ -124,24 +216,35 @@ fn main() -> ExitCode {
         return if had_error { ExitCode::from(1) } else { ExitCode::from(0) };
     }
 
-    let mut rng = seed_from_env_or_time();
-    if rng == 0 { rng = 1; }
+    let mut rng = match &opts.random_source {
+        Some(path) => match File::open(path) {
+            Ok(file) => Rng::Source(RandSource::new(BufReader::new(file))),
+            Err(e) => {
+                eprintln!("shuf: {}: {}", path.display(), e);
+                return ExitCode::from(1);
+            }
+        },
+        None => {
+            let seed = seed_from_env_or_time();
+            Rng::Xor(if seed == 0 { 1 } else { seed })
+        }
+    };
 
     let count = opts.head_count.unwrap_or(lines.len());
     if opts.repeat {
         for _ in 0..count {
-            let idx = (xorshift64(&mut rng) as usize) % lines.len();
+            let idx = rng.choose(lines.len());
             if let Err(e) = out.write_all(&lines[idx]) { eprintln!("shuf: {}", e); return ExitCode::from(1); }
         }
     } else {
-        let n = lines.len();
-        if n > 1 {
-            for i in (1..n).rev() {
-                let j = (xorshift64(&mut rng) as usize) % (i + 1);
-                lines.swap(i, j);
-            }
-        }
+        // Match GNU's partial Fisher-Yates permutation: select `take`
+        // positions from the front, swapping each with a random later slot.
         let take = count.min(lines.len());
+        let n = lines.len();
+        for i in 0..take {
+            let j = i + rng.choose(n - i);
+            lines.swap(i, j);
+        }
         for line in lines.iter().take(take) {
             if let Err(e) = out.write_all(line) { eprintln!("shuf: {}", e); return ExitCode::from(1); }
         }
