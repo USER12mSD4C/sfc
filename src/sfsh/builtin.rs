@@ -2758,6 +2758,11 @@ fn builtin_command(
 }
 
 fn builtin_readonly(args: &[String], vars: &mut ShellVars) -> i32 {
+    if args.iter().any(|a| a == "-a" || a == "-A") {
+        let mut decl = vec!["declare".to_string(), "-r".to_string()];
+        decl.extend(args.iter().skip(1).cloned());
+        return builtin_declare(&decl, vars);
+    }
     if args.len() == 1 || args.iter().any(|a| a == "-p") {
         let mut names: Vec<&String> = vars.readonly.iter().collect();
         names.sort();
@@ -3043,21 +3048,28 @@ fn declare_repr(name: &str, vars: &ShellVars) -> String {
         attrs.push('x');
     }
 
-    let value = if let Some(values) = vars.get_array(name) {
-        format!(
-            "({})",
-            values
-                .iter()
-                .map(|v| {
-                    if v == crate::sfsh::vars::ARRAY_UNSET {
-                        String::new()
-                    } else {
-                        declare_quote(v)
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join(" ")
-        )
+    let value = if let Some(map) = vars.get_assoc(name) {
+        let mut keys: Vec<&String> = map.keys().collect();
+        keys.sort();
+        let parts: Vec<String> = keys
+            .iter()
+            .map(|k| format!("[{}]={}", k, declare_quote(&map[*k])))
+            .collect();
+        format!("({} )", parts.join(" "))
+    } else if let Some(values) = vars.get_array(name) {
+        let parts: Vec<String> = values
+            .iter()
+            .enumerate()
+            .map(|(i, v)| {
+                let shown = if v == crate::sfsh::vars::ARRAY_UNSET {
+                    String::new()
+                } else {
+                    declare_quote(v)
+                };
+                format!("[{}]={}", i, shown)
+            })
+            .collect();
+        format!("({})", parts.join(" "))
     } else {
         declare_quote(&vars.get(name).unwrap_or_default())
     };
@@ -3215,7 +3227,10 @@ fn builtin_declare(args: &[String], vars: &mut ShellVars) -> i32 {
         }
 
         if print {
-            if vars.get(&name).is_none() && !vars.arrays.contains_key(&name) {
+            if vars.get(&name).is_none()
+                && !vars.arrays.contains_key(&name)
+                && !vars.assoc.contains_key(&name)
+            {
                 eprintln!("declare: {}: not found", name);
                 return 1;
             }
