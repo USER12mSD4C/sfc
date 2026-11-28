@@ -74,8 +74,12 @@ pub fn run_builtin(
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(vars.last_status),
         )),
-        "break" => Some(ExecResult::Break),
-        "continue" => Some(ExecResult::Continue),
+        "break" => Some(ExecResult::Break(
+            args.get(1).and_then(|s| s.parse().ok()).unwrap_or(1).max(1),
+        )),
+        "continue" => Some(ExecResult::Continue(
+            args.get(1).and_then(|s| s.parse().ok()).unwrap_or(1).max(1),
+        )),
         ":" => Some(ExecResult::Value(0)),
         "echo" => Some(ExecResult::Value(builtin_echo(args))),
         "true" => Some(ExecResult::Value(0)),
@@ -172,7 +176,23 @@ fn builtin_export(args: &[String], vars: &mut ShellVars) -> i32 {
         }
         return 0;
     }
+    let mut unexport = false;
     for arg in &args[1..] {
+        if arg == "-n" {
+            unexport = true;
+            continue;
+        }
+        if arg == "--" {
+            continue;
+        }
+        if unexport {
+            if let Some(v) = vars.exported.remove(arg) {
+                vars.vars.insert(arg.clone(), v);
+            }
+            env::remove_var(arg);
+            vars.var_attrs.entry(arg.clone()).or_default().retain(|c| c != 'x');
+            continue;
+        }
         if let Some((k, v)) = arg.split_once('=') {
             vars.set(k, v, true);
         } else {
@@ -322,7 +342,15 @@ fn builtin_source(
             return 1;
         }
     };
-    execute_script(&content, vars, aliases, funcs, jobs, shell_pgid)
+    let old_pos = vars.positional.clone();
+    if args.len() > 2 {
+        vars.set_positional(args[2..].to_vec());
+    }
+    let status = execute_script(&content, vars, aliases, funcs, jobs, shell_pgid);
+    if args.len() > 2 {
+        vars.set_positional(old_pos);
+    }
+    status
 }
 
 fn builtin_eval(
@@ -351,6 +379,42 @@ fn builtin_exec(args: &[String]) -> i32 {
 }
 
 fn builtin_set(args: &[String], vars: &mut ShellVars) -> i32 {
+    if args.len() == 2 && args[1] == "-o" {
+        let opts = [
+            ("allexport", 'a'),
+            ("braceexpand", 'B'),
+            ("emacs", 'e'),
+            ("errexit", 'e'),
+            ("errtrace", 'E'),
+            ("functrace", 'T'),
+            ("hashall", 'h'),
+            ("histexpand", 'H'),
+            ("history", 'o'),
+            ("ignoreeof", 'i'),
+            ("interactive-comments", 'I'),
+            ("keyword", 'k'),
+            ("monitor", 'm'),
+            ("noclobber", 'C'),
+            ("noexec", 'n'),
+            ("noglob", 'f'),
+            ("nolog", 'o'),
+            ("notify", 'b'),
+            ("nounset", 'u'),
+            ("onecmd", 't'),
+            ("physical", 'P'),
+            ("pipefail", 'p'),
+            ("posix", 'o'),
+            ("privileged", 'p'),
+            ("verbose", 'v'),
+            ("vi", 'o'),
+            ("xtrace", 'x'),
+        ];
+        for (name, c) in opts {
+            let on = vars.opts.get(&c).copied().unwrap_or(false);
+            println!("{}\t{}", name, if on { "on" } else { "off" });
+        }
+        return 0;
+    }
     if args.len() == 1 {
         let mut all: Vec<(&String, &String)> = Vec::new();
         for (k, v) in &vars.vars {
@@ -2282,12 +2346,16 @@ fn builtin_command(
 ) -> i32 {
     let mut i = 1;
     let mut verbose = false;
+    let mut verbose_verbose = false;
     let mut default_path = false;
 
     while i < args.len() {
         match args[i].as_str() {
             "-v" | "-V" => {
                 verbose = true;
+                if args[i] == "-V" {
+                    verbose_verbose = true;
+                }
             }
             "-p" => {
                 default_path = true;
@@ -2316,7 +2384,19 @@ fn builtin_command(
         let mut rc = 0;
 
         for name in &args[i..] {
-            if let Some(alias) = aliases.get(name) {
+            if verbose_verbose {
+                if let Some(alias) = aliases.get(name) {
+                    println!("{} is aliased to {}", name, shell_quote(alias));
+                } else if funcs.contains_key(name) {
+                    println!("{} is a function", name);
+                } else if is_shell_builtin(name) {
+                    println!("{} is a shell builtin", name);
+                } else if let Ok(path) = which(name) {
+                    println!("{} is {}", name, path);
+                } else {
+                    rc = 1;
+                }
+            } else if let Some(alias) = aliases.get(name) {
                 println!("alias {}={}", name, shell_quote(alias));
             } else if funcs.contains_key(name) {
                 println!("{}", name);
@@ -2579,7 +2659,12 @@ fn builtin_declare(args: &[String], vars: &mut ShellVars) -> i32 {
                 if !vars.arrays.contains_key(&name) {
                     vars.set_array(&name, Vec::new());
                 }
-                if !value.is_empty() {
+                if value.starts_with('(') && value.ends_with(')') {
+                    // `declare -a name=(elem elem ...)`
+                    let inner = &value[1..value.len() - 1];
+                    let elems: Vec<String> = inner.split_whitespace().map(|s| s.to_string()).collect();
+                    vars.set_array(&name, elems);
+                } else if !value.is_empty() {
                     vars.set_array_elem(&name, 0, &value);
                 }
             } else if !attrs.contains(&'n') {
@@ -2596,6 +2681,10 @@ fn builtin_declare(args: &[String], vars: &mut ShellVars) -> i32 {
         }
 
         if print {
+            if vars.get(&name).is_none() && !vars.arrays.contains_key(&name) {
+                eprintln!("declare: {}: not found", name);
+                return 1;
+            }
             println!("{}", declare_repr(&name, vars));
         } else if i >= args.len() && !arg.contains('=') {
             // Query form with no assignment already printed above.

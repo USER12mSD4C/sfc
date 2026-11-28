@@ -766,6 +766,57 @@ fn expand_param_word(
     out
 }
 
+/// Replace `$(cmd)` occurrences inside an arithmetic expression with the
+/// command's output (newlines trimmed), mirroring bash's arithmetic expansion.
+fn expand_arith_command_subs(
+    expr: &str,
+    vars: &mut ShellVars,
+    aliases: &HashMap<String, String>,
+    funcs: &HashMap<String, Command>,
+) -> String {
+    let chars: Vec<char> = expr.chars().collect();
+    let mut out = String::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] == '$' && i + 1 < chars.len() && chars[i + 1] == '(' {
+            let start = i + 2;
+            let mut depth = 1usize;
+            let mut j = start;
+            let mut in_squote = false;
+            let mut in_dquote = false;
+            while j < chars.len() && depth > 0 {
+                match chars[j] {
+                    '\'' if !in_dquote => in_squote = !in_squote,
+                    '"' if !in_squote => in_dquote = !in_dquote,
+                    '(' if !in_squote && !in_dquote => depth += 1,
+                    ')' if !in_squote && !in_dquote => depth -= 1,
+                    _ => {}
+                }
+                if depth > 0 {
+                    j += 1;
+                }
+            }
+            if depth == 0 {
+                let cmd: String = chars[start..j].iter().collect();
+                match execute_script_capture(&cmd, vars, aliases, funcs) {
+                    Ok(mut buf) => {
+                        while buf.ends_with('\n') || buf.ends_with('\r') {
+                            buf.pop();
+                        }
+                        out.push_str(buf.trim());
+                    }
+                    Err(_) => out.push('0'),
+                }
+                i = j + 1;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
 fn expand_part(
     p: &WordPart,
     vars: &mut ShellVars,
@@ -1164,7 +1215,8 @@ fn expand_part(
             Err(_) => {}
         },
         WordPart::Arith(expr) => {
-            out.push_str(&eval_arith(expr, vars));
+            let expanded = expand_arith_command_subs(expr, vars, aliases, funcs);
+            out.push_str(&eval_arith(&expanded, vars));
         }
         WordPart::DQuote(parts) => {
             for p in parts {

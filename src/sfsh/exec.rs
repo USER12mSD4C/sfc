@@ -18,8 +18,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub enum ExecResult {
     Value(i32),
     Return(i32),
-    Break,
-    Continue,
+    Break(usize),
+    Continue(usize),
     Exit(i32),
 }
 
@@ -284,11 +284,11 @@ pub fn execute_script(
             run_exit_trap_once(vars, aliases, funcs, jobs, shell_pgid);
             shell_exit(v)
         }
-        ExecResult::Break => {
+        ExecResult::Break(_) => {
             eprintln!("sfsh: break: only meaningful in a loop");
             1
         }
-        ExecResult::Continue => {
+        ExecResult::Continue(_) => {
             eprintln!("sfsh: continue: only meaningful in a loop");
             1
         }
@@ -420,8 +420,10 @@ pub fn execute_command(
             for val in items {
                 vars.set(var, &val, false);
                 match execute_command(body, vars, aliases, funcs, jobs, shell_pgid, false, None) {
-                    ExecResult::Break => break,
-                    ExecResult::Continue => continue,
+                    ExecResult::Break(n) if n <= 1 => break,
+                    ExecResult::Break(n) => return ExecResult::Break(n - 1),
+                    ExecResult::Continue(n) if n <= 1 => continue,
+                    ExecResult::Continue(n) => return ExecResult::Continue(n - 1),
                     ExecResult::Return(v) => return ExecResult::Return(v),
                     ExecResult::Exit(v) => return ExecResult::Exit(v),
                     ExecResult::Value(v) => last = v,
@@ -443,8 +445,10 @@ pub fn execute_command(
                 }
                 let mut continue_loop = false;
                 match execute_command(body, vars, aliases, funcs, jobs, shell_pgid, false, None) {
-                    ExecResult::Break => break,
-                    ExecResult::Continue => continue_loop = true,
+                    ExecResult::Break(n) if n <= 1 => break,
+                    ExecResult::Break(n) => return ExecResult::Break(n - 1),
+                    ExecResult::Continue(n) if n <= 1 => continue_loop = true,
+                    ExecResult::Continue(n) => return ExecResult::Continue(n - 1),
                     ExecResult::Return(v) => return ExecResult::Return(v),
                     ExecResult::Exit(v) => return ExecResult::Exit(v),
                     ExecResult::Value(v) => vars.last_status = v,
@@ -506,8 +510,10 @@ pub fn execute_command(
                     break;
                 }
                 match execute_command(body, vars, aliases, funcs, jobs, shell_pgid, false, None) {
-                    ExecResult::Break => break,
-                    ExecResult::Continue => continue,
+                    ExecResult::Break(n) if n <= 1 => break,
+                    ExecResult::Break(n) => return ExecResult::Break(n - 1),
+                    ExecResult::Continue(n) if n <= 1 => continue,
+                    ExecResult::Continue(n) => return ExecResult::Continue(n - 1),
                     ExecResult::Return(v) => return ExecResult::Return(v),
                     ExecResult::Exit(v) => return ExecResult::Exit(v),
                     ExecResult::Value(v) => last = v,
@@ -537,8 +543,10 @@ pub fn execute_command(
                     break;
                 }
                 match execute_command(body, vars, aliases, funcs, jobs, shell_pgid, false, None) {
-                    ExecResult::Break => break,
-                    ExecResult::Continue => continue,
+                    ExecResult::Break(n) if n <= 1 => break,
+                    ExecResult::Break(n) => return ExecResult::Break(n - 1),
+                    ExecResult::Continue(n) if n <= 1 => continue,
+                    ExecResult::Continue(n) => return ExecResult::Continue(n - 1),
                     ExecResult::Return(v) => return ExecResult::Return(v),
                     ExecResult::Exit(v) => return ExecResult::Exit(v),
                     ExecResult::Value(v) => last = v,
@@ -747,6 +755,19 @@ fn execute_simple_scoped(
     result
 }
 
+fn apply_var_attrs(name: &str, mut value: String, vars: &mut ShellVars) -> String {
+    if vars.has_attr(name, 'i') {
+        value = crate::sfsh::expand::eval_arith(&value, vars);
+    }
+    if vars.has_attr(name, 'u') {
+        value = value.to_uppercase();
+    }
+    if vars.has_attr(name, 'l') {
+        value = value.to_lowercase();
+    }
+    value
+}
+
 fn apply_assignment(
     assign: &crate::sfsh::ast::Assignment,
     vars: &mut ShellVars,
@@ -756,13 +777,14 @@ fn apply_assignment(
     use crate::sfsh::ast::Assignment;
     match assign {
         Assignment::Scalar(name, word) => {
-            Some((name.clone(), expand_assignment(word, vars, aliases, funcs)))
+            let value = expand_assignment(word, vars, aliases, funcs);
+            Some((name.clone(), apply_var_attrs(name, value, vars)))
         }
         Assignment::ScalarAppend(name, word) => {
             let extra = expand_assignment(word, vars, aliases, funcs);
             let mut value = vars.get(name).unwrap_or_default();
             value.push_str(&extra);
-            Some((name.clone(), value))
+            Some((name.clone(), apply_var_attrs(name, value, vars)))
         }
         Assignment::Array(name, words) => {
             let vals = words
@@ -870,13 +892,19 @@ fn execute_simple_inner(
             restore_fds(&saved);
             return ExecResult::Value(1);
         }
+        let mut failed = false;
         for assign in assignments {
             if let Some((name, val)) = apply_assignment(assign, vars, aliases, funcs) {
-                vars.set(&name, &val, false);
+                if vars.is_readonly(&name) {
+                    eprintln!("sfsh: {}: readonly variable", name);
+                    failed = true;
+                } else {
+                    vars.set(&name, &val, false);
+                }
             }
         }
         restore_fds(&saved);
-        return ExecResult::Value(0);
+        return ExecResult::Value(if failed { 1 } else { 0 });
     }
 
     let mut expanded: Vec<String> = Vec::new();
@@ -887,6 +915,19 @@ fn execute_simple_inner(
         return ExecResult::Exit(127);
     }
 
+    let mut assignment_values: Vec<(String, String)> = Vec::new();
+    let mut assignment_failed = false;
+    for assign in assignments {
+        if let Some((name, val)) = apply_assignment(assign, vars, aliases, funcs) {
+            if vars.is_readonly(&name) {
+                eprintln!("sfsh: {}: readonly variable", name);
+                assignment_failed = true;
+            } else {
+                assignment_values.push((name, val));
+            }
+        }
+    }
+
     if expanded.is_empty() {
         let saved = save_fds(redirs);
         if !apply_redirects(redirs, vars, aliases, funcs) {
@@ -894,14 +935,7 @@ fn execute_simple_inner(
             return ExecResult::Value(1);
         }
         restore_fds(&saved);
-        return ExecResult::Value(0);
-    }
-
-    let mut assignment_values: Vec<(String, String)> = Vec::new();
-    for assign in assignments {
-        if let Some(pair) = apply_assignment(assign, vars, aliases, funcs) {
-            assignment_values.push(pair);
-        }
+        return ExecResult::Value(if assignment_failed { 1 } else { 0 });
     }
 
     let mut args = expanded;
@@ -1398,7 +1432,7 @@ fn execute_list(
                 ExecResult::Value(v) => v,
                 ExecResult::Return(v) => return ExecResult::Return(v),
                 ExecResult::Exit(v) => return ExecResult::Exit(v),
-                ExecResult::Break | ExecResult::Continue => return result,
+                ExecResult::Break(_) | ExecResult::Continue(_) => return result,
             };
             vars.last_status = last;
             run_pending_traps(vars, aliases, funcs, jobs, shell_pgid);
