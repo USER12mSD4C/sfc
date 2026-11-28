@@ -135,7 +135,7 @@ fn tac_head_tail_and_wc() {
     assert_eq!(stdout(&run("tac", &["-s,"], b"a,b,c", Some(&dir))), "cb,a,");
     assert_eq!(run("head", &["-z", "-n", "1"], b"a\0b\0", Some(&dir)).stdout, b"a\0");
     assert_eq!(run("tail", &["-z", "-n", "1"], b"a\0b\0", Some(&dir)).stdout, b"b\0");
-    assert_eq!(stdout(&run("wc", &["-m"], "é\n".as_bytes(), Some(&dir))), "3\n");
+    assert_eq!(stdout(&run("wc", &["-m"], "é\n".as_bytes(), Some(&dir))), "2\n");
     fs::write(dir.join("list"), b"a\0").unwrap();
     assert_eq!(
         stdout(&run("wc", &["-l", "--files0-from=list"], b"", Some(&dir))),
