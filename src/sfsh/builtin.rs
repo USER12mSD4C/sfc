@@ -908,6 +908,9 @@ fn builtin_shopt(args: &[String], vars: &mut ShellVars) -> i32 {
         let enabled = vars.shopt(&name);
         if print {
             println!("shopt -{} {}", if enabled { "s" } else { "u" }, name);
+            if !enabled {
+                rc = 1;
+            }
         } else if query {
             if !enabled {
                 rc = 1;

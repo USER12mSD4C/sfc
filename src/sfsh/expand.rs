@@ -54,6 +54,24 @@ fn prefix_names(prefix: &str, vars: &ShellVars) -> String {
     names.join(" ")
 }
 
+fn array_indices(base: &str, vars: &ShellVars) -> Vec<String> {
+    if let Some(map) = vars.get_assoc(base) {
+        let mut keys: Vec<String> = map.keys().cloned().collect();
+        keys.sort();
+        keys
+    } else {
+        vars.get_array(base)
+            .map(|a| {
+                a.iter()
+                    .enumerate()
+                    .filter(|(_, v)| !v.is_empty())
+                    .map(|(i, _)| i.to_string())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+}
+
 fn transform_parameter(value: &str, kind: char, name: &str, vars: &ShellVars) -> String {
     match kind {
         'Q' => shell_quote_value(value),
@@ -521,6 +539,27 @@ fn expand_dquote_fields(
         }
     }
 
+    if parts.len() == 1 {
+        if let WordPart::Param(name, Some(ParamOp::Transform(kind))) = &parts[0] {
+            if name == "@" {
+                let vals = vars.positional.clone();
+                return vals
+                    .iter()
+                    .map(|v| transform_parameter(v, *kind, name, vars))
+                    .collect();
+            }
+            if let Some((base, index)) = parse_array_subscript(name) {
+                if index == "@" {
+                    let vals = vars.get_array(base).cloned().unwrap_or_default();
+                    return vals
+                        .iter()
+                        .map(|v| transform_parameter(v, *kind, name, vars))
+                        .collect();
+                }
+            }
+        }
+    }
+
     let mut fields: Vec<String> = vec![String::new()];
 
     for p in parts {
@@ -958,14 +997,7 @@ fn expand_part(
         WordPart::Param(name, op) => {
             if matches!(op, Some(ParamOp::Indices)) {
                 let base = name.split('[').next().unwrap_or(name);
-                let keys: Vec<String> = if let Some(map) = vars.get_assoc(base) {
-                    let mut keys: Vec<String> = map.keys().cloned().collect();
-                    keys.sort();
-                    keys
-                } else {
-                    (0..vars.get_array_len(base)).map(|i| i.to_string()).collect()
-                };
-                out.push_str(&keys.join(" "));
+                out.push_str(&array_indices(base, vars).join(" "));
                 return;
             }
             if let Some((base, index)) = parse_array_subscript(name) {
@@ -1118,14 +1150,7 @@ fn expand_part(
                         }
                         ParamOp::Indices => {
                             let base = name.split('[').next().unwrap_or(name);
-                            let keys: Vec<String> = if let Some(map) = vars.get_assoc(base) {
-                                let mut keys: Vec<String> = map.keys().cloned().collect();
-                                keys.sort();
-                                keys
-                            } else {
-                                (0..vars.get_array_len(base)).map(|i| i.to_string()).collect()
-                            };
-                            val = keys.join(" ");
+                            val = array_indices(base, vars).join(" ");
                         }
                         ParamOp::Transform(kind) => {
                             val = transform_parameter(&val, *kind, name, vars);
