@@ -76,12 +76,29 @@ fn arithmetic_with_command_substitution() {
 
 #[test]
 fn readonly_assignment_reports_failure() {
-    let o = run("declare -r x=5; x=6 2>/dev/null; echo $?");
-    assert_eq!(String::from_utf8_lossy(&o.stdout), "1\n");
+    let o = run("declare -r x=5; x=6 2>/dev/null; echo alive");
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "");
+    assert_eq!(o.status.code(), Some(1));
 }
 
 #[test]
 fn declare_p_missing_variable() {
     let o = run("declare -p nosuchvar 2>/dev/null; echo $?");
     assert_eq!(String::from_utf8_lossy(&o.stdout), "1\n");
+}
+
+#[test]
+fn hash_lists_hashed_commands() {
+    let o = run("hash ls 2>/dev/null; hash 2>/dev/null | wc -l");
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "2\n");
+    check("hash -r; hash 2>/dev/null | wc -l", "1\n");
+}
+
+#[test]
+fn debug_and_return_traps() {
+    check("set -T; trap 'echo D' DEBUG; echo hi", "D\nhi\n");
+    check(
+        "f() { trap 'echo R' RETURN; echo in; }; f; echo after",
+        "in\nR\nafter\n",
+    );
 }

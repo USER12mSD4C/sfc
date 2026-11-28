@@ -128,6 +128,30 @@ pub fn shell_exit(code: i32) -> ! {
 
 static EXIT_TRAP_DONE: AtomicBool = AtomicBool::new(false);
 static ERR_TRAP_RUNNING: AtomicBool = AtomicBool::new(false);
+static DEBUG_TRAP_RUNNING: AtomicBool = AtomicBool::new(false);
+static RETURN_TRAP_RUNNING: AtomicBool = AtomicBool::new(false);
+
+/// Run a DEBUG or RETURN trap, guarding against re-entry from the trap body.
+fn run_hook_trap(
+    name: &str,
+    guard: &AtomicBool,
+    vars: &mut ShellVars,
+    aliases: &mut HashMap<String, String>,
+    funcs: &mut HashMap<String, AstCommand>,
+    jobs: &mut JobTable,
+    shell_pgid: i32,
+) {
+    let Some(cmd) = crate::sfsh::builtin::get_trap_command(name) else {
+        return;
+    };
+    if guard.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let saved_status = vars.last_status;
+    let _ = execute_script(&cmd, vars, aliases, funcs, jobs, shell_pgid);
+    vars.last_status = saved_status;
+    guard.store(false, Ordering::SeqCst);
+}
 
 /// Run an ERR trap for a failed simple command, unless bash would suppress it.
 fn maybe_run_err_trap(
@@ -431,6 +455,51 @@ pub fn execute_command(
             }
             ExecResult::Value(last)
         }
+        AstCommand::Select(var, words, body) => {
+            let mut expanded: Vec<String> = Vec::new();
+            for w in words {
+                expanded.extend(expand_word(w, vars, aliases, funcs));
+            }
+            let items: Vec<String> = if expanded.is_empty() {
+                vars.positional.clone()
+            } else {
+                expanded
+            };
+            let mut last = 0;
+            let mut line = String::new();
+            loop {
+                for (i, item) in items.iter().enumerate() {
+                    eprintln!("{}) {}", i + 1, item);
+                }
+                eprint!("? ");
+                let _ = std::io::Write::flush(&mut std::io::stderr());
+                line.clear();
+                use std::io::BufRead;
+                let read = std::io::stdin().lock().read_line(&mut line).unwrap_or(0);
+                if read == 0 {
+                    break;
+                }
+                let choice = line.trim();
+                if choice.is_empty() {
+                    continue;
+                }
+                let idx: usize = match choice.parse::<usize>() {
+                    Ok(n) if n >= 1 && n <= items.len() => n - 1,
+                    _ => continue,
+                };
+                vars.set(var, &items[idx], false);
+                match execute_command(body, vars, aliases, funcs, jobs, shell_pgid, false, None) {
+                    ExecResult::Break(n) if n <= 1 => break,
+                    ExecResult::Break(n) => return ExecResult::Break(n - 1),
+                    ExecResult::Continue(n) if n <= 1 => continue,
+                    ExecResult::Continue(n) => return ExecResult::Continue(n - 1),
+                    ExecResult::Return(v) => return ExecResult::Return(v),
+                    ExecResult::Exit(v) => return ExecResult::Exit(v),
+                    ExecResult::Value(v) => last = v,
+                }
+            }
+            ExecResult::Value(last)
+        }
         AstCommand::CFor(init, cond, step, body) => {
             if let Some(expr) = init {
                 let _ = crate::sfsh::expand::eval_arith(expr, vars);
@@ -716,6 +785,7 @@ fn is_shell_builtin(name: &str) -> bool {
             | "time"
             | "coproc"
             | "caller"
+            | "ulimit"
             | "let"
             | "kill"
     )
@@ -733,6 +803,15 @@ fn execute_simple_scoped(
     background: bool,
     pgid: Option<Pid>,
 ) -> ExecResult {
+    run_hook_trap(
+        "DEBUG",
+        &DEBUG_TRAP_RUNNING,
+        vars,
+        aliases,
+        funcs,
+        jobs,
+        shell_pgid,
+    );
     procsub_scope_start();
     let result = execute_simple_inner(
         assignments,
@@ -840,6 +919,15 @@ fn execute_builtin_or_func(
         let old_pos = vars.positional.clone();
         vars.set_positional(args[1..].to_vec());
         let result = execute_command(&func, vars, aliases, funcs, jobs, shell_pgid, false, None);
+        run_hook_trap(
+            "RETURN",
+            &RETURN_TRAP_RUNNING,
+            vars,
+            aliases,
+            funcs,
+            jobs,
+            shell_pgid,
+        );
         vars.func_depth -= 1;
         vars.set_positional(old_pos);
         vars.pop_local();
@@ -904,7 +992,12 @@ fn execute_simple_inner(
             }
         }
         restore_fds(&saved);
-        return ExecResult::Value(if failed { 1 } else { 0 });
+        // A non-interactive shell aborts when an assignment hits a readonly variable.
+        return if failed {
+            ExecResult::Exit(1)
+        } else {
+            ExecResult::Value(0)
+        };
     }
 
     let mut expanded: Vec<String> = Vec::new();
@@ -935,7 +1028,11 @@ fn execute_simple_inner(
             return ExecResult::Value(1);
         }
         restore_fds(&saved);
-        return ExecResult::Value(if assignment_failed { 1 } else { 0 });
+        return if assignment_failed {
+            ExecResult::Exit(1)
+        } else {
+            ExecResult::Value(0)
+        };
     }
 
     let mut args = expanded;
@@ -1268,6 +1365,15 @@ fn execute_pipeline(
                             vars.set_positional(expanded[1..].to_vec());
                             let r = execute_command(
                                 &func, vars, aliases, funcs, jobs, shell_pgid, false, None,
+                            );
+                            run_hook_trap(
+                                "RETURN",
+                                &RETURN_TRAP_RUNNING,
+                                vars,
+                                aliases,
+                                funcs,
+                                jobs,
+                                shell_pgid,
                             );
                             vars.func_depth -= 1;
                             vars.pop_local();
@@ -1773,9 +1879,9 @@ fn eval_cond(
                 }
                 "=~" => {
                     if vars.shopt("nocasematch") {
-                        regex_match(&rhs.to_lowercase(), &lhs.to_lowercase())
+                        regex_match_into(&rhs.to_lowercase(), &lhs.to_lowercase(), vars, &lhs)
                     } else {
-                        regex_match(&rhs, &lhs)
+                        regex_match_into(&rhs, &lhs, vars, &lhs)
                     }
                 }
                 "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge" => {
@@ -1902,6 +2008,8 @@ enum RegexKind {
     Char(char),
     Any,
     Class(Vec<(char, char)>, bool),
+    GroupStart(usize),
+    GroupEnd(usize),
 }
 
 struct RegexToken {
@@ -1909,7 +2017,30 @@ struct RegexToken {
     quant: Option<char>,
 }
 
-fn regex_match(pattern: &str, text: &str) -> bool {
+/// Match a regular expression and populate BASH_REMATCH with the whole match
+/// followed by each captured subgroup.
+fn regex_match_into(pattern: &str, text: &str, vars: &mut ShellVars, original: &str) -> bool {
+    let mut caps: Vec<Option<(usize, usize)>> = Vec::new();
+    if !regex_match_core(pattern, text, &mut caps) {
+        return false;
+    }
+    let chars: Vec<char> = original.chars().collect();
+    let vals: Vec<String> = caps
+        .iter()
+        .map(|range| match range {
+            Some((a, b)) if *a <= *b && *b <= chars.len() => chars[*a..*b].iter().collect(),
+            _ => String::new(),
+        })
+        .collect();
+    vars.set_array("BASH_REMATCH", vals);
+    true
+}
+
+fn regex_match_core(
+    pattern: &str,
+    text: &str,
+    caps: &mut Vec<Option<(usize, usize)>>,
+) -> bool {
     let mut p = pattern;
     let mut anchor_start = false;
     let mut anchor_end = false;
@@ -1928,14 +2059,20 @@ fn regex_match(pattern: &str, text: &str) -> bool {
         Some(t) => t,
         None => return false,
     };
+    let groups = tokens
+        .iter()
+        .filter(|t| matches!(t.kind, RegexKind::GroupStart(_)))
+        .count();
+    caps.clear();
+    caps.resize(groups + 1, None);
 
     let text_chars: Vec<char> = text.chars().collect();
 
     if anchor_start {
-        regex_match_here(&tokens, 0, &text_chars, 0, anchor_end)
+        regex_match_here(&tokens, 0, &text_chars, 0, anchor_end, caps, 0)
     } else {
         for start in 0..=text_chars.len() {
-            if regex_match_here(&tokens, 0, &text_chars, start, anchor_end) {
+            if regex_match_here(&tokens, 0, &text_chars, start, anchor_end, caps, start) {
                 return true;
             }
         }
@@ -1968,6 +2105,8 @@ fn parse_regex_tokens(p: &str) -> Option<Vec<RegexToken>> {
     let chars: Vec<char> = p.chars().collect();
     let mut tokens = Vec::new();
     let mut i = 0;
+    let mut next_group = 0usize;
+    let mut group_stack: Vec<usize> = Vec::new();
 
     while i < chars.len() {
         let kind = match chars[i] {
@@ -1989,13 +2128,26 @@ fn parse_regex_tokens(p: &str) -> Option<Vec<RegexToken>> {
                 i = next;
                 kind
             }
+            '(' => {
+                i += 1;
+                let g = next_group;
+                next_group += 1;
+                group_stack.push(g);
+                RegexKind::GroupStart(g)
+            }
+            ')' => {
+                i += 1;
+                let g = group_stack.pop()?;
+                RegexKind::GroupEnd(g)
+            }
             c => {
                 i += 1;
                 RegexKind::Char(c)
             }
         };
 
-        let quant = if i < chars.len() && (chars[i] == '*' || chars[i] == '+' || chars[i] == '?') {
+        let is_group = matches!(kind, RegexKind::GroupStart(_) | RegexKind::GroupEnd(_));
+        let quant = if !is_group && i < chars.len() && (chars[i] == '*' || chars[i] == '+' || chars[i] == '?') {
             let q = chars[i];
             i += 1;
             Some(q)
@@ -2072,52 +2224,122 @@ fn regex_match_here(
     text: &[char],
     si: usize,
     anchor_end: bool,
+    caps: &mut Vec<Option<(usize, usize)>>,
+    match_start: usize,
 ) -> bool {
     if ti == tokens.len() {
-        return if anchor_end { si == text.len() } else { true };
+        if anchor_end && si != text.len() {
+            return false;
+        }
+        if let Some(slot) = caps.first_mut() {
+            *slot = Some((match_start, si));
+        }
+        return true;
     }
 
     let token = &tokens[ti];
 
-    match token.quant {
-        Some('*') => {
-            if regex_match_here(tokens, ti + 1, text, si, anchor_end) {
+    match &token.kind {
+        RegexKind::GroupStart(g) => {
+            let old = caps.get(g + 1).copied().flatten();
+            if let Some(slot) = caps.get_mut(g + 1) {
+                *slot = Some((si, si));
+            }
+            if regex_match_here(tokens, ti + 1, text, si, anchor_end, caps, match_start) {
                 return true;
             }
-
-            if si < text.len() && regex_match_one(&token.kind, text[si]) {
-                return regex_match_here(tokens, ti, text, si + 1, anchor_end);
+            if let Some(slot) = caps.get_mut(g + 1) {
+                *slot = old;
             }
-
             false
         }
-        Some('+') => {
-            if si < text.len() && regex_match_one(&token.kind, text[si]) {
-                if regex_match_here(tokens, ti + 1, text, si + 1, anchor_end) {
+        RegexKind::GroupEnd(g) => {
+            let old = caps.get(g + 1).copied().flatten();
+            if let Some(slot) = caps.get_mut(g + 1) {
+                if let Some((start, _)) = old {
+                    *slot = Some((start, si));
+                }
+            }
+            if regex_match_here(tokens, ti + 1, text, si, anchor_end, caps, match_start) {
+                return true;
+            }
+            if let Some(slot) = caps.get_mut(g + 1) {
+                *slot = old;
+            }
+            false
+        }
+        kind => match token.quant {
+            Some('*') => {
+                if regex_match_here(tokens, ti + 1, text, si, anchor_end, caps, match_start) {
                     return true;
                 }
 
-                return regex_match_here(tokens, ti, text, si + 1, anchor_end);
-            }
+                if si < text.len() && regex_match_one(kind, text[si]) {
+                    return regex_match_here(tokens, ti, text, si + 1, anchor_end, caps, match_start);
+                }
 
-            false
-        }
-        Some('?') => {
-            if regex_match_here(tokens, ti + 1, text, si, anchor_end) {
-                return true;
+                false
             }
+            Some('+') => {
+                if si < text.len() && regex_match_one(kind, text[si]) {
+                    if regex_match_here(
+                        tokens,
+                        ti + 1,
+                        text,
+                        si + 1,
+                        anchor_end,
+                        caps,
+                        match_start,
+                    ) {
+                        return true;
+                    }
 
-            if si < text.len() && regex_match_one(&token.kind, text[si]) {
-                return regex_match_here(tokens, ti + 1, text, si + 1, anchor_end);
+                    return regex_match_here(
+                        tokens,
+                        ti,
+                        text,
+                        si + 1,
+                        anchor_end,
+                        caps,
+                        match_start,
+                    );
+                }
+
+                false
             }
+            Some('?') => {
+                if regex_match_here(tokens, ti + 1, text, si, anchor_end, caps, match_start) {
+                    return true;
+                }
 
-            false
-        }
-        _ => {
-            si < text.len()
-                && regex_match_one(&token.kind, text[si])
-                && regex_match_here(tokens, ti + 1, text, si + 1, anchor_end)
-        }
+                if si < text.len() && regex_match_one(kind, text[si]) {
+                    return regex_match_here(
+                        tokens,
+                        ti + 1,
+                        text,
+                        si + 1,
+                        anchor_end,
+                        caps,
+                        match_start,
+                    );
+                }
+
+                false
+            }
+            _ => {
+                si < text.len()
+                    && regex_match_one(kind, text[si])
+                    && regex_match_here(
+                        tokens,
+                        ti + 1,
+                        text,
+                        si + 1,
+                        anchor_end,
+                        caps,
+                        match_start,
+                    )
+            }
+        },
     }
 }
 
@@ -2125,6 +2347,7 @@ fn regex_match_one(kind: &RegexKind, c: char) -> bool {
     match kind {
         RegexKind::Char(x) => c == *x,
         RegexKind::Any => true,
+        RegexKind::GroupStart(_) | RegexKind::GroupEnd(_) => false,
         RegexKind::Class(ranges, negate) => {
             let mut ok = false;
 

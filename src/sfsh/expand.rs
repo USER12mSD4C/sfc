@@ -57,6 +57,8 @@ fn prefix_names(prefix: &str, vars: &ShellVars) -> String {
 fn transform_parameter(value: &str, kind: char, name: &str, vars: &ShellVars) -> String {
     match kind {
         'Q' => shell_quote_value(value),
+        'U' => value.to_uppercase(),
+        'L' => value.to_lowercase(),
         'E' => value
             .replace('\\', "\\\\")
             .replace('\n', "\\n")
@@ -450,8 +452,19 @@ fn expand_dquote_fields(
     if parts.len() == 1 {
         if let WordPart::Param(name, None) = &parts[0] {
             if let Some((base, index)) = parse_array_subscript(name) {
-                if index == "@" || index == "*" {
+                if index == "@" {
                     return vars.get_array(base).cloned().unwrap_or_default();
+                }
+                if index == "*" {
+                    let arr = vars.get_array(base).cloned().unwrap_or_default();
+                    let sep = vars
+                        .get("IFS")
+                        .unwrap_or_else(|| " \t\n".to_string())
+                        .chars()
+                        .next()
+                        .unwrap_or(' ')
+                        .to_string();
+                    return vec![arr.join(&sep)];
                 }
             }
 
@@ -533,39 +546,79 @@ fn expand_dquote_fields(
     fields
 }
 
+fn collect_globstar_dirs(base: &str, dir: &str, dotglob: bool, out: &mut Vec<String>) {
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') && !dotglob {
+                continue;
+            }
+            if !e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                continue;
+            }
+            let full = if base.is_empty() {
+                name.clone()
+            } else if base == "/" {
+                format!("/{}", name)
+            } else {
+                format!("{}/{}", base, name)
+            };
+            out.push(full.clone());
+            collect_globstar_dirs(&full, &full, dotglob, out);
+        }
+    }
+}
+
+fn glob_path(pattern: &str, vars: &ShellVars) -> Vec<String> {
+    let absolute = pattern.starts_with('/');
+    let components: Vec<&str> = pattern.split('/').filter(|c| !c.is_empty()).collect();
+    if components.is_empty() {
+        return vec![if absolute { "/".to_string() } else { String::new() }];
+    }
+    let nocase = vars.shopt("nocasematch");
+    let dotglob = vars.shopt("dotglob");
+    let globstar = vars.shopt("globstar");
+    let mut paths: Vec<String> = vec![if absolute { "/".to_string() } else { String::new() }];
+
+    for comp in components {
+        let mut next = Vec::new();
+        for base in &paths {
+            let dir = if base.is_empty() { "." } else { base.as_str() };
+            if comp == "**" && globstar {
+                next.push(base.clone());
+                collect_globstar_dirs(base, dir, dotglob, &mut next);
+                continue;
+            }
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                for e in entries.flatten() {
+                    let name = e.file_name().to_string_lossy().to_string();
+                    if name.starts_with('.') && !comp.starts_with('.') && !dotglob {
+                        continue;
+                    }
+                    if match_glob_with(comp, &name, nocase) {
+                        let full = if base.is_empty() {
+                            name
+                        } else if base == "/" {
+                            format!("/{}", name)
+                        } else {
+                            format!("{}/{}", base, name)
+                        };
+                        next.push(full);
+                    }
+                }
+            }
+        }
+        paths = next;
+    }
+    paths
+}
+
 fn glob_word(s: &str, vars: &ShellVars) -> Vec<String> {
     if !s.contains('*') && !s.contains('?') && !s.contains('[') {
         return vec![s.to_string()];
     }
-    let nocase = vars.shopt("nocasematch");
-    let dotglob = vars.shopt("dotglob");
-    let nullglob = vars.shopt("nullglob");
-    let (dir, pat, prefix) = if let Some(pos) = s.rfind('/') {
-        let d = if pos == 0 { "/" } else { &s[..pos] };
-        (d, &s[pos + 1..], format!("{}/", &s[..pos]))
-    } else {
-        (".", s, String::new())
-    };
-    let mut res = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for e in entries.flatten() {
-            let name = e.file_name().to_string_lossy().to_string();
-            if name.starts_with('.') && !pat.starts_with('.') && !dotglob {
-                continue;
-            }
-            if match_glob_with(pat, &name, nocase) {
-                let full = if prefix.is_empty() {
-                    name
-                } else if prefix == "/" {
-                    format!("/{}", name)
-                } else {
-                    format!("{}{}", prefix, name)
-                };
-                res.push(full);
-            }
-        }
-    }
-    if res.is_empty() && nullglob {
+    let mut res = glob_path(s, vars);
+    if res.is_empty() && vars.shopt("nullglob") {
         Vec::new()
     } else if res.is_empty() {
         vec![s.to_string()]
@@ -1813,10 +1866,21 @@ impl<'a> ArithParser<'a> {
     }
 
     fn get_var(&self, name: &str) -> i64 {
-        self.vars
-            .get(name)
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0)
+        match self.vars.get(name).and_then(|s| s.parse::<i64>().ok()) {
+            Some(v) => v,
+            None => {
+                // Bash resolves a variable whose value names another variable.
+                if let Some(indirect) = self.vars.get(name) {
+                    if !indirect.is_empty()
+                        && indirect.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                        && indirect != name
+                    {
+                        return self.vars.get(&indirect).and_then(|s| s.parse().ok()).unwrap_or(0);
+                    }
+                }
+                0
+            }
+        }
     }
 
     fn set_var(&mut self, name: &str, val: i64) {

@@ -236,6 +236,7 @@ impl Parser {
                 match s.as_str() {
                     "if" => return self.parse_if(),
                     "for" => return self.parse_for(),
+                    "select" => return self.parse_select(),
                     "while" => return self.parse_while(),
                     "until" => return self.parse_until(),
                     "case" => return self.parse_case(),
@@ -375,6 +376,24 @@ impl Parser {
         let body = self.parse_list();
         self.expect("done");
         Command::For(var, words, Box::new(body))
+    }
+
+    fn parse_select(&mut self) -> Command {
+        self.next();
+        let var = self.expect_word();
+        while self.consume_newline() {}
+        let mut words = Vec::new();
+        if self.consume("in") {
+            while self.at_word() && !self.at("do") {
+                words.push(self.expect_word_obj());
+            }
+            self.consume(";");
+            while self.consume_newline() {}
+        }
+        self.expect("do");
+        let body = self.parse_list();
+        self.expect("done");
+        Command::Select(var, words, Box::new(body))
     }
 
     fn parse_while(&mut self) -> Command {
@@ -774,7 +793,7 @@ impl Parser {
             "=".to_string()
         } else if self.consume_word_str("!=") {
             "!=".to_string()
-        } else if self.consume_word_str("=~") {
+        } else if self.consume_word_str("=~") || self.consume("=~") {
             "=~".to_string()
         } else if self.consume_word_str("-eq") {
             "-eq".to_string()
@@ -799,7 +818,28 @@ impl Parser {
             return CondExpr::Unary("-n".to_string(), lhs);
         };
         while self.consume_newline() {}
-        let rhs = self.expect_word_obj();
+        let rhs = if op == "=~" {
+            // In bash, the unquoted RHS of =~ is a regex: operators such as
+            // parentheses, brackets and quantifiers are literal regex chars.
+            let mut text = String::new();
+            loop {
+                match self.peek().clone() {
+                    Token::Word(w) if word_str(&w) == "]]" => break,
+                    Token::Word(w) => {
+                        text.push_str(&word_str(&w));
+                        self.next();
+                    }
+                    Token::Op(s) if !matches!(s.as_str(), "&&" | "||" | ";") => {
+                        text.push_str(&s);
+                        self.next();
+                    }
+                    _ => break,
+                }
+            }
+            Word(vec![WordPart::Lit(text)])
+        } else {
+            self.expect_word_obj()
+        };
         while self.consume_newline() {}
         CondExpr::Binary(op, lhs, rhs)
     }
