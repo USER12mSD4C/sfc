@@ -9,22 +9,30 @@ const VERSION: &str = "uniq (sfc coreutils) 1.6.0";
 const HELP: &str = "Usage: uniq [OPTION]... [INPUT [OUTPUT]]\n\
 Filter adjacent matching lines from INPUT (or standard input), writing to OUTPUT (or standard output).\n\
 \n\
-  -c, --count           prefix lines by the number of occurrences\n\
-  -d, --repeated        only print duplicate lines, one for each group\n\
-  -D                    print all duplicate lines\n\
-  -f, --skip-fields=N   avoid comparing the first N fields\n\
-  -i, --ignore-case     ignore differences in case when comparing\n\
-  -s, --skip-chars=N    avoid comparing the first N characters\n\
-  -u, --unique          only print unique lines\n\
-  -w, --check-chars=N   compare no more than N characters in lines\n\
-  -z, --zero-terminated line delimiter is NUL, not newline\n\
+  -c, --count                    prefix lines by the number of occurrences\n\
+  -d, --repeated                 only print duplicate lines, one for each group\n\
+  -D, --all-repeated[=METHOD]    print all duplicate lines\n\
+                                 METHOD=none|prepend|separate\n\
+  -f, --skip-fields=N            avoid comparing the first N fields\n\
+  -i, --ignore-case              ignore differences in case when comparing\n\
+  -s, --skip-chars=N             avoid comparing the first N characters\n\
+  -u, --unique                   only print unique lines\n\
+  -w, --check-chars=N            compare no more than N characters in lines\n\
+  -z, --zero-terminated          line delimiter is NUL, not newline\n\
       --help     display this help and exit\n\
       --version  output version information and exit";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AllRepeated {
+    None,
+    Prepend,
+    Separate,
+}
 
 struct Options {
     count: bool,
     repeated: bool,
-    all_repeated: bool,
+    all_repeated: Option<AllRepeated>,
     unique_only: bool,
     ignore_case: bool,
     skip_fields: usize,
@@ -39,7 +47,7 @@ fn parse_args() -> Result<Options, String> {
     let mut opts = Options {
         count: false,
         repeated: false,
-        all_repeated: false,
+        all_repeated: None,
         unique_only: false,
         ignore_case: false,
         skip_fields: 0,
@@ -60,6 +68,22 @@ fn parse_args() -> Result<Options, String> {
             if arg == "--help" { println!("{}", HELP); std::process::exit(0); }
             if arg == "--version" { println!("{}", VERSION); std::process::exit(0); }
             if arg == "--zero-terminated" { opts.zero_terminated = true; continue; }
+            if arg == "--all-repeated" {
+                opts.all_repeated = Some(AllRepeated::None);
+                continue;
+            }
+            if let Some(value) = arg.strip_prefix("--all-repeated=") {
+                let method = match value {
+                    "none" | "" => AllRepeated::None,
+                    "prepend" => AllRepeated::Prepend,
+                    "separate" => AllRepeated::Separate,
+                    _ => return Err(format!(
+                        "invalid argument '{value}' for '--all-repeated'\nValid arguments are:\n  - 'none'\n  - 'prepend'\n  - 'separate'\nTry 'uniq --help' for more information."
+                    )),
+                };
+                opts.all_repeated = Some(method);
+                continue;
+            }
             if arg.starts_with("--skip-fields=") {
                 opts.skip_fields = arg["--skip-fields=".len()..].parse().map_err(|_| "invalid number of fields")?;
                 continue;
@@ -97,7 +121,7 @@ fn parse_args() -> Result<Options, String> {
                 match c {
                     'c' => opts.count = true,
                     'd' => opts.repeated = true,
-                    'D' => opts.all_repeated = true,
+                    'D' => opts.all_repeated = Some(AllRepeated::None),
                     'i' => opts.ignore_case = true,
                     'u' => opts.unique_only = true,
                     'z' => opts.zero_terminated = true,
@@ -110,8 +134,9 @@ fn parse_args() -> Result<Options, String> {
     }
 
     if positional.len() > 2 { return Err("extra operand".into()); }
-    if opts.count && opts.all_repeated {
-        return Err("printing all duplicated lines and repeat counts is meaningless".into());
+    if opts.count && opts.all_repeated.is_some() {
+        return Err("printing all duplicated lines and repeat counts is meaningless\n\
+Try 'uniq --help' for more information.".into());
     }
     if positional.len() >= 1 { opts.input = Some(positional[0].clone()); }
     if positional.len() == 2 { opts.output = Some(positional[1].clone()); }
@@ -181,6 +206,7 @@ fn main() -> ExitCode {
     let delim = if opts.zero_terminated { b'\0' } else { b'\n' };
 
     let mut group: Vec<Vec<u8>> = Vec::new();
+    let mut printed_duplicate = false;
     let mut read_error = false;
     loop {
         let mut line = Vec::new();
@@ -196,19 +222,24 @@ fn main() -> ExitCode {
         if group.is_empty() || lines_equal(group.last().unwrap(), &line, &opts) {
             group.push(line);
         } else {
-            emit_group(&group, &opts, &mut writer);
+            emit_group(&group, &opts, &mut writer, &mut printed_duplicate);
             group.clear();
             group.push(line);
         }
     }
     if !group.is_empty() {
-        emit_group(&group, &opts, &mut writer);
+        emit_group(&group, &opts, &mut writer, &mut printed_duplicate);
     }
     if read_error { return ExitCode::from(1); }
     ExitCode::from(0)
 }
 
-fn emit_group<W: Write>(group: &[Vec<u8>], opts: &Options, writer: &mut W) {
+fn emit_group<W: Write>(
+    group: &[Vec<u8>],
+    opts: &Options,
+    writer: &mut W,
+    printed_duplicate: &mut bool,
+) {
     let count = group.len();
     let duplicate = count > 1;
     let delim = if opts.zero_terminated { b'\0' } else { b'\n' };
@@ -219,11 +250,20 @@ fn emit_group<W: Write>(group: &[Vec<u8>], opts: &Options, writer: &mut W) {
         }
         Ok(())
     };
-    if !opts.count && opts.all_repeated {
+    if let Some(method) = opts.all_repeated {
         if duplicate {
+            let blank = match method {
+                AllRepeated::None => false,
+                AllRepeated::Prepend => true,
+                AllRepeated::Separate => *printed_duplicate,
+            };
+            if blank {
+                let _ = writer.write_all(&[delim]);
+            }
             for line in group {
                 let _ = write_line(writer, line);
             }
+            *printed_duplicate = true;
         }
         return;
     }
