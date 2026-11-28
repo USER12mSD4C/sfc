@@ -3,6 +3,12 @@ use crate::sfsh::exec::execute_script_capture;
 use crate::sfsh::vars::ShellVars;
 use std::collections::HashMap;
 
+/// Marker used internally for an escaped `&` in a `${var/pat/repl}`
+/// replacement. The lexer strips the backslash from `\&`, so `exec.rs` swaps
+/// escaped ampersands for this character before tokenization and expansion
+/// turns it back into a literal `&`.
+pub const ESCAPED_AMP: char = '\u{e000}';
+
 /// Evaluate the arithmetic expression stored in a `${var:offset:length}`
 /// operator. Offsets may contain parameter references such as `$n`.
 fn eval_num_expr(
@@ -269,7 +275,7 @@ pub fn expand_word(
     if w.0.len() == 1 {
         if let WordPart::Param(name, None) = &w.0[0] {
             if let Some((base, index)) = parse_array_subscript(name) {
-                if index == "@" || index == "*" {
+                if index == "@" {
                     let arr = vars.array_values(base);
                     let noglob = vars.opts.get(&'f').copied().unwrap_or(false);
 
@@ -1735,6 +1741,20 @@ fn glob_match_prefix(pc: &[char], sc: &[char]) -> Option<usize> {
     None
 }
 
+/// Append a replacement string, expanding `&` to the matched text and keeping
+/// an escaped ampersand (marked by `ESCAPED_AMP`) literal.
+fn push_replacement(out: &mut String, rep: &str, matched: &[char]) {
+    for c in rep.chars() {
+        if c == ESCAPED_AMP {
+            out.push('&');
+        } else if c == '&' {
+            out.extend(matched.iter().copied());
+        } else {
+            out.push(c);
+        }
+    }
+}
+
 fn replace_pattern(
     val: &str,
     pat: &str,
@@ -1749,7 +1769,7 @@ fn replace_pattern(
     if prefix_only {
         if let Some(len) = glob_match_prefix(&pc, &sc) {
             let mut out = String::new();
-            out.push_str(rep);
+            push_replacement(&mut out, rep, &sc[..len]);
             out.extend(sc[len..].iter().copied());
             return out;
         }
@@ -1761,7 +1781,7 @@ fn replace_pattern(
         for start in 0..=sc.len() {
             if match_glob_chars(&pc, &sc[start..]) {
                 let mut out: String = sc[..start].iter().collect();
-                out.push_str(rep);
+                push_replacement(&mut out, rep, &sc[start..]);
                 return out;
             }
         }
@@ -1774,7 +1794,7 @@ fn replace_pattern(
             if let Some(len) = glob_match_prefix(&pc, &sc[pos..]) {
                 if len > 0 || pat.is_empty() {
                     let mut out: String = sc[..pos].iter().collect();
-                    out.push_str(rep);
+                    push_replacement(&mut out, rep, &sc[pos..pos + len]);
 
                     if len == 0 {
                         if pos < sc.len() {
@@ -1803,7 +1823,7 @@ fn replace_pattern(
             if let Some(len) = glob_match_prefix(&pc, &sc[start..]) {
                 if len > 0 || pat.is_empty() {
                     out.extend(sc[pos..start].iter().copied());
-                    out.push_str(rep);
+                    push_replacement(&mut out, rep, &sc[start..start + len]);
 
                     if len == 0 {
                         if start < sc.len() {

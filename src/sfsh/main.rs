@@ -1,5 +1,5 @@
 use crate::sfsh::ast::Command as AstCommand;
-use crate::sfsh::builtin::run_builtin;
+use crate::sfsh::builtin::{init_shell_pid, run_builtin};
 use crate::sfsh::exec::{
     execute_script, run_exit_trap_once, run_pending_traps, shell_exit, ExecResult,
 };
@@ -817,6 +817,9 @@ fn is_valid_cmd(cmd: &str, aliases: &HashMap<String, String>, commands: &[String
             | "pushd"
             | "popd"
             | "dirs"
+            | "compgen"
+            | "complete"
+            | "help"
     ) {
         return true;
     }
@@ -852,7 +855,7 @@ fn get_all_commands(aliases: &HashMap<String, String>) -> Vec<String> {
         "trap", "wait", "fg", "bg", "return", "break", "continue", "true", "false", "printf",
         "echo", ":", ".", "pwd", "command", "readonly", "times", "getopts", "lem", "if", "then",
         "else", "elif", "fi", "for", "while", "until", "do", "done", "case", "esac", "function",
-        "in", "select", "time", "pushd", "popd", "dirs",
+        "in", "select", "time", "pushd", "popd", "dirs", "compgen", "complete", "help",
     ];
     let mut res: Vec<String> = cmds.into_iter().map(|s| s.to_string()).collect();
     for a in aliases.keys() {
@@ -1364,6 +1367,7 @@ fn parse_shell_cli(args: &[String]) -> ShellCli {
 }
 
 pub fn sfsh_main() -> Result<(), ReadlineError> {
+    init_shell_pid();
     let shell_pgid = unsafe { libc::getpgrp() };
 
     let sigchld_fd = setup_signals();
