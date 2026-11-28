@@ -47,6 +47,8 @@ enum SortBy {
     Size,
     Time,
     None,
+    Version,
+    Extension,
 }
 
 struct Options {
@@ -58,6 +60,18 @@ struct Options {
     one_line: bool,
     columns: bool,
     classify: bool,
+    slashes: bool,
+    inode: bool,
+    blocks: bool,
+    numeric_ids: bool,
+    group_only: bool,
+    owner_only: bool,
+    quote: bool,
+    literal: bool,
+    escape: bool,
+    ignore: Vec<String>,
+    commas: bool,
+    across: bool,
     color: bool,
     sort_by: SortBy,
     reverse: bool,
@@ -137,6 +151,18 @@ fn parse_args() -> Result<Options, String> {
         one_line: false,
         columns: false,
         classify: false,
+        slashes: false,
+        inode: false,
+        blocks: false,
+        numeric_ids: false,
+        group_only: false,
+        owner_only: false,
+        quote: false,
+        literal: false,
+        escape: false,
+        ignore: Vec::new(),
+        commas: false,
+        across: false,
         color: false,
         sort_by: SortBy::Name,
         reverse: false,
@@ -235,6 +261,17 @@ fn parse_args() -> Result<Options, String> {
                 opts.time_style = Some(value.to_string());
                 continue;
             }
+            if arg == "--ignore" {
+                match args.next() {
+                    Some(value) => opts.ignore.push(value),
+                    None => return Err("option requires an argument -- '--ignore'".to_string()),
+                }
+                continue;
+            }
+            if let Some(value) = arg.strip_prefix("--ignore=") {
+                opts.ignore.push(value.to_string());
+                continue;
+            }
 
             for c in arg.chars().skip(1) {
                 match c {
@@ -246,6 +283,50 @@ fn parse_args() -> Result<Options, String> {
                     }
                     'd' => opts.show_dir_itself = true,
                     'F' => opts.classify = true,
+                    'p' => opts.slashes = true,
+                    'i' => opts.inode = true,
+                    's' => opts.blocks = true,
+                    'n' => {
+                        opts.numeric_ids = true;
+                        opts.long = true;
+                        opts.columns = false;
+                        opts.one_line = false;
+                    }
+                    'g' => {
+                        opts.group_only = true;
+                        opts.long = true;
+                        opts.columns = false;
+                        opts.one_line = false;
+                    }
+                    'o' => {
+                        opts.owner_only = true;
+                        opts.long = true;
+                        opts.columns = false;
+                        opts.one_line = false;
+                    }
+                    'Q' => opts.quote = true,
+                    'N' => opts.literal = true,
+                    'b' => opts.escape = true,
+                    'I' => {
+                        let rest: String = arg.chars().skip(2).collect();
+                        let value = if rest.is_empty() {
+                            args.next().ok_or("option requires an argument -- 'I'")?
+                        } else {
+                            rest
+                        };
+                        opts.ignore.push(value);
+                        break;
+                    }
+                    'm' => {
+                        opts.commas = true;
+                        opts.columns = false;
+                        opts.one_line = false;
+                    }
+                    'x' => {
+                        opts.across = true;
+                        opts.columns = false;
+                        opts.one_line = false;
+                    }
                     'h' => opts.human_readable = true,
                     'l' => {
                         opts.long = true;
@@ -256,6 +337,8 @@ fn parse_args() -> Result<Options, String> {
                     'R' => opts.recursive = true,
                     'S' => opts.sort_by = SortBy::Size,
                     't' => opts.sort_by = SortBy::Time,
+                    'v' => opts.sort_by = SortBy::Version,
+                    'X' => opts.sort_by = SortBy::Extension,
                     '1' => {
                         opts.one_line = true;
                         opts.columns = false;
@@ -340,16 +423,86 @@ impl Cache {
     }
 }
 
+/// Locale-like primary sort key: punctuation (notably a leading dot) is
+/// ignored, matching glibc collation used by GNU ls.
+fn collate_key(name: &str) -> String {
+    name.chars().filter(|c| c.is_alphanumeric()).collect()
+}
+
+fn version_key(name: &str) -> Vec<(bool, String, u64)> {
+    let mut key = Vec::new();
+    let mut digits = String::new();
+    for c in name.chars() {
+        if c.is_ascii_digit() {
+            digits.push(c);
+            continue;
+        }
+        if !digits.is_empty() {
+            let value: u64 = digits.parse().unwrap_or(0);
+            key.push((true, String::new(), value));
+            digits.clear();
+        }
+        key.push((false, c.to_string(), 0));
+    }
+    if !digits.is_empty() {
+        let value: u64 = digits.parse().unwrap_or(0);
+        key.push((true, String::new(), value));
+    }
+    key
+}
+
+fn extension_key(name: &str) -> (String, String) {
+    match name.rfind('.') {
+        Some(idx) if idx > 0 => (name[idx..].to_string(), name.to_string()),
+        _ => (String::new(), name.to_string()),
+    }
+}
+
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let mut pi = 0;
+    let mut ti = 0;
+    let mut star: Option<usize> = None;
+    let mut retry = 0;
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = Some(pi);
+            pi += 1;
+            retry = ti;
+        } else if let Some(s) = star {
+            pi = s + 1;
+            retry += 1;
+            ti = retry;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
 fn collect_entries(path: &Path, opts: &Options) -> io::Result<Vec<Entry>> {
     let mut entries = Vec::new();
     let needs_meta = opts.long
+        || opts.blocks
         || opts.sort_by == SortBy::Size
         || opts.sort_by == SortBy::Time
         || opts.classify
+        || opts.slashes
+        || opts.inode
         || opts.color;
 
     if opts.all {
         for name in [".", ".."] {
+            if opts.ignore.iter().any(|pattern| glob_match(pattern, name)) {
+                continue;
+            }
             let child = path.join(name);
             let ft = if opts.dereference {
                 fs::metadata(&child)?.file_type()
@@ -379,6 +532,9 @@ fn collect_entries(path: &Path, opts: &Options) -> io::Result<Vec<Entry>> {
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().into_owned();
 
+        if opts.ignore.iter().any(|pattern| glob_match(pattern, &name)) {
+            continue;
+        }
         if !opts.all && !opts.almost_all && name.starts_with('.') {
             continue;
         }
@@ -418,7 +574,15 @@ fn collect_entries(path: &Path, opts: &Options) -> io::Result<Vec<Entry>> {
     }
 
     match opts.sort_by {
-        SortBy::Name => entries.sort_by(|a, b| a.name.cmp(&b.name)),
+        SortBy::Name => entries.sort_by(|a, b| {
+            collate_key(&a.name).cmp(&collate_key(&b.name)).then_with(|| a.name.cmp(&b.name))
+        }),
+        SortBy::Version => entries.sort_by(|a, b| {
+            version_key(&a.name).cmp(&version_key(&b.name)).then_with(|| a.name.cmp(&b.name))
+        }),
+        SortBy::Extension => entries.sort_by(|a, b| {
+            extension_key(&a.name).cmp(&extension_key(&b.name))
+        }),
         SortBy::Size => entries.sort_by(|a, b| {
             b.metadata
                 .as_ref()
@@ -546,7 +710,12 @@ struct FormattedName {
 
 fn format_name(e: &Entry, opts: &Options) -> FormattedName {
     let mut text = String::new();
-    let mut visible_len = e.name.len();
+    let display = if opts.quote {
+        format!("\"{}\"", e.name.replace('\\', "\\\\").replace('"', "\\\""))
+    } else {
+        e.name.clone()
+    };
+    let mut visible_len = display.len();
     let color = if opts.color {
         color_for(e, &opts.colors)
     } else {
@@ -559,9 +728,14 @@ fn format_name(e: &Entry, opts: &Options) -> FormattedName {
         }
         text.push_str(&color);
     }
-    text.push_str(&e.name);
+    text.push_str(&display);
     if !color.is_empty() {
         text.push_str(&format!("\x1b[{}m", opts.colors.reset));
+    }
+
+    if opts.slashes && !opts.classify && e.file_type.is_dir() {
+        text.push('/');
+        visible_len += 1;
     }
 
     if opts.classify {
@@ -614,10 +788,65 @@ fn print_columns<W: Write>(
     Ok(())
 }
 
-fn print_short<W: Write>(w: &mut W, entries: &[Entry], opts: &Options) -> io::Result<()> {
+fn print_short<W: Write>(
+    w: &mut W,
+    entries: &[Entry],
+    opts: &Options,
+    show_total: bool,
+) -> io::Result<()> {
+    if opts.commas {
+        let names: Vec<String> = entries.iter().map(|e| format_name(e, opts).text).collect();
+        writeln!(w, "{}", names.join(", "))?;
+        return Ok(());
+    }
+    if opts.across {
+        let width = get_term_width();
+        let mut line = String::new();
+        for e in entries {
+            let name = format_name(e, opts);
+            if !line.is_empty() && line.len() + name.visible_len + 2 > width {
+                writeln!(w, "{}", line)?;
+                line.clear();
+            }
+            if !line.is_empty() {
+                line.push_str("  ");
+            }
+            line.push_str(&name.text);
+        }
+        if !line.is_empty() {
+            writeln!(w, "{}", line)?;
+        }
+        return Ok(());
+    }
+    if opts.blocks && show_total {
+        let total: u64 = entries
+            .iter()
+            .map(|e| e.metadata.as_ref().map(|m| m.blocks() / 2).unwrap_or(0))
+            .sum();
+        writeln!(w, "total {}", total)?;
+    }
+    let max_blocks = entries
+        .iter()
+        .map(|e| e.metadata.as_ref().map(|m| (m.blocks() / 2).to_string().len()).unwrap_or(1))
+        .max()
+        .unwrap_or(1);
+    let max_inode = entries
+        .iter()
+        .map(|e| e.metadata.as_ref().map(|m| m.ino().to_string().len()).unwrap_or(1))
+        .max()
+        .unwrap_or(1);
     for e in entries {
+        let mut prefix = String::new();
+        if opts.blocks {
+            let blocks = e.metadata.as_ref().map(|m| m.blocks() / 2).unwrap_or(0);
+            prefix.push_str(&format!("{:>width$} ", blocks, width = max_blocks));
+        }
+        if opts.inode {
+            let inode = e.metadata.as_ref().map(|m| m.ino()).unwrap_or(0);
+            prefix.push_str(&format!("{:>width$} ", inode, width = max_inode));
+        }
         let formatted = format_name(e, opts);
-        writeln!(w, "{}", formatted.text)?;
+        writeln!(w, "{}{}", prefix, formatted.text)?;
     }
     Ok(())
 }
@@ -778,8 +1007,16 @@ fn print_long<W: Write>(
         let meta = e.metadata.as_ref().unwrap();
         total_blocks += meta.blocks() / 2;
         let links = meta.nlink();
-        let user = cache.get_user(meta.uid()).to_string();
-        let group = cache.get_group(meta.gid()).to_string();
+        let user = if opts.numeric_ids {
+            meta.uid().to_string()
+        } else {
+            cache.get_user(meta.uid()).to_string()
+        };
+        let group = if opts.numeric_ids {
+            meta.gid().to_string()
+        } else {
+            cache.get_group(meta.gid()).to_string()
+        };
         let size = meta.len();
 
         max_links = std::cmp::max(max_links, links.to_string().len());
@@ -798,8 +1035,18 @@ fn print_long<W: Write>(
     for e in extra_for_width {
         if let Some(meta) = &e.metadata {
             max_links = max_links.max(meta.nlink().to_string().len());
-            max_user = max_user.max(cache.get_user(meta.uid()).len());
-            max_group = max_group.max(cache.get_group(meta.gid()).len());
+            let user_len = if opts.numeric_ids {
+                meta.uid().to_string().len()
+            } else {
+                cache.get_user(meta.uid()).len()
+            };
+            let group_len = if opts.numeric_ids {
+                meta.gid().to_string().len()
+            } else {
+                cache.get_group(meta.gid()).len()
+            };
+            max_user = max_user.max(user_len);
+            max_group = max_group.max(group_len);
             let size = meta.len();
             let size_str = if opts.human_readable {
                 human_readable(size)
@@ -824,21 +1071,19 @@ fn print_long<W: Write>(
         let time = format_time(meta.mtime(), meta.mtime_nsec(), opts.time_style.as_deref());
         let formatted = format_name(e, opts);
 
-        write!(
-            w,
-            "{} {:>links$} {:<user$} {:<group$} {:>size$} {} {}",
+        let mut fields = vec![
             perms,
-            links,
-            user,
-            group,
-            size_str,
-            time,
-            formatted.text,
-            links = max_links,
-            user = max_user,
-            group = max_group,
-            size = max_size
-        )?;
+            format!("{:>width$}", links, width = max_links),
+        ];
+        if !opts.group_only {
+            fields.push(format!("{:<width$}", user, width = max_user));
+        }
+        if !opts.owner_only {
+            fields.push(format!("{:<width$}", group, width = max_group));
+        }
+        fields.push(format!("{:>width$}", size_str, width = max_size));
+        fields.push(time);
+        write!(w, "{} {}", fields.join(" "), formatted.text)?;
 
         if e.file_type.is_symlink() {
             if let Some(target) = &e.link_target {
@@ -877,11 +1122,17 @@ fn operand_entry(path: &Path, opts: &Options) -> io::Result<Entry> {
         None
     };
     Ok(Entry {
-        name: path
-            .file_name()
-            .unwrap_or(path.as_os_str())
-            .to_string_lossy()
-            .into_owned(),
+        name: {
+            let raw = path.as_os_str().to_string_lossy();
+            if raw.ends_with('/') || raw == "." || raw == ".." {
+                raw.into_owned()
+            } else {
+                path.file_name()
+                    .unwrap_or(path.as_os_str())
+                    .to_string_lossy()
+                    .into_owned()
+            }
+        },
         path: path.to_path_buf(),
         metadata: Some(metadata),
         file_type,
@@ -913,7 +1164,7 @@ fn process_path<W: Write>(
         } else if opts.columns {
             print_columns(w, &entries, get_term_width(), opts)?;
         } else {
-            print_short(w, &entries, opts)?;
+            print_short(w, &entries, opts, true)?;
         }
 
         if opts.recursive {
@@ -931,7 +1182,7 @@ fn process_path<W: Write>(
         } else if opts.columns {
             print_columns(w, &entries, get_term_width(), opts)?;
         } else {
-            print_short(w, &entries, opts)?;
+            print_short(w, &entries, opts, true)?;
         }
     }
     Ok(())
@@ -1034,7 +1285,7 @@ fn main() -> ExitCode {
             } else if opts.columns {
                 let _ = print_columns(&mut w, &entries, get_term_width(), &opts);
             } else {
-                let _ = print_short(&mut w, &entries, &opts);
+                let _ = print_short(&mut w, &entries, &opts, false);
             }
             printed_any = true;
         }
