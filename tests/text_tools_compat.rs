@@ -202,3 +202,130 @@ fn find_predicates_and_actions() {
     assert!(!dir.join("b.log").exists());
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn grep_advanced_options_and_binary_handling() {
+    let dir = tmp("grep-advanced");
+    fs::write(dir.join("lines"), "a 1\na 2\nb 3\na 4\n").unwrap();
+    fs::write(dir.join("bin"), b"foo\0bar\nfoo\n").unwrap();
+
+    assert_eq!(
+        out(&run("grep", &["-m", "1", "a", "lines"], b"", Some(&dir))),
+        "a 1\n"
+    );
+    let ignored = run("grep", &["-I", "foo", "bin"], b"", Some(&dir));
+    assert_eq!(ignored.status.code(), Some(1));
+    assert!(ignored.stdout.is_empty());
+
+    let text = run("grep", &["-a", "foo", "bin"], b"", Some(&dir));
+    assert_eq!(String::from_utf8_lossy(&text.stdout), "foo\0bar\nfoo\n");
+
+    let binary = run("grep", &["foo", "bin"], b"", Some(&dir));
+    assert!(binary.status.success());
+    assert!(binary.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&binary.stderr),
+        "grep: bin: binary file matches\n"
+    );
+
+    let null_names = run("grep", &["-lZ", "a", "lines"], b"", Some(&dir));
+    assert_eq!(null_names.stdout, b"lines\0");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sed_advanced_addresses_and_commands() {
+    let dir = tmp("sed-advanced");
+    fs::write(dir.join("b"), "foo\nbar\nbaz\n").unwrap();
+    let data = b"foo\nbar\nbaz\n";
+    assert_eq!(out(&run("sed", &["-n", "N;P;D"], data, None)), "foo\nbar\n");
+    assert_eq!(out(&run("sed", &["1~2d"], data, None)), "bar\n");
+    assert_eq!(out(&run("sed", &["1,+2d"], data, None)), "");
+    assert_eq!(
+        out(&run("sed", &["-n", "F;p", "b"], b"", Some(&dir))),
+        "b\nfoo\nb\nbar\nb\nbaz\n"
+    );
+    assert_eq!(
+        out(&run("sed", &["-n", "F;p"], b"foo\n", None)),
+        "-\nfoo\n"
+    );
+    assert_eq!(out(&run("sed", &["-n", "l"], b"x y\n", None)), "x y$\n");
+    assert_eq!(
+        out(&run("sed", &[":a;N;$!ba;s/\\n/-/g"], data, None)),
+        "foo-bar-baz\n"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn awk_advanced_runtime_behavior() {
+    let dir = tmp("awk-advanced");
+    let a = dir.join("a");
+    let b = dir.join("b");
+    fs::write(&a, "alpha 1\nalpha 2\nbeta 3\nalpha 4\n").unwrap();
+    fs::write(&b, "foo\nbar\n").unwrap();
+    let a_name = a.to_string_lossy().into_owned();
+    let b_name = b.to_string_lossy().into_owned();
+
+    assert_eq!(
+        out(&run("awk", &["{getline; print NR, $0}", &a_name], b"", None)),
+        "2 alpha 2\n4 alpha 4\n"
+    );
+    assert_eq!(
+        out(&run(
+            "awk",
+            &["FNR==1{nextfile} {print}", &a_name, &b_name],
+            b"",
+            None
+        )),
+        ""
+    );
+    assert_eq!(
+        out(&run("awk", &["BEGIN{print ARGC, ARGV[1]}", &a_name], b"", None)),
+        format!("2 {a_name}\n")
+    );
+    assert_eq!(
+        out(&run(
+            "awk",
+            &["BEGIN{match(\"abc123\", /[0-9]+/, m); print m[0]}"],
+            b"",
+            None
+        )),
+        "123\n"
+    );
+    assert_eq!(
+        out(&run("awk", &["BEGIN{RS=\"\"} {print NR, $1}", &a_name], b"", None)),
+        "1 alpha\n"
+    );
+    assert_eq!(
+        out(&run("awk", &["{print (/alpha/ ? 1 : 0)}", &a_name], b"", None)),
+        "1\n1\n0\n1\n"
+    );
+    assert_eq!(
+        out(&run("awk", &["BEGIN{printf \"%*d\\n\", 5, 7}"], b"", None)),
+        "    7\n"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn find_inode_and_recent_time_predicates() {
+    use std::os::unix::fs::MetadataExt;
+
+    let dir = tmp("find-advanced");
+    fs::write(dir.join("a"), "alpha\n").unwrap();
+    fs::write(dir.join("b"), "beta\n").unwrap();
+    let ino = fs::metadata(dir.join("a")).unwrap().ino().to_string();
+
+    let by_ino = run("find", &[".", "-inum", &ino], b"", Some(&dir));
+    assert_eq!(sorted(&String::from_utf8_lossy(&by_ino.stdout)), vec!["./a"]);
+
+    let recent = run("find", &[".", "-newermt", "1 hour ago"], b"", Some(&dir));
+    let listed = sorted(&String::from_utf8_lossy(&recent.stdout));
+    assert!(listed.contains(&"./a".to_string()));
+    assert!(listed.contains(&"./b".to_string()));
+
+    let _ = fs::remove_dir_all(&dir);
+}

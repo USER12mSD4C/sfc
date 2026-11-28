@@ -70,6 +70,7 @@ enum Expr {
     Call(String, Vec<Expr>),
     In(Box<Expr>, String),
     IncDec(Box<Expr>, bool, i32),
+    Getline(Option<Box<Expr>>, Option<Box<Expr>>, bool), // (var, file/cmd, from_pipe)
 }
 
 #[derive(Clone, Debug)]
@@ -84,6 +85,7 @@ enum Stmt {
     Break,
     Continue,
     Next,
+    Nextfile,
     Exit(Option<Expr>),
     Return(Option<Expr>),
     ExprStmt(Expr),
@@ -132,8 +134,8 @@ impl Lexer {
                 Tok::Ident(s) => matches!(
                     s.as_str(),
                     "print" | "printf" | "return" | "if" | "else" | "while" | "for" | "do"
-                        | "in" | "next" | "exit" | "break" | "continue" | "delete" | "function"
-                        | "func" | "BEGIN" | "END"
+                        | "in" | "next" | "nextfile" | "exit" | "break" | "continue" | "delete"
+                        | "function" | "func" | "BEGIN" | "END"
                 ),
                 Tok::Op(o) => !matches!(o.as_str(), ")" | "]" | "++" | "--" | "$"),
                 _ => false,
@@ -485,6 +487,9 @@ impl Parser {
         if self.eat_ident("continue") {
             return Ok(Stmt::Continue);
         }
+        if self.eat_ident("nextfile") {
+            return Ok(Stmt::Nextfile);
+        }
         if self.eat_ident("next") {
             return Ok(Stmt::Next);
         }
@@ -503,6 +508,9 @@ impl Parser {
                 Some(self.parse_expr(0)?)
             };
             return Ok(Stmt::Return(e));
+        }
+        if self.eat_ident("getline") {
+            return Ok(Stmt::ExprStmt(self.parse_getline_expr()?));
         }
         if self.eat_ident("delete") {
             if let Tok::Ident(name) = self.next() {
@@ -530,6 +538,13 @@ impl Parser {
                     "*" | "/" | "%" => (o.clone(), 8, false),
                     "^" | "**" => (o.clone(), 9, true),
                     "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "^=" => (o.clone(), 1, true),
+                    "|" => {
+                        if matches!(self.toks.get(self.pos + 1), Some(Tok::Ident(s)) if s == "getline") {
+                            (o.clone(), 0, false)
+                        } else {
+                            break;
+                        }
+                    }
                     _ => break,
                 },
                 Tok::Ident(i) if i == "in" => (i.clone(), 6, false),
@@ -548,6 +563,26 @@ impl Parser {
             if op == " " {
                 let right = self.parse_expr(prec + 1)?;
                 left = Expr::Binary(' ', Box::new(left), Box::new(right));
+                continue;
+            }
+            if op == "|" {
+                self.pos += 1; // consume |
+                if !self.eat_ident("getline") {
+                    break;
+                }
+                let mut var = None;
+                if self.starts_expr() && !self.op(";") && !self.op("}") && !self.op(")") {
+                    let save = self.pos;
+                    if let Ok(target) = self.parse_prefix() {
+                        match target {
+                            Expr::Var(_) | Expr::Array(_, _) | Expr::Field(_) => var = Some(Box::new(target)),
+                            _ => self.pos = save,
+                        }
+                    } else {
+                        self.pos = save;
+                    }
+                }
+                left = Expr::Getline(var, Some(Box::new(left)), true);
                 continue;
             }
             self.pos += 1;
@@ -611,6 +646,9 @@ impl Parser {
                 Ok(self.parse_lvalue(true, delta)?)
             }
             Tok::Ident(name) => {
+                if name == "getline" {
+                    return self.parse_getline_expr();
+                }
                 if self.op("(") {
                     self.pos += 1;
                     let mut args = Vec::new();
@@ -665,6 +703,40 @@ impl Parser {
         };
         Ok(Expr::IncDec(Box::new(target), prefix, delta))
     }
+
+    fn parse_getline_expr(&mut self) -> Result<Expr, String> {
+        // called after consuming 'getline' identifier
+        let _var: Option<Box<Expr>> = None;
+        if self.op("<") {
+            self.pos += 1;
+            let src = Some(Box::new(self.parse_expr(0)?));
+            return Ok(Expr::Getline(None, src, false));
+        }
+        if self.starts_expr() && !self.op(";") && !self.op("}") && !self.op(")") && !self.op("|") {
+            // Try to parse `getline var` form; keep it conservative.
+            let save = self.pos;
+            let e = self.parse_prefix();
+            if let Ok(target) = e {
+                if self.op("<") {
+                    self.pos += 1;
+                    let src = Some(Box::new(self.parse_expr(0)?));
+                    return Ok(Expr::Getline(Some(Box::new(target)), src, false));
+                }
+                // Only accept simple lvalue-like targets as var
+                match target {
+                    Expr::Var(_) | Expr::Array(_, _) | Expr::Field(_) => {
+                        return Ok(Expr::Getline(Some(Box::new(target)), None, false));
+                    }
+                    _ => {
+                        self.pos = save;
+                    }
+                }
+            } else {
+                self.pos = save;
+            }
+        }
+        Ok(Expr::Getline(None, None, false))
+    }
 }
 
 #[derive(Clone)]
@@ -690,6 +762,12 @@ struct Interp {
     exit_code: i32,
     rng: u64,
     in_range: HashMap<usize, bool>,
+    nr: usize,
+    fnr: usize,
+    input_text: String,
+    input_pos: usize,
+    input_name: String,
+    getline_files: HashMap<String, (String, usize)>,
 }
 
 #[derive(Clone)]
@@ -698,6 +776,7 @@ enum Flow {
     Break,
     Continue,
     Next,
+    Nextfile,
     Exit(i32),
     Return(Val),
 }
@@ -710,6 +789,7 @@ impl PartialEq for Flow {
                 | (Flow::Break, Flow::Break)
                 | (Flow::Continue, Flow::Continue)
                 | (Flow::Next, Flow::Next)
+                | (Flow::Nextfile, Flow::Nextfile)
         ) || matches!(
             (self, other),
             (Flow::Exit(a), Flow::Exit(b)) if a == b
@@ -741,6 +821,12 @@ impl Interp {
             exit_code: 0,
             rng: 1,
             in_range: HashMap::new(),
+            nr: 0,
+            fnr: 0,
+            input_text: String::new(),
+            input_pos: 0,
+            input_name: String::new(),
+            getline_files: HashMap::new(),
         }
     }
 
@@ -753,7 +839,10 @@ impl Interp {
     }
 
     fn set(&mut self, name: &str, v: Val) {
-        self.vars.insert(name.to_string(), Cell::Scalar(v));
+        self.vars.insert(name.to_string(), Cell::Scalar(v.clone()));
+        if name == "NF" {
+            self.sync_nf();
+        }
     }
 
     fn set_field(&mut self, index: usize, value: String) {
@@ -765,7 +854,8 @@ impl Interp {
             self.fields.push(String::new());
         }
         self.fields[index] = value;
-        self.set("NF", Val::Num((self.fields.len() - 1) as f64));
+        let nf = (self.fields.len() - 1) as f64;
+        self.vars.insert("NF".to_string(), Cell::Scalar(Val::Num(nf)));
         let ofs = self.get("OFS").text();
         let joined = self.fields[1..].join(&ofs);
         self.fields[0] = joined;
@@ -777,6 +867,95 @@ impl Interp {
         } else {
             Val::Str(self.fields.get(index).cloned().unwrap_or_default())
         }
+    }
+
+    fn eval_getline(&mut self, var: Option<&Expr>, src: Option<&Expr>, from_pipe: bool) -> Result<Val, String> {
+        let rs = self.get("RS").text();
+        if let Some(src_expr) = src {
+            let src_text = self.eval(src_expr)?.text();
+            if from_pipe {
+                let key = format!("|{src_text}");
+                let (content, pos) = if let Some(v) = self.getline_files.get(&key) {
+                    v.clone()
+                } else {
+                    let out = std::process::Command::new("sfsh").arg("-c").arg(&src_text).output();
+                    let s = match out {
+                        Ok(o) => String::from_utf8_lossy(&o.stdout).into_owned(),
+                        Err(_) => return Ok(Val::Num(-1.0)),
+                    };
+                    (s, 0usize)
+                };
+                if pos >= content.len() {
+                    self.getline_files.insert(key, (content, pos));
+                    return Ok(Val::Num(0.0));
+                }
+                let Some((rec, next)) = next_record(&content, pos, &rs) else {
+                    self.getline_files.insert(key, (content, pos));
+                    return Ok(Val::Num(0.0));
+                };
+                self.getline_files.insert(key, (content, next));
+                if let Some(vexpr) = var {
+                    self.assign(vexpr, Val::Str(rec))?;
+                } else {
+                    self.nr += 1;
+                    self.fnr += 1;
+                    self.vars.insert("NR".to_string(), Cell::Scalar(Val::Num(self.nr as f64)));
+                    self.vars.insert("FNR".to_string(), Cell::Scalar(Val::Num(self.fnr as f64)));
+                    self.set_record(&rec);
+                }
+                return Ok(Val::Num(1.0));
+            } else {
+                let key = src_text.clone();
+                let (content, pos) = if let Some(v) = self.getline_files.get(&key) {
+                    v.clone()
+                } else {
+                    let s = match fs::read_to_string(&key) {
+                        Ok(s) => s,
+                        Err(_) => return Ok(Val::Num(-1.0)),
+                    };
+                    (s, 0usize)
+                };
+                if pos >= content.len() {
+                    self.getline_files.insert(key, (content, pos));
+                    return Ok(Val::Num(0.0));
+                }
+                let Some((rec, next)) = next_record(&content, pos, &rs) else {
+                    self.getline_files.insert(key, (content, pos));
+                    return Ok(Val::Num(0.0));
+                };
+                self.getline_files.insert(key, (content, next));
+                if let Some(vexpr) = var {
+                    self.assign(vexpr, Val::Str(rec))?;
+                } else {
+                    self.nr += 1;
+                    self.fnr += 1;
+                    self.vars.insert("NR".to_string(), Cell::Scalar(Val::Num(self.nr as f64)));
+                    self.vars.insert("FNR".to_string(), Cell::Scalar(Val::Num(self.fnr as f64)));
+                    self.set_record(&rec);
+                }
+                return Ok(Val::Num(1.0));
+            }
+        }
+
+        // getline from current input
+        if self.input_pos >= self.input_text.len() {
+            return Ok(Val::Num(0.0));
+        }
+        let Some((rec, next)) = next_record(&self.input_text, self.input_pos, &rs) else {
+            return Ok(Val::Num(0.0));
+        };
+        self.input_pos = next;
+        if let Some(vexpr) = var {
+            self.assign(vexpr, Val::Str(rec))?;
+        } else {
+            self.nr += 1;
+            self.fnr += 1;
+            self.vars.insert("NR".to_string(), Cell::Scalar(Val::Num(self.nr as f64)));
+            self.vars.insert("FNR".to_string(), Cell::Scalar(Val::Num(self.fnr as f64)));
+            self.vars.insert("FILENAME".to_string(), Cell::Scalar(Val::Str(self.input_name.clone())));
+            self.set_record(&rec);
+        }
+        Ok(Val::Num(1.0))
     }
 
     fn eval(&mut self, e: &Expr) -> Result<Val, String> {
@@ -799,7 +978,11 @@ impl Interp {
                     _ => Val::Str(String::new()),
                 })
             }
-            Expr::Regex(r) => Ok(Val::Str(r.clone())),
+            Expr::Regex(r) => {
+                let text = self.field(0).text();
+                let re = Regex::new(r, Mode::Ere).map_err(|e| format!("invalid regex: {e}"))?;
+                Ok(Val::Num(if re.is_match(&text) { 1.0 } else { 0.0 }))
+            }
             Expr::Unary(op, x) => {
                 let v = self.eval(x)?;
                 Ok(match op {
@@ -886,6 +1069,7 @@ impl Interp {
                 self.assign(target, new)?;
                 Ok(old)
             }
+            Expr::Getline(var, src, from_pipe) => self.eval_getline(var.as_deref(), src.as_deref(), *from_pipe),
         }
     }
 
@@ -1012,7 +1196,10 @@ impl Interp {
             }
             "split" => {
                 let s = vals.first().map(|v| v.text()).unwrap_or_default();
-                let sep = vals.get(2).map(|v| v.text()).unwrap_or_else(|| self.get("FS").text());
+                let sep = match args.get(2) {
+                    Some(Expr::Regex(r)) => r.clone(),
+                    _ => vals.get(2).map(|v| v.text()).unwrap_or_else(|| self.get("FS").text()),
+                };
                 let parts = split_text(&s, &sep);
                 let arr = match args.get(1) {
                     Some(Expr::Var(n)) => n.clone(),
@@ -1029,7 +1216,10 @@ impl Interp {
                 Val::Num(parts.len() as f64)
             }
             "sub" | "gsub" => {
-                let pattern = vals.first().map(|v| v.text()).unwrap_or_default();
+                let pattern = match args.first() {
+                    Some(Expr::Regex(r)) => r.clone(),
+                    _ => vals.first().map(|v| v.text()).unwrap_or_default(),
+                };
                 let repl = vals.get(1).map(|v| v.text()).unwrap_or_default();
                 let text = if args.len() > 2 {
                     vals[2].text()
@@ -1050,7 +1240,10 @@ impl Interp {
             }
             "match" => {
                 let s = vals.first().map(|v| v.text()).unwrap_or_default();
-                let pat = vals.get(1).map(|v| v.text()).unwrap_or_default();
+                let pat = match args.get(1) {
+                    Some(Expr::Regex(r)) => r.clone(),
+                    _ => vals.get(1).map(|v| v.text()).unwrap_or_default(),
+                };
                 let re = Regex::new(&pat, Mode::Ere).map_err(|e| format!("invalid regex: {e}"))?;
                 match re.find(&s) {
                     Some(caps) => {
@@ -1060,11 +1253,35 @@ impl Interp {
                         let len = s[a..b].chars().count();
                         self.set("RSTART", Val::Num(start as f64));
                         self.set("RLENGTH", Val::Num(len as f64));
+                        if let Some(Expr::Var(name)) = args.get(2) {
+                            let mut m = HashMap::new();
+                            for (i, r) in byte.iter().enumerate() {
+                                if let Some((ga, gb)) = r {
+                                    m.insert(i.to_string(), Val::Str(s[*ga..*gb].to_string()));
+                                }
+                            }
+                            self.vars.insert(name.clone(), Cell::Array(m));
+                        } else if let Some(e) = args.get(2) {
+                            let name = self.eval(e)?.text();
+                            let mut m = HashMap::new();
+                            for (i, r) in byte.iter().enumerate() {
+                                if let Some((ga, gb)) = r {
+                                    m.insert(i.to_string(), Val::Str(s[*ga..*gb].to_string()));
+                                }
+                            }
+                            self.vars.insert(name, Cell::Array(m));
+                        }
                         Val::Num(start as f64)
                     }
                     None => {
                         self.set("RSTART", Val::Num(0.0));
                         self.set("RLENGTH", Val::Num(-1.0));
+                        if let Some(Expr::Var(name)) = args.get(2) {
+                            self.vars.insert(name.clone(), Cell::Array(HashMap::new()));
+                        } else if let Some(e) = args.get(2) {
+                            let name = self.eval(e)?.text();
+                            self.vars.insert(name, Cell::Array(HashMap::new()));
+                        }
                         Val::Num(0.0)
                     }
                 }
@@ -1101,7 +1318,8 @@ impl Interp {
                 Val::Num(status.map(|s| s.code().unwrap_or(0) as f64 * 256.0).unwrap_or(-1.0))
             }
             "getline" => {
-                Val::Num(0.0)
+                // handled in eval for forms with redirection/var; builtin fallback
+                Val::Num(-1.0)
             }
             _ => Val::Str(String::new()),
         })
@@ -1220,6 +1438,7 @@ impl Interp {
             Stmt::Break => Flow::Break,
             Stmt::Continue => Flow::Continue,
             Stmt::Next => Flow::Next,
+            Stmt::Nextfile => Flow::Nextfile,
             Stmt::Exit(e) => {
                 let code = e.as_ref().and_then(|e| self.eval(e).ok()).map(|v| v.num() as i32).unwrap_or(0);
                 Flow::Exit(code)
@@ -1242,6 +1461,18 @@ impl Interp {
         self.fields.push(line.to_string());
         self.fields.extend(parts);
         self.set("NF", Val::Num((self.fields.len() - 1) as f64));
+    }
+
+    fn sync_nf(&mut self) {
+        let nf = self.get("NF").num();
+        let nf = if nf < 0.0 { 0usize } else { nf as usize };
+        while self.fields.len() <= nf + 1 {
+            self.fields.push(String::new());
+        }
+        self.fields.truncate(nf + 1);
+        let ofs = self.get("OFS").text();
+        let joined = self.fields[1..].join(&ofs);
+        self.fields[0] = joined;
     }
 }
 
@@ -1278,6 +1509,75 @@ fn split_text(s: &str, sep: &str) -> Vec<String> {
     }
 }
 
+fn next_record(text: &str, pos: usize, rs: &str) -> Option<(String, usize)> {
+    if pos >= text.len() {
+        return None;
+    }
+    if rs.is_empty() {
+        let bytes = text.as_bytes();
+        let mut i = pos;
+        while i < bytes.len() && (bytes[i] == b'\n' || bytes[i] == b'\r') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            return None;
+        }
+        let mut j = i;
+        while j < bytes.len() {
+            if bytes[j] == b'\n' {
+                let mut k = j + 1;
+                let mut blank = false;
+                while k < bytes.len() && (bytes[k] == b'\n' || bytes[k] == b'\r') {
+                    blank = true;
+                    k += 1;
+                }
+                if blank {
+                    let rec = text[i..j].to_string();
+                    return Some((rec, k));
+                }
+            }
+            j += 1;
+        }
+        let mut end = text.len();
+        while end > i && matches!(text.as_bytes()[end - 1], b'\n' | b'\r') {
+            end -= 1;
+        }
+        return Some((text[i..end].to_string(), text.len()));
+    }
+    if rs == "\n" {
+        let rest = &text[pos..];
+        let end = rest.find('\n').map(|i| pos + i).unwrap_or(text.len());
+        let next = if end < text.len() { end + 1 } else { end };
+        let mut rec_end = end;
+        if rec_end > pos && text.as_bytes()[rec_end - 1] == b'\r' {
+            rec_end -= 1;
+        }
+        return Some((text[pos..rec_end].to_string(), next));
+    }
+    if rs.chars().count() == 1 {
+        let c = rs.chars().next().unwrap();
+        let rest = &text[pos..];
+        if let Some(i) = rest.find(c) {
+            let end = pos + i;
+            let next = end + c.len_utf8();
+            return Some((text[pos..end].to_string(), next));
+        }
+        return Some((text[pos..].to_string(), text.len()));
+    }
+    if let Ok(re) = Regex::new(rs, Mode::Ere) {
+        if let Some(caps) = re.find_at(text, pos) {
+            let ranges = char_ranges_to_bytes(text, &caps);
+            if let Some(Some((a, b))) = ranges.first().copied() {
+                if b > a {
+                    return Some((text[pos..a].to_string(), b));
+                }
+            }
+        }
+        return Some((text[pos..].to_string(), text.len()));
+    }
+    Some((text[pos..].to_string(), text.len()))
+}
+
 fn substitute_all(re: &Regex, text: &str, repl: &str, global: bool) -> (String, usize) {
     let mut out = String::new();
     let mut from = 0usize;
@@ -1292,9 +1592,20 @@ fn substitute_all(re: &Regex, text: &str, repl: &str, global: bool) -> (String, 
         while let Some(c) = chars.next() {
             if c == '&' {
                 rep.push_str(&text[a..b]);
-            } else if c == '\\' && chars.peek() == Some(&'&') {
-                chars.next();
-                rep.push('&');
+            } else if c == '\\' {
+                match chars.peek().copied() {
+                    Some('&') => { chars.next(); rep.push('&'); }
+                    Some('0') => { chars.next(); rep.push_str(&text[a..b]); }
+                    Some(d) if d.is_ascii_digit() => {
+                        chars.next();
+                        let idx = d.to_digit(10).unwrap() as usize;
+                        if let Some(Some((ga, gb))) = ranges.get(idx).copied() {
+                            rep.push_str(&text[ga..gb]);
+                        }
+                    }
+                    Some(other) => { chars.next(); rep.push(other); }
+                    None => rep.push('\\'),
+                }
             } else {
                 rep.push(c);
             }
@@ -1335,25 +1646,54 @@ fn format_printf(fmt: &str, args: &[Val]) -> String {
         }
         let mut left = false;
         let mut zero = false;
-        while i < bytes.len() && matches!(bytes[i], b'-' | b'+' | b' ' | b'0') {
+        let mut sign = false;
+        let mut space = false;
+        while i < bytes.len() && matches!(bytes[i], b'-' | b'+' | b' ' | b'0' | b'#') {
             match bytes[i] {
                 b'-' => left = true,
                 b'0' => zero = true,
+                b'+' => sign = true,
+                b' ' => space = true,
                 _ => {}
             }
             i += 1;
         }
-        let mut width = String::new();
-        let mut precision = String::new();
-        while i < bytes.len() && (bytes[i].is_ascii_digit()) {
-            width.push(bytes[i] as char);
+        let mut width: Option<usize> = None;
+        if i < bytes.len() && bytes[i] == b'*' {
             i += 1;
+            let wv = args.get(ai).cloned().unwrap_or(Val::Num(0.0)).num() as i64;
+            ai += 1;
+            if wv < 0 {
+                left = true;
+                width = Some((-wv) as usize);
+            } else {
+                width = Some(wv as usize);
+            }
+        } else {
+            let mut w = String::new();
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                w.push(bytes[i] as char);
+                i += 1;
+            }
+            if !w.is_empty() {
+                width = Some(w.parse().unwrap_or(0));
+            }
         }
+        let mut precision: Option<usize> = None;
         if i < bytes.len() && bytes[i] == b'.' {
             i += 1;
-            while i < bytes.len() && bytes[i].is_ascii_digit() {
-                precision.push(bytes[i] as char);
+            if i < bytes.len() && bytes[i] == b'*' {
                 i += 1;
+                let pv = args.get(ai).cloned().unwrap_or(Val::Num(0.0)).num() as i64;
+                ai += 1;
+                precision = Some(if pv < 0 { 0 } else { pv as usize });
+            } else {
+                let mut p = String::new();
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    p.push(bytes[i] as char);
+                    i += 1;
+                }
+                precision = Some(if p.is_empty() { 0 } else { p.parse().unwrap_or(0) });
             }
         }
         if i >= bytes.len() {
@@ -1363,17 +1703,60 @@ fn format_printf(fmt: &str, args: &[Val]) -> String {
         i += 1;
         let v = args.get(ai).cloned().unwrap_or(Val::Num(0.0));
         ai += 1;
-        let w: usize = width.parse().unwrap_or(0);
-        let p: usize = precision.parse().unwrap_or(6);
+        let w = width.unwrap_or(0);
+        let p = precision.unwrap_or(6);
         let text = match spec {
-            's' => v.text(),
-            'd' | 'i' => (v.num() as i64).to_string(),
-            'c' => char::from_u32(v.num() as u32).unwrap_or('\0').to_string(),
-            'f' => format!("{:.*}", p, v.num()),
-            'e' | 'E' => format!("{:.*e}", p, v.num()),
+            's' => {
+                let mut s = v.text();
+                if let Some(pr) = precision {
+                    s = s.chars().take(pr).collect();
+                }
+                s
+            }
+            'd' | 'i' => {
+                let n = v.num() as i64;
+                let mut s = n.abs().to_string();
+                if let Some(pr) = precision {
+                    if s.len() < pr {
+                        s = "0".repeat(pr - s.len()) + &s;
+                    } else if pr == 0 && n == 0 {
+                        s.clear();
+                    }
+                }
+                if n < 0 { format!("-{s}") } else if sign { format!("+{s}") } else if space { format!(" {s}") } else { s }
+            }
+            'c' => {
+                let n = v.num() as u32;
+                char::from_u32(n).unwrap_or('\0').to_string()
+            }
+            'f' => {
+                let n = v.num();
+                let mut s = format!("{:.*}", p, n.abs());
+                if n < 0.0 { s = format!("-{s}"); } else if sign { s = format!("+{s}"); } else if space { s = format!(" {s}"); }
+                s
+            }
+            'e' | 'E' => {
+                let n = v.num();
+                let mut s = if spec == 'e' { format!("{:.*e}", p, n.abs()) } else { format!("{:.*E}", p, n.abs()) };
+                if n < 0.0 { s = format!("-{s}"); } else if sign { s = format!("+{s}"); } else if space { s = format!(" {s}"); }
+                s
+            }
             'g' | 'G' => {
-                let s = format!("{:.*}", p, v.num());
-                s.trim_end_matches('0').trim_end_matches('.').to_string()
+                let n = v.num();
+                let pr = if p == 0 { 1 } else { p };
+                let mut s = format!("{:.*}", pr, n.abs());
+                // simple g: trim trailing zeros when no explicit precision behavior needed
+                if precision.is_none() {
+                    if s.contains('.') {
+                        s = s.trim_end_matches('0').trim_end_matches('.').to_string();
+                    }
+                } else {
+                    if s.contains('.') {
+                        s = s.trim_end_matches('0').trim_end_matches('.').to_string();
+                    }
+                }
+                if n < 0.0 { s = format!("-{s}"); } else if sign { s = format!("+{s}"); } else if space { s = format!(" {s}"); }
+                s
             }
             'o' => format!("{:o}", v.num() as i64),
             'x' => format!("{:x}", v.num() as i64),
@@ -1385,12 +1768,19 @@ fn format_printf(fmt: &str, args: &[Val]) -> String {
             if left {
                 out.push_str(&text);
                 out.push_str(&" ".repeat(pad));
-            } else {
-                if zero && matches!(spec, 'd' | 'i' | 'o' | 'x' | 'X' | 'f' | 'e' | 'E' | 'g' | 'G') {
+            } else if zero && precision.is_none() && matches!(spec, 'd' | 'i' | 'o' | 'x' | 'X' | 'f' | 'e' | 'E' | 'g' | 'G') {
+                let mut chars = text.chars();
+                let first = chars.next().unwrap_or('\0');
+                if matches!(first, '+' | '-' | ' ') {
+                    out.push(first);
                     out.push_str(&"0".repeat(pad));
+                    out.push_str(chars.as_str());
                 } else {
-                    out.push_str(&" ".repeat(pad));
+                    out.push_str(&"0".repeat(pad));
+                    out.push_str(&text);
                 }
+            } else {
+                out.push_str(&" ".repeat(pad));
                 out.push_str(&text);
             }
         } else {
@@ -1496,6 +1886,15 @@ fn main() {
     for (k, v) in &vars {
         interp.set(k, Val::Str(v.clone()));
     }
+    {
+        let mut argv = HashMap::new();
+        argv.insert("0".to_string(), Val::Str("awk".to_string()));
+        for (i, f) in files.iter().enumerate() {
+            argv.insert((i + 1).to_string(), Val::Str(f.clone()));
+        }
+        interp.vars.insert("ARGV".to_string(), Cell::Array(argv));
+        interp.set("ARGC", Val::Num((files.len() + 1) as f64));
+    }
 
     // BEGIN rules
     for (idx, rule) in rules.iter().enumerate() {
@@ -1511,21 +1910,45 @@ fn main() {
     }
 
     let mut nr = 0usize;
-    if files.is_empty() {
+    interp.nr = 0;
+    let argc = interp.get("ARGC").num() as isize;
+    let mut argv_files = Vec::new();
+    for i in 1..argc.max(1) {
+        let key = i.to_string();
+        let v = match interp.vars.get("ARGV") {
+            Some(Cell::Array(a)) => a.get(&key).cloned(),
+            _ => None,
+        };
+        let Some(v) = v else { continue };
+        argv_files.push(v.text());
+    }
+    if argv_files.is_empty() {
         let mut input = String::new();
         io::stdin().read_to_string(&mut input).ok();
-        process_input(&mut interp, &rules, &input, "", &mut nr);
+        let _ = process_input(&mut interp, &rules, &input, "", &mut nr);
     } else {
-        for path in &files {
-            let input = match fs::read_to_string(path) {
-                Ok(s) => s,
-                Err(e) => {
-                    eprintln!("awk: {}: {}", path, e);
-                    interp.exit_code = 2;
-                    continue;
+        for path in &argv_files {
+            let (input, name) = if path == "-" {
+                let mut s = String::new();
+                let _ = io::stdin().read_to_string(&mut s);
+                (s, "-".to_string())
+            } else {
+                match fs::read_to_string(path) {
+                    Ok(s) => (s, path.clone()),
+                    Err(e) => {
+                        eprintln!("awk: {}: {}", path, e);
+                        interp.exit_code = 2;
+                        continue;
+                    }
                 }
             };
-            process_input(&mut interp, &rules, &input, path, &mut nr);
+            let flow = process_input(&mut interp, &rules, &input, &name, &mut nr);
+            nr = interp.nr;
+            match flow {
+                Flow::Exit(_) => break,
+                Flow::Nextfile => continue,
+                _ => {}
+            }
             if interp.exit_code != 0 {
                 break;
             }
@@ -1548,22 +1971,22 @@ fn main() {
     std::process::exit(interp.exit_code);
 }
 
-fn process_input(interp: &mut Interp, rules: &[Rule], input: &str, name: &str, nr: &mut usize) {
-    let rs = interp.get("RS").text();
-    let delim = rs.chars().next().unwrap_or('\n');
-    let mut records: Vec<String> = input.split(delim).map(|s| s.to_string()).collect();
-    if input.ends_with(delim) && records.last().is_some_and(|s| s.is_empty()) {
-        records.pop();
-    }
-    let mut fnr = 0usize;
-    for line in records {
-        *nr += 1;
-        fnr += 1;
-        interp.set("NR", Val::Num(*nr as f64));
-        interp.set("FNR", Val::Num(fnr as f64));
-        interp.set("FILENAME", Val::Str(name.to_string()));
+fn process_input(interp: &mut Interp, rules: &[Rule], input: &str, name: &str, nr: &mut usize) -> Flow {
+    interp.input_text = input.to_string();
+    interp.input_pos = 0;
+    interp.input_name = name.to_string();
+    interp.fnr = 0;
+    loop {
+        let rs = interp.get("RS").text();
+        let Some((line, next_pos)) = next_record(&interp.input_text, interp.input_pos, &rs) else { break };
+        interp.input_pos = next_pos;
+        interp.nr += 1;
+        interp.fnr += 1;
+        *nr = interp.nr;
+        interp.vars.insert("NR".to_string(), Cell::Scalar(Val::Num(interp.nr as f64)));
+        interp.vars.insert("FNR".to_string(), Cell::Scalar(Val::Num(interp.fnr as f64)));
+        interp.vars.insert("FILENAME".to_string(), Cell::Scalar(Val::Str(name.to_string())));
         interp.set_record(&line);
-        let mut exit_flow = false;
         for (idx, rule) in rules.iter().enumerate() {
             let (pattern, body) = match rule {
                 Rule::Pattern(p, body) => (p.clone(), body),
@@ -1594,17 +2017,17 @@ fn process_input(interp: &mut Interp, rules: &[Rule], input: &str, name: &str, n
             let matched = match &pattern {
                 None => true,
                 Some(Expr::Regex(r)) => Regex::new(r, Mode::Ere)
-                    .map(|re| re.is_match(&line))
+                    .map(|re| re.is_match(&interp.field(0).text()))
                     .unwrap_or(false),
                 Some(e) => interp.eval(e).map(|v| v.truthy()).unwrap_or(false),
             };
             if matched {
                 match interp.exec_block(body) {
                     Flow::Next | Flow::Break | Flow::Continue => break,
+                    Flow::Nextfile => return Flow::Nextfile,
                     Flow::Exit(code) => {
                         interp.exit_code = code;
-                        exit_flow = true;
-                        break;
+                        return Flow::Exit(code);
                     }
                     Flow::Return(v) => {
                         interp.set("__return", v);
@@ -1614,8 +2037,6 @@ fn process_input(interp: &mut Interp, rules: &[Rule], input: &str, name: &str, n
                 }
             }
         }
-        if exit_flow {
-            break;
-        }
     }
+    Flow::Normal
 }
