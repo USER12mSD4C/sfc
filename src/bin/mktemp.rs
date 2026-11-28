@@ -89,7 +89,7 @@ fn main() {
         }
     }
 
-    if suffix.contains('/') { if !quiet { eprintln!("mktemp: invalid suffix '{}', contains directory separator", suffix); } std::process::exit(1); }
+    if suffix.contains('/') { eprintln!("mktemp: invalid suffix ‘{}’, contains directory separator", suffix); std::process::exit(1); }
 
     let default_tmp = env::var("TMPDIR").unwrap_or_else(|_| "/tmp".to_string());
     let base_dir = tmpdir.clone().unwrap_or_else(|| default_tmp.clone());
@@ -97,11 +97,11 @@ fn main() {
     let tmpl = template.unwrap_or_else(|| "tmp.XXXXXXXXXX".to_string());
     let tmpl_body = tmpl.clone();
     if !suffix.is_empty() && !tmpl_body.ends_with('X') {
-        if !quiet { eprintln!("mktemp: with --suffix, template '{}' must end in X", tmpl); }
+        eprintln!("mktemp: with --suffix, template ‘{}’ must end in X", tmpl);
         std::process::exit(1);
     }
     let x_count = count_trailing_x(&tmpl_body);
-    if x_count < 3 { if !quiet { eprintln!("mktemp: too few X's in template '{}'", tmpl); } std::process::exit(1); }
+    if x_count < 3 { eprintln!("mktemp: too few X's in template ‘{}’", tmpl); std::process::exit(1); }
 
     let use_dir = tmpdir_flag || t_flag || no_template;
     let (dir, leaf_body) = if use_dir {
@@ -115,7 +115,7 @@ fn main() {
     };
 
     let x_count_leaf = count_trailing_x(&leaf_body);
-    if x_count_leaf < 3 { if !quiet { eprintln!("mktemp: too few X's in template '{}'", tmpl); } std::process::exit(1); }
+    if x_count_leaf < 3 { eprintln!("mktemp: too few X's in template ‘{}’", tmpl); std::process::exit(1); }
     let prefix_len = leaf_body.len() - x_count_leaf;
     let prefix = &leaf_body[..prefix_len];
 
