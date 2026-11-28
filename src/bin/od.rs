@@ -187,17 +187,29 @@ fn emit_line(
             for &b in line {
                 // Each character occupies a four-column field, as in GNU od.
                 match b {
-                    b'\\' => {
-                        let _ = write!(out, "  \\\\");
+                    b'\0' => {
+                        let _ = write!(out, "  \\0");
+                    }
+                    b'\x07' => {
+                        let _ = write!(out, "  \\a");
+                    }
+                    b'\x08' => {
+                        let _ = write!(out, "  \\b");
+                    }
+                    b'\t' => {
+                        let _ = write!(out, "  \\t");
                     }
                     b'\n' => {
                         let _ = write!(out, "  \\n");
                     }
+                    b'\x0b' => {
+                        let _ = write!(out, "  \\v");
+                    }
+                    b'\x0c' => {
+                        let _ = write!(out, "  \\f");
+                    }
                     b'\r' => {
                         let _ = write!(out, "  \\r");
-                    }
-                    b'\t' => {
-                        let _ = write!(out, "  \\t");
                     }
                     0x20..=0x7e => {
                         let _ = write!(out, "   {}", b as char);
