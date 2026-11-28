@@ -83,10 +83,18 @@ fn parse_args() -> Result<Options, String> {
     Ok(Options { number_lines, width, omit_header, header, files })
 }
 
-fn format_timestamp() -> String {
-    // Simple fixed-ish format; GNU uses file mtime by default, but for stdin/compat a reasonable timestamp is fine.
-    // Try to produce "YYYY-MM-DD HH:MM"
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
+fn format_timestamp(name: &str) -> String {
+    // GNU uses the input file's modification time; fall back to now for stdin.
+    let now = if name != "-" {
+        std::fs::metadata(name)
+            .and_then(|m| m.modified())
+            .unwrap_or_else(|_| SystemTime::now())
+    } else {
+        SystemTime::now()
+    }
+    .duration_since(UNIX_EPOCH)
+    .unwrap_or_default()
+    .as_secs() as i64;
     // Civil date from days since epoch (algorithm from Howard Hinnant)
     let z = now.div_euclid(86400) + 719468;
     let era = if z >= 0 { z } else { z - 146096 } / 146097;
@@ -98,9 +106,27 @@ fn format_timestamp() -> String {
     let d = doy - (153*mp + 2)/5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = y + if m <= 2 { 1 } else { 0 };
-    let day_secs = now.rem_euclid(86400);
-    let hh = day_secs / 3600;
-    let mm = (day_secs % 3600) / 60;
+    // GNU uses local time for the header; apply the current timezone offset.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let local = unsafe { libc::localtime_r(&now as *const i64 as *const libc::time_t, &mut tm) };
+    let (year, m, d, hh, mm) = if local.is_null() {
+        let day_secs = now.rem_euclid(86400);
+        (
+            year,
+            m as i64,
+            d as i64,
+            day_secs / 3600,
+            (day_secs % 3600) / 60,
+        )
+    } else {
+        (
+            (tm.tm_year + 1900) as i64,
+            (tm.tm_mon + 1) as i64,
+            tm.tm_mday as i64,
+            tm.tm_hour as i64,
+            tm.tm_min as i64,
+        )
+    };
     format!("{:04}-{:02}-{:02} {:02}:{:02}", year, m, d, hh, mm)
 }
 
@@ -135,7 +161,7 @@ fn print_trailer<W: Write>(out: &mut W, lines_on_page: usize, page_len: usize) -
 fn process_file<R: BufRead, W: Write>(mut reader: R, out: &mut W, opts: &Options, name: &str) -> io::Result<()> {
     let page_len: usize = 56; // body lines per page
     let header_name = opts.header.as_deref().unwrap_or(name);
-    let ts = format_timestamp();
+    let ts = format_timestamp(name);
     let mut page: usize = 1;
     let mut line_on_page: usize = 0;
     let mut line_no: usize = 1;
