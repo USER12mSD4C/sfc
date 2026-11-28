@@ -20,6 +20,8 @@ struct Mount {
 
 struct Config {
     human: bool,
+    si: bool,
+    posix: bool,
     inodes: bool,
     types: bool,
     megabytes: bool,
@@ -39,15 +41,17 @@ fn io_message(e: &io::Error) -> String {
     e.to_string()
 }
 
-fn format_size(bytes: u64, human: bool) -> String {
-    if !human {
-        return bytes.to_string();
-    }
+fn format_size(bytes: u64, si: bool) -> String {
     let mut value = bytes as f64;
-    let units = ["", "K", "M", "G", "T", "P", "E"];
+    let units: [&str; 7] = if si {
+        ["", "k", "M", "G", "T", "P", "E"]
+    } else {
+        ["", "K", "M", "G", "T", "P", "E"]
+    };
     let mut idx = 0;
-    while value >= 1024.0 && idx < units.len() - 1 {
-        value /= 1024.0;
+    let base = if si { 1000.0 } else { 1024.0 };
+    while value >= base && idx < units.len() - 1 {
+        value /= base;
         idx += 1;
     }
     if idx == 0 {
@@ -173,13 +177,13 @@ fn make_row(m: &Mount, cfg: &Config, stats: libc::statvfs) -> Row {
         let avail_bytes = stats.f_bavail as u64 * block;
         let used_bytes = total_bytes.saturating_sub(free_bytes);
         let pct = percent(used_bytes, avail_bytes);
-        if cfg.human && !cfg.megabytes {
+        if cfg.human {
             Row {
                 source: m.source.clone(),
                 fstype: m.fstype.clone(),
-                a: format_size(total_bytes, true),
-                b: format_size(used_bytes, true),
-                c: format_size(avail_bytes, true),
+                a: format_size(total_bytes, cfg.si),
+                b: format_size(used_bytes, cfg.si),
+                c: format_size(avail_bytes, cfg.si),
                 d: pct,
                 point: m.point.clone(),
             }
@@ -199,17 +203,25 @@ fn make_row(m: &Mount, cfg: &Config, stats: libc::statvfs) -> Row {
 }
 
 fn print_rows(rows: &[Row], cfg: &Config) {
+    // GNU only switches to the POSIX captions when neither -i nor an
+    // auto-scaling (-h/-H) mode is in effect.  -P -m still uses POSIX
+    // captions, with the block size spelled out numerically.
     let headers = if cfg.inodes {
         vec!["Filesystem", "Inodes", "IUsed", "IFree", "IUse%", "Mounted on"]
-    } else if cfg.megabytes {
-        vec!["Filesystem", "1M-blocks", "Used", "Available", "Use%", "Mounted on"]
     } else if cfg.human {
         vec!["Filesystem", "Size", "Used", "Avail", "Use%", "Mounted on"]
+    } else if cfg.posix {
+        let blocks = if cfg.megabytes { "1048576-blocks" } else { "1024-blocks" };
+        vec!["Filesystem", blocks, "Used", "Available", "Capacity", "Mounted on"]
+    } else if cfg.megabytes {
+        vec!["Filesystem", "1M-blocks", "Used", "Available", "Use%", "Mounted on"]
     } else {
         vec!["Filesystem", "1K-blocks", "Used", "Available", "Use%", "Mounted on"]
     };
 
-    let mut w_fs = headers[0].len();
+    // GNU's source column is at least 14 columns wide; it does not add
+    // four columns after longer names.
+    let mut w_fs = headers[0].len().max(14);
     let mut w_type = 4;
     let mut w_a = headers[1].len();
     let mut w_b = headers[2].len();
@@ -225,9 +237,8 @@ fn print_rows(rows: &[Row], cfg: &Config) {
             w_type = w_type.max(r.fstype.len());
         }
     }
-    // GNU leaves four padding columns after the widest filesystem/type value.
-    let fs_field = w_fs + 4;
-    let human = cfg.human && !cfg.megabytes && !cfg.inodes;
+    let fs_field = w_fs;
+    let human = cfg.human && !cfg.inodes;
     if human {
         // GNU gives the human Size column at least five columns.
         w_a = w_a.max(5);
@@ -261,6 +272,8 @@ fn main() -> ExitCode {
     let args: Vec<OsString> = env::args_os().collect();
     let mut cfg = Config {
         human: false,
+        si: false,
+        posix: false,
         inodes: false,
         types: false,
         megabytes: false,
@@ -276,6 +289,11 @@ fn main() -> ExitCode {
             only_paths = true;
         } else if s == "--human-readable" {
             cfg.human = true;
+        } else if s == "--si" {
+            cfg.human = true;
+            cfg.si = true;
+        } else if s == "--portability" {
+            cfg.posix = true;
         } else if s == "--print-type" {
             cfg.types = true;
         } else if s == "--inodes" {
@@ -291,11 +309,16 @@ fn main() -> ExitCode {
             for c in s[1..].chars() {
                 match c {
                     'h' => cfg.human = true,
+                    'H' => {
+                        cfg.human = true;
+                        cfg.si = true;
+                    }
                     'T' => cfg.types = true,
                     'i' => cfg.inodes = true,
                     'a' => cfg.all = true,
                     'm' => cfg.megabytes = true,
-                    'k' | 'P' | 'l' => {}
+                    'P' => cfg.posix = true,
+                    'k' | 'l' => {}
                     other => {
                         eprintln!("df: invalid option -- '{other}'");
                         return ExitCode::from(1);
@@ -314,8 +337,17 @@ fn main() -> ExitCode {
             if !cfg.all && PSEUDO_FS.contains(&m.fstype.as_str()) {
                 continue;
             }
-            if let Ok(stats) = statvfs_at(&m.point) {
-                rows.push(make_row(m, &cfg, stats));
+            match statvfs_at(&m.point) {
+                Ok(stats) => rows.push(make_row(m, &cfg, stats)),
+                // GNU reports unexpected stat failures when listing all
+                // file systems; EACCES/ENOENT are treated as inaccessible
+                // entries rather than diagnostics.
+                Err(errno) if cfg.all && errno != libc::EACCES && errno != libc::ENOENT => {
+                    let e = io::Error::from_raw_os_error(errno);
+                    eprintln!("df: {}: {}", m.point, io_message(&e));
+                    failed = true;
+                }
+                Err(_) => {}
             }
         }
     } else {

@@ -39,6 +39,14 @@ enum When {
     Never,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum BackupMode {
+    None,
+    Simple,
+    Numbered,
+    Existing,
+}
+
 struct Options {
     recursive: bool,
     force: bool,
@@ -56,9 +64,22 @@ struct Options {
     target_dir: Option<PathBuf>,
     no_target_dir: bool,
     parents: bool,
-    backup: bool,
+    backup: BackupMode,
     backup_suffix: String,
+    update: bool,
+    symbolic_link: bool,
+    hard_link: bool,
     sources: Vec<PathBuf>,
+}
+
+fn parse_backup_control(value: &str) -> Result<BackupMode, String> {
+    match value {
+        "none" | "off" => Ok(BackupMode::None),
+        "numbered" | "t" => Ok(BackupMode::Numbered),
+        "existing" | "nil" => Ok(BackupMode::Existing),
+        "simple" | "never" => Ok(BackupMode::Simple),
+        _ => Err(format!("invalid backup control: {}", value)),
+    }
 }
 
 fn parse_args() -> Result<Options, String> {
@@ -79,8 +100,11 @@ fn parse_args() -> Result<Options, String> {
         target_dir: None,
         no_target_dir: false,
         parents: false,
-        backup: false,
+        backup: BackupMode::None,
         backup_suffix: "~".to_string(),
+        update: false,
+        symbolic_link: false,
+        hard_link: false,
         sources: Vec::new(),
     };
 
@@ -177,28 +201,44 @@ fn parse_args() -> Result<Options, String> {
                 opts.parents = true;
                 continue;
             }
+            if arg == "--update" {
+                opts.update = true;
+                continue;
+            }
+            if arg == "--symbolic-link" {
+                opts.symbolic_link = true;
+                continue;
+            }
+            if arg == "--link" {
+                opts.hard_link = true;
+                continue;
+            }
             if arg == "--backup" || arg.starts_with("--backup=") {
-                opts.backup = true;
-                if let Some(value) = arg.strip_prefix("--backup=") {
-                    if !value.is_empty() {
-                        opts.backup_suffix = value.to_string();
-                    }
-                }
+                opts.backup = match arg.strip_prefix("--backup=") {
+                    Some("") | None => BackupMode::Simple,
+                    Some(value) => parse_backup_control(value)?,
+                };
                 continue;
             }
             if let Some(value) = arg.strip_prefix("--suffix=") {
                 opts.backup_suffix = value.to_string();
-                opts.backup = true;
+                if opts.backup == BackupMode::None {
+                    opts.backup = BackupMode::Simple;
+                }
                 continue;
             }
             if arg.starts_with("-S") && arg.len() > 2 {
                 opts.backup_suffix = arg[2..].to_string();
-                opts.backup = true;
+                if opts.backup == BackupMode::None {
+                    opts.backup = BackupMode::Simple;
+                }
                 continue;
             }
             if arg == "-S" {
                 opts.backup_suffix = args.next().ok_or("-S requires argument")?;
-                opts.backup = true;
+                if opts.backup == BackupMode::None {
+                    opts.backup = BackupMode::Simple;
+                }
                 continue;
             }
 
@@ -227,7 +267,10 @@ fn parse_args() -> Result<Options, String> {
                         opts.preserve_timestamps = true;
                     }
                     'r' | 'R' => opts.recursive = true,
-                    'b' => opts.backup = true,
+                    'b' => opts.backup = BackupMode::Simple,
+                    'u' => opts.update = true,
+                    's' => opts.symbolic_link = true,
+                    'l' => opts.hard_link = true,
                     'v' => opts.verbose = true,
                     'L' => {
                         opts.dereference = true;
@@ -359,7 +402,13 @@ fn main() -> ExitCode {
             }
         };
 
-        let res = if meta.file_type().is_symlink() {
+        let res = if opts.symbolic_link {
+            create_symbolic_link(src, &final_dest, &opts)
+        } else if opts.hard_link {
+            create_hard_link(&effective_src, &final_dest, &opts)
+        } else if should_skip_update(&effective_src, &final_dest, &opts) {
+            Ok(())
+        } else if meta.file_type().is_symlink() {
             copy_symlink(&effective_src, &final_dest, &opts)
         } else if meta.is_dir() {
             if !opts.recursive {
@@ -398,37 +447,176 @@ fn main() -> ExitCode {
 }
 
 fn backup_dest(dest: &Path, opts: &Options) -> io::Result<()> {
-    if !opts.backup || fs::symlink_metadata(dest).is_err() {
+    let mode = effective_backup_mode(dest, opts.backup);
+    if mode == BackupMode::None || fs::symlink_metadata(dest).is_err() {
         return Ok(());
     }
-    let mut backup = dest.as_os_str().to_os_string();
-    backup.push(&opts.backup_suffix);
-    let backup = PathBuf::from(backup);
+    let backup = backup_path(dest, mode, &opts.backup_suffix);
     if fs::symlink_metadata(&backup).is_ok() {
-        let _ = if backup.is_dir() {
-            fs::remove_dir_all(&backup)
+        let meta = fs::symlink_metadata(&backup)?;
+        if meta.is_dir() {
+            fs::remove_dir_all(&backup)?;
         } else {
-            fs::remove_file(&backup)
-        };
+            fs::remove_file(&backup)?;
+        }
     }
     fs::rename(dest, backup)
 }
 
-fn copy_symlink(src: &Path, dest: &Path, opts: &Options) -> io::Result<()> {
-    let target = fs::read_link(src)?;
-    if dest.exists() || dest.symlink_metadata().is_ok() {
+fn effective_backup_mode(dest: &Path, mode: BackupMode) -> BackupMode {
+    match mode {
+        BackupMode::Existing => {
+            if has_numbered_backups(dest) {
+                BackupMode::Numbered
+            } else {
+                BackupMode::Simple
+            }
+        }
+        other => other,
+    }
+}
+
+fn has_numbered_backups(dest: &Path) -> bool {
+    let name = match dest.file_name().and_then(|n| n.to_str()) {
+        Some(n) => n,
+        None => return false,
+    };
+    let parent = dest.parent().unwrap_or(Path::new("."));
+    let prefix = format!("{}.~", name);
+    let Ok(entries) = fs::read_dir(parent) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let fname = entry.file_name();
+        let Some(fname) = fname.to_str() else { continue };
+        if let Some(num) = fname.strip_prefix(&prefix).and_then(|s| s.strip_suffix('~')) {
+            if !num.is_empty() && num.chars().all(|c| c.is_ascii_digit()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn backup_path(dest: &Path, mode: BackupMode, suffix: &str) -> PathBuf {
+    match mode {
+        BackupMode::Numbered => {
+            let mut n = 1u64;
+            loop {
+                let mut name = dest.as_os_str().to_os_string();
+                name.push(format!(".~{}~", n));
+                let cand = PathBuf::from(name);
+                if fs::symlink_metadata(&cand).is_err() {
+                    return cand;
+                }
+                n += 1;
+            }
+        }
+        _ => {
+            let mut name = dest.as_os_str().to_os_string();
+            name.push(suffix);
+            PathBuf::from(name)
+        }
+    }
+}
+
+fn should_skip_update(src: &Path, dest: &Path, opts: &Options) -> bool {
+    if !opts.update {
+        return false;
+    }
+    let dest_meta = match fs::symlink_metadata(dest) {
+        Ok(m) => m,
+        Err(_) => return false,
+    };
+    let src_meta = match if opts.dereference || (!opts.no_dereference && !opts.recursive) {
+        fs::metadata(src)
+    } else {
+        fs::symlink_metadata(src)
+    } {
+        Ok(m) => m,
+        Err(_) => return false,
+    };
+    dest_meta.mtime() > src_meta.mtime()
+        || (dest_meta.mtime() == src_meta.mtime() && dest_meta.mtime_nsec() >= src_meta.mtime_nsec())
+}
+
+fn prepare_dest_overwrite(dest: &Path, opts: &Options) -> io::Result<bool> {
+    if fs::symlink_metadata(dest).is_ok() {
         if opts.no_clobber {
-            return Ok(());
+            return Ok(false);
         }
         if opts.interactive {
             eprint!("cp: overwrite '{}'? ", dest.display());
             let mut ans = String::new();
             io::stdin().read_line(&mut ans)?;
             if !ans.starts_with('y') && !ans.starts_with('Y') {
-                return Ok(());
+                return Ok(false);
             }
         }
         backup_dest(dest, opts)?;
+        if opts.force || fs::symlink_metadata(dest).is_ok() {
+            let meta = fs::symlink_metadata(dest)?;
+            if meta.is_dir() {
+                // directories handled by callers when appropriate
+            } else {
+                let _ = fs::remove_file(dest);
+            }
+        }
+    }
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    Ok(true)
+}
+
+fn create_symbolic_link(src: &Path, dest: &Path, opts: &Options) -> io::Result<()> {
+    if !prepare_dest_overwrite(dest, opts)? {
+        return Ok(());
+    }
+    if fs::symlink_metadata(dest).is_ok() {
+        if opts.force {
+            let meta = fs::symlink_metadata(dest)?;
+            if meta.is_dir() {
+                fs::remove_dir(dest)?;
+            } else {
+                fs::remove_file(dest)?;
+            }
+        }
+    }
+    std::os::unix::fs::symlink(src, dest)?;
+    if opts.verbose {
+        println!("'{}' -> '{}'", src.display(), dest.display());
+    }
+    Ok(())
+}
+
+fn create_hard_link(src: &Path, dest: &Path, opts: &Options) -> io::Result<()> {
+    if !prepare_dest_overwrite(dest, opts)? {
+        return Ok(());
+    }
+    if fs::symlink_metadata(dest).is_ok() {
+        if opts.force {
+            let meta = fs::symlink_metadata(dest)?;
+            if meta.is_dir() {
+                fs::remove_dir(dest)?;
+            } else {
+                fs::remove_file(dest)?;
+            }
+        }
+    }
+    fs::hard_link(src, dest)?;
+    if opts.verbose {
+        println!("'{}' -> '{}'", src.display(), dest.display());
+    }
+    Ok(())
+}
+
+fn copy_symlink(src: &Path, dest: &Path, opts: &Options) -> io::Result<()> {
+    let target = fs::read_link(src)?;
+    if !prepare_dest_overwrite(dest, opts)? {
+        return Ok(());
+    }
+    if fs::symlink_metadata(dest).is_ok() {
         if opts.force {
             let _ = fs::remove_file(dest);
         }
