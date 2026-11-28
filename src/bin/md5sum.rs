@@ -4,11 +4,14 @@ use std::io::{self, BufRead, BufReader, Read};
 
 const PROGRAM: &str = "md5sum";
 const VERSION: &str = "md5sum (sfc coreutils) 1.6.0";
+const ALG: &str = "MD5";
 const HELP: &str = "Usage: md5sum [OPTION]... [FILE]...\n\
 Print MD5 (128-bit) checksums.\n\
 \n\
   -b, --binary      read in binary mode (no-op on this platform)\n\
   -c, --check       read checksums from the FILEs and check them\n\
+      --tag         create a BSD-style checksum\n\
+  -t, --text        read in text mode (default)\n\
       --help     display this help and exit\n\
       --version  output version information and exit\n\
 \n\
@@ -174,6 +177,16 @@ fn hash_reader<R: Read>(reader: &mut R) -> io::Result<String> {
     Ok(hex_string(&hasher.finalize()))
 }
 
+fn format_line(hash: &str, name: &str, binary: bool, tag: bool) -> String {
+    if tag {
+        format!("{} ({}) = {}", ALG, name, hash)
+    } else if binary {
+        format!("{} *{}", hash, name)
+    } else {
+        format!("{}  {}", hash, name)
+    }
+}
+
 fn parse_check_line(line: &str) -> Option<(String, String, bool)> {
     // Returns (hash, name, escaped)
     if line.is_empty() { return None; }
@@ -309,6 +322,8 @@ fn check_reader<R: BufRead>(reader: R, source: &str, failed: &mut bool) -> io::R
 fn main() -> io::Result<()> {
     let args: Vec<String> = env::args().skip(1).collect();
     let mut check = false;
+    let mut binary = false;
+    let mut tag = false;
     let mut files = Vec::new();
     let mut end_of_opts = false;
 
@@ -317,7 +332,22 @@ fn main() -> io::Result<()> {
             match arg.as_str() {
                 "--" => end_of_opts = true,
                 "-c" | "--check" => check = true,
-                "-b" | "--binary" => {}
+                "-b" | "--binary" => binary = true,
+                "-t" | "--text" => binary = false,
+                "--tag" => tag = true,
+                _ if arg.starts_with('-')
+                    && !arg.starts_with("--")
+                    && arg[1..].chars().all(|c| matches!(c, 'b' | 'c' | 't')) =>
+                {
+                    for c in arg[1..].chars() {
+                        match c {
+                            'b' => binary = true,
+                            'c' => check = true,
+                            't' => binary = false,
+                            _ => unreachable!(),
+                        }
+                    }
+                }
                 "--help" => {
                     println!("{}", HELP);
                     return Ok(());
@@ -358,12 +388,12 @@ fn main() -> io::Result<()> {
         }
     } else if files.is_empty() {
         let digest = hash_reader(&mut io::stdin())?;
-        println!("{}  -", digest);
+        println!("{}", format_line(&digest, "-", binary, tag));
     } else {
         for name in &files {
             if name == "-" {
                 match hash_reader(&mut io::stdin()) {
-                    Ok(digest) => println!("{}  -", digest),
+                    Ok(digest) => println!("{}", format_line(&digest, "-", binary, tag)),
                     Err(e) => {
                         eprintln!("{}: -: {}", PROGRAM, e);
                         failed = true;
@@ -373,7 +403,7 @@ fn main() -> io::Result<()> {
             }
             match File::open(name) {
                 Ok(mut file) => match hash_reader(&mut file) {
-                    Ok(digest) => println!("{}  {}", digest, name),
+                    Ok(digest) => println!("{}", format_line(&digest, name, binary, tag)),
                     Err(e) => {
                         eprintln!("{}: {}: {}", PROGRAM, name, e);
                         failed = true;

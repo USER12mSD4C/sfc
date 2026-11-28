@@ -52,12 +52,18 @@ fn type_char(mode: u32) -> char {
     }
 }
 
-fn type_name(mode: u32) -> &'static str {
+fn type_name(mode: u32, size: u64) -> &'static str {
     match mode & 0o170000 {
-        0o100000 => "regular file",
+        0o100000 => {
+            if size == 0 {
+                "regular empty file"
+            } else {
+                "regular file"
+            }
+        }
         0o040000 => "directory",
         0o120000 => "symbolic link",
-        0o010000 => "FIFO",
+        0o010000 => "fifo",
         0o020000 => "character special file",
         0o060000 => "block special file",
         0o140000 => "socket",
@@ -276,7 +282,7 @@ fn format_spec(spec: char, path: &Path, meta: &fs::Metadata, deref: bool) -> Str
         'y' => format_time_full(meta.mtime(), meta.mtime_nsec()),
         'x' => format_time_full(meta.atime(), meta.atime_nsec()),
         'z' => format_time_full(meta.ctime(), meta.ctime_nsec()),
-        'F' => type_name(meta.mode()).to_string(),
+        'F' => type_name(meta.mode(), meta.len()).to_string(),
         'd' => meta.dev().to_string(),
         'D' => format!("{:x}", meta.dev()),
         other => format!("%{other}"),
@@ -509,7 +515,7 @@ fn main() -> io::Result<()> {
             meta.len(),
             meta.blocks(),
             meta.blksize(),
-            type_name(meta.mode())
+            type_name(meta.mode(), meta.len())
         );
         println!(
             "Device: {},{}\tInode: {:<11} Links: {}",
