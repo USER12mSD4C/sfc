@@ -38,36 +38,99 @@ fn encode(data: &[u8]) -> Vec<u8> {
     out
 }
 
-fn decode(data: &[u8], ignore_garbage: bool) -> Option<Vec<u8>> {
+fn decode_map() -> [u8; 256] {
     let mut map = [0xffu8; 256];
     for (idx, &b) in CHARS.iter().enumerate() {
         map[b as usize] = idx as u8;
         let lower = (b as char).to_ascii_lowercase() as u8;
         map[lower as usize] = idx as u8;
     }
-    let mut clean = Vec::new();
-    let mut saw_pad = false;
+    map
+}
+
+// Append the bytes that are fully determined by SYMS, returning the
+// unconsumed low bits (which must be zero for a complete base32 block).
+fn push_symbols(syms: &[u8], map: &[u8; 256], out: &mut Vec<u8>) -> u32 {
+    let mut acc = 0u32;
+    let mut bits = 0u32;
+    for &b in syms {
+        acc = (acc << 5) | map[b as usize] as u32;
+        bits += 5;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1u32 << bits) - 1;
+        }
+    }
+    acc
+}
+
+fn leftover_bits(syms: &[u8], map: &[u8; 256]) -> u32 {
+    let mut acc = 0u32;
+    let mut bits = 0u32;
+    for &b in syms {
+        acc = (acc << 5) | map[b as usize] as u32;
+        bits = (bits + 5) % 8;
+        acc &= (1u32 << bits) - 1;
+    }
+    acc
+}
+
+fn decode(data: &[u8], ignore_garbage: bool) -> (Vec<u8>, bool) {
+    let map = decode_map();
+    let mut sig = Vec::with_capacity(data.len());
     for &b in data {
-        if b.is_ascii_whitespace() { continue; }
-        if b == b'=' { saw_pad = true; clean.push(b); continue; }
-        if saw_pad { if ignore_garbage { continue; } return None; }
-        if map[b as usize] == 0xff { if ignore_garbage { continue; } return None; }
-        clean.push(b);
+        if b == b'\n' {
+            continue;
+        }
+        if b == b'=' || map[b as usize] != 0xff {
+            sig.push(b);
+        } else if !ignore_garbage {
+            sig.push(b);
+        }
     }
-    while clean.last() == Some(&b'=') { clean.pop(); }
+
     let mut out = Vec::new();
-    let mut i = 0;
-    while i < clean.len() {
-        let v = |j: usize| -> u32 { if i + j < clean.len() { map[clean[i+j] as usize] as u32 } else { 0 } };
-        let c0=v(0); let c1=v(1); let c2=v(2); let c3=v(3); let c4=v(4); let c5=v(5); let c6=v(6); let c7=v(7);
-        out.push(((c0 << 3) | (c1 >> 2)) as u8);
-        if i + 2 < clean.len() { out.push((((c1 & 3) << 6) | (c2 << 1) | (c3 >> 4)) as u8); }
-        if i + 4 < clean.len() { out.push((((c3 & 15) << 4) | (c4 >> 1)) as u8); }
-        if i + 5 < clean.len() { out.push((((c4 & 1) << 7) | (c5 << 2) | (c6 >> 3)) as u8); }
-        if i + 7 < clean.len() { out.push((((c6 & 7) << 5) | c7) as u8); }
-        i += 8;
+    let mut pos = 0usize;
+    while pos < sig.len() {
+        let n = std::cmp::min(8, sig.len() - pos);
+        let chunk = &sig[pos..pos + n];
+
+        let mut stop = None;
+        for (idx, &b) in chunk.iter().enumerate() {
+            if b == b'=' || map[b as usize] == 0xff {
+                stop = Some(idx);
+                break;
+            }
+        }
+
+        match stop {
+            Some(idx) if chunk[idx] != b'=' && map[chunk[idx] as usize] == 0xff => {
+                push_symbols(&chunk[..idx], &map, &mut out);
+                return (out, false);
+            }
+            Some(pad) => {
+                if n != 8 {
+                    return (out, false);
+                }
+                push_symbols(&chunk[..pad], &map, &mut out);
+                let valid = matches!(pad, 2 | 4 | 5 | 7)
+                    && chunk[pad..].iter().all(|&b| b == b'=')
+                    && leftover_bits(&chunk[..pad], &map) == 0;
+                if !valid {
+                    return (out, false);
+                }
+            }
+            None => {
+                let leftover = push_symbols(chunk, &map, &mut out);
+                if n != 8 && (!matches!(n, 2 | 4 | 5 | 7) || leftover != 0) {
+                    return (out, false);
+                }
+            }
+        }
+        pos += n;
     }
-    Some(out)
+    (out, true)
 }
 
 fn main() -> io::Result<()> {
@@ -117,9 +180,12 @@ fn main() -> io::Result<()> {
 
     let mut stdout = io::stdout().lock();
     if decode_mode {
-        match decode(&buffer, ignore_garbage) {
-            Some(decoded) => stdout.write_all(&decoded)?,
-            None => { eprintln!("base32: invalid input"); std::process::exit(1); }
+        let (decoded, valid) = decode(&buffer, ignore_garbage);
+        stdout.write_all(&decoded)?;
+        stdout.flush()?;
+        if !valid {
+            eprintln!("base32: invalid input");
+            std::process::exit(1);
         }
     } else {
         let encoded = encode(&buffer);

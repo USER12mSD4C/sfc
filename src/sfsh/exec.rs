@@ -1,4 +1,4 @@
-use crate::sfsh::ast::{CaseSep, Command as AstCommand, Redirect, Word};
+use crate::sfsh::ast::{CaseSep, Command as AstCommand, Redirect, Word, WordPart};
 use crate::sfsh::builtin::run_builtin;
 use crate::sfsh::expand::{expand_assignment, expand_word, match_glob_with};
 use crate::sfsh::job::JobTable;
@@ -25,6 +25,24 @@ pub enum ExecResult {
 
 fn is_interactive() -> bool {
     unsafe { libc::isatty(libc::STDIN_FILENO) != 0 }
+}
+
+/// Keeps `loop_depth` balanced even when a loop exits via `return`/`exit`.
+struct LoopDepthGuard(*mut ShellVars);
+
+impl LoopDepthGuard {
+    fn enter(vars: &mut ShellVars) -> Self {
+        vars.loop_depth += 1;
+        Self(vars as *mut ShellVars)
+    }
+}
+
+impl Drop for LoopDepthGuard {
+    fn drop(&mut self) {
+        unsafe {
+            (*self.0).loop_depth -= 1;
+        }
+    }
 }
 
 thread_local! {
@@ -456,7 +474,11 @@ pub fn execute_command(
             } else {
                 expanded
             };
+            let _loop_guard = LoopDepthGuard::enter(vars);
             for val in items {
+                if vars.noexec_stop {
+                    break;
+                }
                 vars.set(var, &val, false);
                 match execute_command(body, vars, aliases, funcs, jobs, shell_pgid, false, None) {
                     ExecResult::Break(n) if n <= 1 => break,
@@ -482,7 +504,11 @@ pub fn execute_command(
             };
             let mut last = 0;
             let mut line = String::new();
+            let _loop_guard = LoopDepthGuard::enter(vars);
             loop {
+                if vars.noexec_stop {
+                    break;
+                }
                 for (i, item) in items.iter().enumerate() {
                     eprintln!("{}) {}", i + 1, item);
                 }
@@ -519,7 +545,11 @@ pub fn execute_command(
             if let Some(expr) = init {
                 let _ = crate::sfsh::expand::eval_arith(expr, vars);
             }
+            let _loop_guard = LoopDepthGuard::enter(vars);
             loop {
+                if vars.noexec_stop {
+                    break;
+                }
                 if let Some(expr) = cond {
                     let value = crate::sfsh::expand::eval_arith(expr, vars);
                     let n: i64 = value.parse().unwrap_or(0);
@@ -574,7 +604,11 @@ pub fn execute_command(
         },
         AstCommand::While(cond, body) => {
             let mut last = 0;
+            let _loop_guard = LoopDepthGuard::enter(vars);
             loop {
+                if vars.noexec_stop {
+                    break;
+                }
                 let old_e = vars.opts.get(&'e').copied().unwrap_or(false);
                 let old_suppress = vars.suppress_err;
                 vars.set_opt('e', false);
@@ -607,7 +641,11 @@ pub fn execute_command(
         }
         AstCommand::Until(cond, body) => {
             let mut last = 0;
+            let _loop_guard = LoopDepthGuard::enter(vars);
             loop {
+                if vars.noexec_stop {
+                    break;
+                }
                 let old_e = vars.opts.get(&'e').copied().unwrap_or(false);
                 let old_suppress = vars.suppress_err;
                 vars.set_opt('e', false);
@@ -644,6 +682,9 @@ pub fn execute_command(
             let mut force_next = false;
 
             for (pats, cmd, sep) in arms {
+                if vars.noexec_stop {
+                    break;
+                }
                 let mut run = force_next;
                 force_next = false;
 
@@ -860,7 +901,32 @@ fn apply_var_attrs(name: &str, mut value: String, vars: &mut ShellVars) -> Strin
     if vars.has_attr(name, 'l') {
         value = value.to_lowercase();
     }
+    if vars.has_attr(name, 'c') {
+        value = crate::sfsh::vars::capitalize_value(&value);
+    }
     value
+}
+
+/// Detect a `set +n` (or `set +o noexec`) command before expansion. It is the
+/// only command allowed to run while `noexec` is active.
+fn is_noexec_disable(words: &[Word]) -> bool {
+    let mut args = Vec::new();
+    for w in words {
+        if w.0.len() != 1 {
+            return false;
+        }
+        match &w.0[0] {
+            WordPart::Lit(s) | WordPart::SQuote(s) => args.push(s.as_str()),
+            _ => return false,
+        }
+    }
+    if args.first().copied() != Some("set") {
+        return false;
+    }
+    let rest = &args[1..];
+    rest.iter().any(|a| *a == "+n")
+        || (rest.iter().any(|a| *a == "+o")
+            && rest.iter().any(|a| *a == "noexec"))
 }
 
 fn expand_array_assignment(
@@ -953,6 +1019,7 @@ fn execute_builtin_or_func(
         let func = funcs.get(first).cloned().unwrap();
         vars.push_local();
         vars.func_depth += 1;
+        vars.func_loop_bases.push(vars.loop_depth);
         vars.func_names.push(first.to_string());
         let old_pos = vars.positional.clone();
         vars.set_positional(args[1..].to_vec());
@@ -967,6 +1034,7 @@ fn execute_builtin_or_func(
             shell_pgid,
         );
         vars.func_depth -= 1;
+        vars.func_loop_bases.pop();
         vars.func_names.pop();
         vars.set_positional(old_pos);
         vars.pop_local();
@@ -1013,6 +1081,12 @@ fn execute_simple_inner(
     background: bool,
     pgid: Option<Pid>,
 ) -> ExecResult {
+    if vars.noexec && !is_noexec_disable(words) {
+        // `set -n` parses commands but never evaluates their words or runs
+        // them. `set +n` is the one command that can clear the flag.
+        return ExecResult::Value(0);
+    }
+
     if words.is_empty() {
         let saved = save_fds(redirs);
         if !apply_redirects(redirs, vars, aliases, funcs) {
@@ -1616,6 +1690,11 @@ fn execute_list(
     let mut last = 0;
     let mut run_current = true;
     for (cmd, op) in list {
+        if vars.noexec_stop {
+            // `set -n` suppresses every remaining command in this parsed
+            // input, including a `set +n` that appears later in it.
+            break;
+        }
         let bg = op.as_deref() == Some("&");
         if run_current {
             // Bash exempts a negated command from errexit even when `! true`
@@ -1630,9 +1709,26 @@ fn execute_list(
             vars.suppress_err = old_suppress;
             last = match result {
                 ExecResult::Value(v) => v,
-                ExecResult::Return(v) => return ExecResult::Return(v),
+                ExecResult::Return(v) => {
+                    if vars.func_depth == 0 {
+                        // Outside a function this is an error status, not an
+                        // unwind of the surrounding list.
+                        2
+                    } else {
+                        return ExecResult::Return(v);
+                    }
+                }
                 ExecResult::Exit(v) => return ExecResult::Exit(v),
-                ExecResult::Break(_) | ExecResult::Continue(_) => return result,
+                ExecResult::Break(_) | ExecResult::Continue(_) => {
+                    let base = vars.func_loop_bases.last().copied().unwrap_or(0);
+                    if vars.loop_depth <= base {
+                        // No loop encloses this command in the current
+                        // function: bash reports success and carries on.
+                        0
+                    } else {
+                        return result;
+                    }
+                }
             };
             vars.last_status = last;
             run_pending_traps(vars, aliases, funcs, jobs, shell_pgid);

@@ -2,6 +2,8 @@ use std::env;
 use std::ffi::OsString;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
@@ -125,8 +127,11 @@ fn main() {
     let sig2 = signal;
     let ka = kill_after;
     let fg = foreground;
+    let timed_out = Arc::new(AtomicBool::new(false));
+    let timer_timed_out = Arc::clone(&timed_out);
     thread::spawn(move || {
         thread::sleep(dur);
+        timer_timed_out.store(true, Ordering::SeqCst);
         let target = if fg { child_id } else { -child_id };
         unsafe { libc::kill(target, sig2); }
         if let Some(kd) = ka {
@@ -138,9 +143,18 @@ fn main() {
     match child.wait() {
         Ok(status) => {
             if let Some(code) = status.code() {
+                if timed_out.load(Ordering::SeqCst) && !preserve_status {
+                    std::process::exit(124);
+                }
                 std::process::exit(code);
             } else if let Some(sig) = status.signal() {
-                if sig == signal && !preserve_status {
+                // GNU timeout reports 124 when the timeout signal terminates
+                // the command, except for SIGKILL: that status stays 128+9 so
+                // callers can tell the command was forcibly killed.
+                if timed_out.load(Ordering::SeqCst)
+                    && !preserve_status
+                    && sig != libc::SIGKILL
+                {
                     std::process::exit(124);
                 }
                 std::process::exit(128 + sig);

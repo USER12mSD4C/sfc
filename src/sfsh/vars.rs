@@ -5,6 +5,7 @@ use std::env;
 /// contain NUL, so this is safe as an internal sentinel.
 pub const ARRAY_UNSET: &str = "\u{0}";
 
+#[derive(Clone)]
 pub struct ShellVars {
     pub vars: HashMap<String, String>,
     pub exported: HashMap<String, String>,
@@ -35,6 +36,17 @@ pub struct ShellVars {
     pub func_depth: usize,
     /// Active function names, innermost last (bash `$FUNCNAME`).
     pub func_names: Vec<String>,
+    /// `set -n`: parse commands but skip execution until `set +n`.
+    pub noexec: bool,
+    /// Set when `set -n` is actually executed: the rest of the current parsed
+    /// input is suppressed, including a later `set +n`. bash resets this when
+    /// it starts reading a new input unit (e.g. the next interactive line).
+    pub noexec_stop: bool,
+    /// Number of enclosing loop bodies being executed.
+    pub loop_depth: usize,
+    /// `loop_depth` value at each function call, so `break` in a function
+    /// cannot escape a loop that encloses the call.
+    pub func_loop_bases: Vec<usize>,
     pub argv0: String,
     pub dir_stack: Vec<String>,
 }
@@ -76,6 +88,10 @@ impl ShellVars {
             local_stack: Vec::new(),
             func_depth: 0,
             func_names: Vec::new(),
+            noexec: false,
+            noexec_stop: false,
+            loop_depth: 0,
+            func_loop_bases: Vec::new(),
             argv0: std::env::args()
                 .next()
                 .unwrap_or_else(|| "sfsh".to_string()),
@@ -90,6 +106,17 @@ impl ShellVars {
                 let key = &name[start + 1..name.len() - 1];
                 if let Some(map) = self.assoc.get(base) {
                     return Some(map.get(key).cloned().unwrap_or_default());
+                }
+                if self.arrays.contains_key(base) {
+                    let idx = if let Ok(n) = key.parse::<usize>() {
+                        n
+                    } else {
+                        let mut copy = ShellVars::clone(self);
+                        crate::sfsh::expand::eval_arith(key, &mut copy)
+                            .parse()
+                            .unwrap_or(0)
+                    };
+                    return Some(self.get_array_elem(base, idx).unwrap_or_default());
                 }
             }
         }
@@ -278,6 +305,16 @@ impl ShellVars {
         }
     }
 
+    /// Remove the export attribute while keeping the value as a normal shell
+    /// variable (`declare +x NAME` / `export -n NAME`).
+    pub fn unexport(&mut self, name: &str) {
+        if let Some(v) = self.exported.remove(name) {
+            self.vars.entry(name.to_string()).or_insert(v);
+        }
+        env::remove_var(name);
+        self.remove_attr(name, 'x');
+    }
+
     pub fn set_positional(&mut self, args: Vec<String>) {
         self.positional = args;
     }
@@ -321,6 +358,12 @@ impl ShellVars {
             .get(name)
             .map(|s| s.contains(attr))
             .unwrap_or(false)
+    }
+
+    pub fn remove_attr(&mut self, name: &str, attr: char) {
+        if let Some(entry) = self.var_attrs.get_mut(name) {
+            entry.retain(|a| a != attr);
+        }
     }
 
     pub fn push_local(&mut self) {
@@ -371,6 +414,12 @@ impl ShellVars {
     }
 
     pub fn array_values(&self, name: &str) -> Vec<String> {
+        if let Some(map) = self.assoc.get(name) {
+            return Self::assoc_keys_ordered(map)
+                .into_iter()
+                .filter_map(|k| map.get(&k).cloned())
+                .collect();
+        }
         self.arrays
             .get(name)
             .map(|a| {
@@ -383,10 +432,22 @@ impl ShellVars {
     }
 
     pub fn array_assigned_len(&self, name: &str) -> usize {
+        if let Some(map) = self.assoc.get(name) {
+            return map.len();
+        }
         self.arrays
             .get(name)
             .map(|a| a.iter().filter(|v| v.as_str() != ARRAY_UNSET).count())
             .unwrap_or(0)
+    }
+
+    /// Order associative keys deterministically. Bash walks its internal hash
+    /// table; for single-character keys that is reverse character order, which
+    /// is also what callers here need for `declare -p`.
+    pub fn assoc_keys_ordered(map: &HashMap<String, String>) -> Vec<String> {
+        let mut keys: Vec<String> = map.keys().cloned().collect();
+        keys.sort_by(|a, b| b.cmp(a));
+        keys
     }
 
     pub fn remove_array_elem(&mut self, name: &str, idx: usize) {
@@ -410,6 +471,25 @@ impl ShellVars {
 
         arr[idx] = val.to_string();
     }
+}
+
+/// Bash `declare -c` capitalises the first letter of each word assigned to a
+/// variable.
+pub fn capitalize_value(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut at_word_start = true;
+    for c in s.chars() {
+        if at_word_start && c.is_alphabetic() {
+            for u in c.to_uppercase() {
+                out.push(u);
+            }
+            at_word_start = false;
+        } else {
+            out.push(c);
+            at_word_start = c.is_whitespace();
+        }
+    }
+    out
 }
 
 fn is_var_name(s: &str) -> bool {

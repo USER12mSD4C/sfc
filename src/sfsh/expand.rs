@@ -77,6 +77,29 @@ fn indirect_value(name: &str, vars: &ShellVars) -> String {
     String::new()
 }
 
+/// `${a[@]@A}` rebuilds the complete array assignment, unlike `${a@A}` which
+/// only expands the first element.
+fn array_assignment_repr(base: &str, vars: &ShellVars) -> String {
+    if let Some(map) = vars.get_assoc(base) {
+        let mut keys: Vec<&String> = map.keys().collect();
+        keys.sort();
+        let parts: Vec<String> = keys
+            .iter()
+            .map(|k| format!("[{}]={}", k, double_quote_value(&map[*k])))
+            .collect();
+        format!("declare -A {}=({} )", base, parts.join(" "))
+    } else {
+        let arr = vars.get_array(base).cloned().unwrap_or_default();
+        let parts: Vec<String> = arr
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| v.as_str() != crate::sfsh::vars::ARRAY_UNSET)
+            .map(|(i, v)| format!("[{}]={}", i, double_quote_value(v)))
+            .collect();
+        format!("declare -a {}=({})", base, parts.join(" "))
+    }
+}
+
 fn prefix_names(prefix: &str, vars: &ShellVars) -> String {
     let special = [
         "BASH", "BASHOPTS", "BASHPID", "BASH_ALIASES", "BASH_ARGC", "BASH_ARGV",
@@ -116,27 +139,6 @@ fn array_indices(base: &str, vars: &ShellVars) -> Vec<String> {
     }
 }
 
-fn array_assignment_repr(base: &str, vars: &ShellVars) -> String {
-    if let Some(map) = vars.get_assoc(base) {
-        let mut keys: Vec<&String> = map.keys().collect();
-        keys.sort();
-        let parts: Vec<String> = keys
-            .iter()
-            .map(|k| format!("[{}]={}", k, double_quote_value(&map[*k])))
-            .collect();
-        format!("declare -A {}=({} )", base, parts.join(" "))
-    } else {
-        let arr = vars.get_array(base).cloned().unwrap_or_default();
-        let parts: Vec<String> = arr
-            .iter()
-            .enumerate()
-            .filter(|(_, v)| v.as_str() != crate::sfsh::vars::ARRAY_UNSET)
-            .map(|(i, v)| format!("[{}]={}", i, double_quote_value(v)))
-            .collect();
-        format!("declare -a {}=({})", base, parts.join(" "))
-    }
-}
-
 fn scalar_assignment_repr(name: &str, value: &str, vars: &ShellVars) -> String {
     let mut attrs = String::new();
     if vars.exported.contains_key(name) {
@@ -160,6 +162,39 @@ fn scalar_assignment_repr(name: &str, value: &str, vars: &ShellVars) -> String {
     }
 }
 
+/// `${name@A}`: bash emits a reusable declaration. For arrays it uses only
+/// the first element (or no value at all for an empty array).
+fn at_a_repr(name: &str, vars: &ShellVars) -> String {
+    let base = name.split('[').next().unwrap_or(name);
+    if vars.arrays.contains_key(base) {
+        let mut attrs = String::from("a");
+        if vars.exported.contains_key(base) {
+            attrs.push('x');
+        }
+        for c in ['i', 'l', 'u', 'r'] {
+            if vars.has_attr(base, c) || (c == 'r' && vars.readonly.contains(base)) {
+                attrs.push(c);
+            }
+        }
+        match vars.get_array(base).and_then(|a| {
+            a.iter()
+                .find(|v| v.as_str() != crate::sfsh::vars::ARRAY_UNSET)
+        }) {
+            Some(v) => format!("declare -{} {}={}", attrs, base, shell_quote_value(v)),
+            None => format!("declare -{} {}", attrs, base),
+        }
+    } else if vars.assoc.contains_key(base) {
+        let mut attrs = String::from("A");
+        if vars.exported.contains_key(base) {
+            attrs.push('x');
+        }
+        format!("declare -{} {}", attrs, base)
+    } else {
+        let value = vars.get(base).unwrap_or_default();
+        scalar_assignment_repr(base, &value, vars)
+    }
+}
+
 fn transform_parameter(value: &str, kind: char, name: &str, vars: &ShellVars) -> String {
     match kind {
         'Q' => shell_quote_value(value),
@@ -172,19 +207,8 @@ fn transform_parameter(value: &str, kind: char, name: &str, vars: &ShellVars) ->
             }
         }
         'L' => value.to_lowercase(),
-        'E' => value
-            .replace('\\', "\\\\")
-            .replace('\n', "\\n")
-            .replace('\t', "\\t")
-            .replace('\r', "\\r"),
-        'A' => {
-            let base = name.split('[').next().unwrap_or(name);
-            if vars.arrays.contains_key(base) || vars.assoc.contains_key(base) {
-                array_assignment_repr(base, vars)
-            } else {
-                scalar_assignment_repr(name, value, vars)
-            }
-        }
+        'E' => crate::sfsh::builtin::printf_interpret_escapes(value),
+        'A' => at_a_repr(name, vars),
         'a' => {
             let base = name.split('[').next().unwrap_or(name);
             let mut attrs = String::new();
@@ -1595,16 +1619,7 @@ fn expand_part(
                         val = keys.join(" ");
                     }
                     ParamOp::Transform(kind) => {
-                        val = if *kind == 'A' {
-                            let base = name.split('[').next().unwrap_or(name);
-                            if vars.arrays.contains_key(base) || vars.assoc.contains_key(base) {
-                                array_assignment_repr(base, vars)
-                            } else {
-                                transform_parameter(&val, *kind, name, vars)
-                            }
-                        } else {
-                            transform_parameter(&val, *kind, name, vars)
-                        };
+                        val = transform_parameter(&val, *kind, name, vars);
                     }
                 }
             }
@@ -1950,6 +1965,8 @@ enum ArithToken {
     BitNot,
     LParen,
     RParen,
+    LBracket,
+    RBracket,
     Eof,
 }
 
@@ -2194,6 +2211,14 @@ fn tokenize_arith(s: &str) -> Result<Vec<ArithToken>, ()> {
             ')' => {
                 chars.next();
                 tokens.push(ArithToken::RParen);
+            }
+            '[' => {
+                chars.next();
+                tokens.push(ArithToken::LBracket);
+            }
+            ']' => {
+                chars.next();
+                tokens.push(ArithToken::RBracket);
             }
             _ => return Err(()),
         }
@@ -2692,8 +2717,20 @@ impl<'a> ArithParser<'a> {
         match self.next() {
             ArithToken::Num(n) => Ok((n, None)),
             ArithToken::Ident(name) => {
-                let val = self.get_var(&name);
-                Ok((val, Some(name)))
+                if *self.peek() == ArithToken::LBracket {
+                    self.next();
+                    let (idx, _) = self.parse_comma()?;
+                    if *self.peek() != ArithToken::RBracket {
+                        return Err(());
+                    }
+                    self.next();
+                    let lvalue = format!("{}[{}]", name, idx);
+                    let val = self.get_var(&lvalue);
+                    Ok((val, Some(lvalue)))
+                } else {
+                    let val = self.get_var(&name);
+                    Ok((val, Some(name)))
+                }
             }
             ArithToken::LParen => {
                 let (val, _) = self.parse_comma()?;
