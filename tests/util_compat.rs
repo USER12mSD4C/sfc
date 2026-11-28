@@ -391,6 +391,12 @@ fn seq_fractions_formats_and_negative_steps() {
     assert_eq!(out, "09\n10\n11\n");
     let out = stdout(&run("seq", &["-f", "%05.1f", "1", "0.5", "2"], b"", d.path()));
     assert_eq!(out, "001.0\n001.5\n002.0\n");
+    let out = stdout(&run("seq", &["-f", "%e", "1", "2"], b"", d.path()));
+    assert_eq!(out, "1.000000e+00\n2.000000e+00\n");
+    let out = stdout(&run("seq", &["-f", "%e", "0.001", "0.001", "0.002"], b"", d.path()));
+    assert!(out.starts_with("1.000000e-03\n"), "got {out:?}");
+    let out = stdout(&run("seq", &["-f", "%E", "1", "2"], b"", d.path()));
+    assert_eq!(out, "1.000000E+00\n2.000000E+00\n");
 }
 
 #[test]

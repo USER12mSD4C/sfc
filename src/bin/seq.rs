@@ -79,6 +79,23 @@ fn format_with_printf(fmt: &str, val: f64) -> Result<String, String> {
     Ok(result)
 }
 
+fn normalize_exponent(s: &str, upper: bool) -> String {
+    // Rust prints exponents as `e0`/`e-3`, while GNU printf uses `e+00`/`e-03`.
+    let marker = if upper { 'E' } else { 'e' };
+    if let Some(pos) = s.find(['e', 'E']) {
+        let exp: i32 = s[pos + 1..].parse().unwrap_or(0);
+        format!(
+            "{}{}{}{:02}",
+            &s[..pos],
+            marker,
+            if exp < 0 { '-' } else { '+' },
+            exp.abs()
+        )
+    } else {
+        s.to_string()
+    }
+}
+
 fn format_float_conv(conv: char, val: f64, spec: &str, prec: Option<usize>) -> String {
     // Parse flags/width from spec (between % and conv)
     let inner = &spec[1..spec.len()-1];
@@ -94,7 +111,7 @@ fn format_float_conv(conv: char, val: f64, spec: &str, prec: Option<usize>) -> S
         'f'|'F' => format!("{:.p$}", val, p=p),
         'e'|'E' => {
             let s = format!("{:.p$e}", val, p=p);
-            if conv == 'E' { s.replace('e', "E") } else { s }
+            normalize_exponent(&s, conv == 'E')
         }
         'g'|'G' => {
             // simplified %g
@@ -102,7 +119,7 @@ fn format_float_conv(conv: char, val: f64, spec: &str, prec: Option<usize>) -> S
             let use_e = if abs == 0.0 { false } else { let exp = abs.log10().floor() as i32; exp < -4 || exp >= p as i32 };
             let mut s = if use_e {
                 let ep = if p == 0 { 0 } else { p - 1 };
-                format!("{:.ep$e}", val, ep=ep)
+                normalize_exponent(&format!("{:.ep$e}", val, ep=ep), conv == 'G')
             } else {
                 let exp = if abs == 0.0 { 0 } else { abs.log10().floor() as i32 };
                 let dp = if p as i32 > exp + 1 { (p as i32 - (exp + 1)) as usize } else { 0 };
