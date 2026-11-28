@@ -6,7 +6,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::process::ExitCode;
 
-const VERSION: &str = "chown (sfc coreutils) 0.1.0";
+const VERSION: &str = "chown (sfc coreutils) 1.6.0";
 const HELP: &str = "Usage: chown [OPTION]... [OWNER][:[GROUP]] FILE...\n\
        or:  chown [OPTION]... --reference=RFILE FILE...\n\
 Change the owner and/or group of each FILE to OWNER and/or GROUP.\n\

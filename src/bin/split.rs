@@ -78,7 +78,7 @@ fn parse_args() -> Result<Options, String> {
             print!("Usage: split [OPTION]... [FILE [PREFIX]]\n");
             std::process::exit(0);
         } else if arg == "--version" {
-            println!("split (sfc coreutils) 0.1.0");
+            println!("split (sfc coreutils) 1.6.0");
             std::process::exit(0);
         } else if arg.starts_with("--") {
             return Err(format!("unrecognized option '{}'", arg));

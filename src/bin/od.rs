@@ -16,7 +16,7 @@ Dump FILEs (or standard input) in octal, decimal, hexadecimal, or ASCII.
       --help        display this help and exit
       --version     output version information and exit
 ";
-const VERSION: &str = "od (sfc) 0.1.0\n";
+const VERSION: &str = "od (sfc) 1.6.0\n";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AddressRadix {

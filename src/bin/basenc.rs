@@ -3,7 +3,7 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::Path;
 
-const VERSION: &str = "basenc (sfc coreutils) 0.1.0";
+const VERSION: &str = "basenc (sfc coreutils) 1.6.0";
 const HELP: &str = "Usage: basenc [OPTION]... [FILE]\n\
 Encode or decode FILE (standard input by default) with the selected encoding.\n\
 \n\

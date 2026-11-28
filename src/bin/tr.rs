@@ -2,7 +2,7 @@ use std::env;
 use std::io::{self, Read, Write};
 
 const HELP: &str = "Usage: tr [OPTION]... SET1 [SET2]\nTranslate, squeeze, and/or delete characters from standard input,\nwriting to standard output.\n\n  -c, --complement    use the complement of SET1\n  -d, --delete        delete characters in SET1, do not translate\n  -s, --squeeze-repeats\n                      replace each input sequence of a repeated character\n                      that is listed in SET1 with a single occurrence\n  -t, --truncate-set1 first truncate SET1 to length of SET2\n      --help          display this help and exit\n      --version       output version information and exit\n";
-const VERSION: &str = "tr (sfc) 0.1.0\n";
+const VERSION: &str = "tr (sfc) 1.6.0\n";
 
 fn hex_val(b: u8) -> Option<u8> {
     match b {

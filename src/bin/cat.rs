@@ -4,7 +4,7 @@ use std::fs::File;
 use std::io::{self, stdin, stdout, BufRead, BufReader, BufWriter, Read, Write};
 use std::process::ExitCode;
 
-const VERSION: &str = "cat (sfc coreutils) 0.1.0";
+const VERSION: &str = "cat (sfc coreutils) 1.6.0";
 const HELP: &str = "Usage: cat [OPTION]... [FILE]...\n\
 Concatenate FILE(s) to standard output.\n\
 \n\

@@ -2,7 +2,7 @@ use std::env;
 use std::ffi::{CStr, CString};
 use std::path::Path;
 
-const VERSION: &str = "id (sfc coreutils) 0.1.0\n";
+const VERSION: &str = "id (sfc coreutils) 1.6.0\n";
 const HELP: &str = "Usage: id [OPTION]... [USER]\nPrint user and group information for the specified USER,\nor (when USER omitted) for the current user.\n\n  -a             ignore, for compatibility with other versions\n  -Z, --context  print only the security context of the process\n  -g, --group    print only the effective group ID\n  -G, --groups   print all group IDs\n  -n, --name     print a name instead of a number, for -ugG\n  -r, --real     print the real ID instead of the effective ID, with -ugG\n  -u, --user     print only the effective user ID\n  -z, --zero     delimit entries with NUL characters, not whitespace\n      --help     display this help and exit\n      --version  output version information and exit\n";
 
 unsafe fn ptr_to_string(p: *const libc::c_char, fallback: u32) -> String {

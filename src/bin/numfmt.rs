@@ -142,7 +142,7 @@ fn parse_args() -> Config {
             println!("Usage: numfmt [OPTION]... [NUMBER]...");
             std::process::exit(0);
         } else if arg == "--version" {
-            println!("numfmt (sfc coreutils) 0.1.0");
+            println!("numfmt (sfc coreutils) 1.6.0");
             std::process::exit(0);
         } else if arg.starts_with('-') && arg.len() > 1 {
             usage_error(&format!("unrecognized option '{}'", arg));

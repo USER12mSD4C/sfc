@@ -5,7 +5,7 @@ use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-const VERSION: &str = "head (sfc coreutils) 0.1.0";
+const VERSION: &str = "head (sfc coreutils) 1.6.0";
 const HELP: &str = "Usage: head [OPTION]... [FILE]...\n\
 Print the first 10 lines of each FILE to standard output.\n\
 \n\

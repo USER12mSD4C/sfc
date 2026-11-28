@@ -2,7 +2,7 @@ use std::env;
 use std::fs::File;
 use std::io::{self, Read};
 
-const VERSION: &str = "sum (sfc coreutils) 0.1.0";
+const VERSION: &str = "sum (sfc coreutils) 1.6.0";
 const HELP: &str = "Usage: sum [OPTION]... [FILE]...\nPrint checksum and block counts for each FILE.\n\n  -r              use BSD sum algorithm, use 1K blocks\n  -s, --sysv      use System V sum algorithm, use 512 bytes blocks\n      --help     display this help and exit\n      --version  output version information and exit\n\nWith no FILE, or when FILE is -, read standard input.";
 
 fn bsd_checksum(data: &[u8]) -> (u16, usize) {

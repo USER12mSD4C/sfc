@@ -4,7 +4,7 @@ use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-const VERSION: &str = "tee (sfc coreutils) 0.1.0";
+const VERSION: &str = "tee (sfc coreutils) 1.6.0";
 const HELP: &str = "Usage: tee [OPTION]... [FILE]...\n\
 Copy standard input to each FILE, and also to standard output.\n\
 \n\

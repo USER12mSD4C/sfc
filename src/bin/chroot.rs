@@ -4,7 +4,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::process::ExitCode;
 
-const VERSION: &str = "chroot (sfc coreutils) 0.1.0";
+const VERSION: &str = "chroot (sfc coreutils) 1.6.0";
 const HELP: &str = "Usage: chroot [OPTION] NEWROOT [COMMAND [ARG]...]\n\
        or:  chroot OPTION\n\
 Run COMMAND with root directory set to NEWROOT.\n\

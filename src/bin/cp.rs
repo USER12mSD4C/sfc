@@ -8,7 +8,7 @@ use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-const VERSION: &str = "cp (sfc coreutils) 0.1.0";
+const VERSION: &str = "cp (sfc coreutils) 1.6.0";
 const HELP: &str = "Usage: cp [OPTION]... [-T] SOURCE DEST\n\
        or:  cp [OPTION]... SOURCE... DIRECTORY\n\
        or:  cp [OPTION]... -t DIRECTORY SOURCE...\n\

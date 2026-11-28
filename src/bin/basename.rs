@@ -13,7 +13,7 @@ If SUFFIX is supplied, also remove it.
       --help        display this help and exit
       --version     output version information and exit
 ";
-const VERSION: &str = "basename (sfc) 0.1.0\n";
+const VERSION: &str = "basename (sfc) 1.6.0\n";
 
 fn base_name(path: &str) -> &str {
     let trimmed = path.trim_end_matches('/');

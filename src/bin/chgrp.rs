@@ -96,7 +96,7 @@ fn main() -> ExitCode {
                     return ExitCode::from(0);
                 }
                 "--version" => {
-                    println!("chgrp (sfc coreutils) 0.1.0");
+                    println!("chgrp (sfc coreutils) 1.6.0");
                     return ExitCode::from(0);
                 }
                 "--recursive" => recursive = true,

@@ -3,7 +3,7 @@ use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
 use std::process::ExitCode;
 
-const VERSION: &str = "sync (sfc coreutils) 0.1.0";
+const VERSION: &str = "sync (sfc coreutils) 1.6.0";
 const HELP: &str = "Usage: sync [OPTION] [FILE]...\n\
 Synchronize cached writes to persistent storage\n\
 \n\

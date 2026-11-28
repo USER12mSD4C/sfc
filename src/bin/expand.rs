@@ -52,7 +52,7 @@ fn parse_args() -> Result<Options, String> {
             println!("Usage: expand [OPTION]... [FILE]...");
             std::process::exit(0);
         } else if arg == "--version" {
-            println!("expand (sfc coreutils) 0.1.0");
+            println!("expand (sfc coreutils) 1.6.0");
             std::process::exit(0);
         } else if arg.starts_with('-') && arg.len() > 1 {
             return Err(format!("invalid option -- '{}'", arg.chars().nth(1).unwrap()));

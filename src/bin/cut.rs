@@ -148,7 +148,7 @@ fn parse_args() -> Result<Options, String> {
             print!("Usage: cut OPTION... [FILE]...\n  -d, --delimiter=DELIM\n      --output-delimiter=STRING\n  -f, --fields=LIST\n  -c, --characters=LIST\n  -s, --only-delimited\n      --complement\n");
             std::process::exit(0);
         } else if arg == "--version" {
-            println!("cut (sfc coreutils) 0.1.0");
+            println!("cut (sfc coreutils) 1.6.0");
             std::process::exit(0);
         } else if arg.starts_with("--") {
             return Err(format!("unrecognized option '{}'", arg));

@@ -9,7 +9,7 @@ use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-const VERSION: &str = "mv (sfc coreutils) 0.1.0";
+const VERSION: &str = "mv (sfc coreutils) 1.6.0";
 const HELP: &str = "Usage: mv [OPTION]... [-T] SOURCE DEST\n\
        or:  mv [OPTION]... SOURCE... DIRECTORY\n\
        or:  mv [OPTION]... -t DIRECTORY SOURCE...\n\

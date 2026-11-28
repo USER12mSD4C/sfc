@@ -3,7 +3,7 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read};
 
 const PROGRAM: &str = "sha1sum";
-const VERSION: &str = "sha1sum (sfc coreutils) 0.1.0";
+const VERSION: &str = "sha1sum (sfc coreutils) 1.6.0";
 const HELP: &str = "Usage: sha1sum [OPTION]... [FILE]...\n\
 Print SHA1 (160-bit) checksums.\n\
 \n\

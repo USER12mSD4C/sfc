@@ -3,7 +3,7 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::PathBuf;
 
-const VERSION: &str = "comm (sfc coreutils) 0.1.0";
+const VERSION: &str = "comm (sfc coreutils) 1.6.0";
 const HELP: &str = "Usage: comm [OPTION]... FILE1 FILE2\n\
 Compare sorted files FILE1 and FILE2 line by line.\n\
 \n\

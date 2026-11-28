@@ -6,7 +6,7 @@ use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-const VERSION: &str = "sort (sfc coreutils) 0.1.0";
+const VERSION: &str = "sort (sfc coreutils) 1.6.0";
 const HELP: &str = "Usage: sort [OPTION]... [FILE]...\n\
 Write sorted concatenation of all FILE(s) to standard output.\n\
 \n\

@@ -2,7 +2,7 @@
 
 rustPlatform.buildRustPackage {
   pname = "sfc";
-  version = "0.1.0";
+  version = "1.6.0";
 
   src = ./.;
 

@@ -5,7 +5,7 @@ use std::io::{self, BufWriter, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-const VERSION: &str = "wc (sfc coreutils) 0.1.0";
+const VERSION: &str = "wc (sfc coreutils) 1.6.0";
 const HELP: &str = "Usage: wc [OPTION]... [FILE]...\n\
 Print newline, word, and byte counts for each FILE, and a total line if more than one FILE is specified.\n\
 \n\

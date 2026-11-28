@@ -46,7 +46,7 @@ fn main() -> ExitCode {
                     return ExitCode::from(0);
                 }
                 "--version" => {
-                    println!("install (sfc coreutils) 0.1.0");
+                    println!("install (sfc coreutils) 1.6.0");
                     return ExitCode::from(0);
                 }
                 "-d" | "--directory" => create_dirs = true,

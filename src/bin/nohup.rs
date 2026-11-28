@@ -3,7 +3,7 @@ use std::fs::OpenOptions;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 
-const VERSION: &str = "nohup (sfc coreutils) 0.1.0";
+const VERSION: &str = "nohup (sfc coreutils) 1.6.0";
 const HELP: &str = "Usage: nohup COMMAND [ARG]...\n  or:  nohup OPTION\nRun COMMAND, ignoring hangup signals.\n\n      --help     display this help and exit\n      --version  output version information and exit";
 
 fn is_tty_stdout() -> bool {

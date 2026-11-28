@@ -3,7 +3,7 @@ use std::ffi::CString;
 use std::io::{self, Write};
 use std::path::Path;
 
-const VERSION: &str = "who (sfc coreutils) 0.1.0";
+const VERSION: &str = "who (sfc coreutils) 1.6.0";
 const HELP: &str = "Usage: who [OPTION]... [ FILE | ARG1 ARG2 ]\n\
 Print information about users who are currently logged in.\n\
 \n\

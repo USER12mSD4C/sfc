@@ -4,7 +4,7 @@ use std::io::{self, Write};
 use std::os::fd::AsRawFd;
 use std::process;
 
-const VERSION: &str = "stty (sfc coreutils) 0.1.0";
+const VERSION: &str = "stty (sfc coreutils) 1.6.0";
 const HELP: &str = "Usage: stty [-F DEVICE | --file=DEVICE] [SETTING]...\n\
   or:  stty [-F DEVICE | --file=DEVICE] [-a|--all]\n\
   or:  stty [-F DEVICE | --file=DEVICE] [-g|--save]\n\

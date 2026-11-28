@@ -6,7 +6,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 
-const VERSION: &str = "ln (sfc coreutils) 0.1.0";
+const VERSION: &str = "ln (sfc coreutils) 1.6.0";
 
 const HELP: &str = "Usage: ln [OPTION]... [-T] TARGET LINK_NAME
        or:  ln [OPTION]... TARGET... DIRECTORY

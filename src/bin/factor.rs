@@ -1,7 +1,7 @@
 use std::env;
 use std::io::{self, BufRead};
 
-const VERSION: &str = "factor (sfc coreutils) 0.1.0";
+const VERSION: &str = "factor (sfc coreutils) 1.6.0";
 const HELP: &str = "Usage: factor [NUMBER]...\n  or:  factor OPTION\nPrint the prime factors of each specified integer NUMBER.  If none\nare specified on the command line, read them from standard input.\n\n      --help     display this help and exit\n      --version  output version information and exit";
 
 fn factorize(mut n: u64) {

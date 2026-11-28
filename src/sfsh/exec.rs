@@ -847,6 +847,27 @@ fn apply_var_attrs(name: &str, mut value: String, vars: &mut ShellVars) -> Strin
     value
 }
 
+fn expand_array_assignment(
+    words: &[crate::sfsh::ast::Word],
+    vars: &mut ShellVars,
+    aliases: &HashMap<String, String>,
+    funcs: &HashMap<String, AstCommand>,
+) -> (Vec<String>, Vec<(String, String)>) {
+    let mut values = Vec::new();
+    let mut indexed = Vec::new();
+    for word in words {
+        let value = expand_assignment(word, vars, aliases, funcs);
+        if let Some(rest) = value.strip_prefix('[') {
+            if let Some((index, elem)) = rest.split_once("]=") {
+                indexed.push((index.to_string(), elem.to_string()));
+                continue;
+            }
+        }
+        values.push(value);
+    }
+    (values, indexed)
+}
+
 fn apply_assignment(
     assign: &crate::sfsh::ast::Assignment,
     vars: &mut ShellVars,
@@ -866,21 +887,21 @@ fn apply_assignment(
             Some((name.clone(), apply_var_attrs(name, value, vars)))
         }
         Assignment::Array(name, words) => {
-            let vals = words
-                .iter()
-                .map(|w| expand_assignment(w, vars, aliases, funcs))
-                .collect();
+            let (vals, indexed) = expand_array_assignment(words, vars, aliases, funcs);
             vars.set_array(name, vals);
+            for (index, elem) in indexed {
+                vars.set(&format!("{}[{}]", name, index), &elem, false);
+            }
             None
         }
         Assignment::ArrayAppend(name, words) => {
+            let (extra, indexed) = expand_array_assignment(words, vars, aliases, funcs);
             let mut vals = vars.get_array(name).cloned().unwrap_or_default();
-            vals.extend(
-                words
-                    .iter()
-                    .map(|w| expand_assignment(w, vars, aliases, funcs)),
-            );
+            vals.extend(extra);
             vars.set_array(name, vals);
+            for (index, elem) in indexed {
+                vars.set(&format!("{}[{}]", name, index), &elem, false);
+            }
             None
         }
     }

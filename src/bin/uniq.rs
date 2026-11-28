@@ -5,7 +5,7 @@ use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-const VERSION: &str = "uniq (sfc coreutils) 0.1.0";
+const VERSION: &str = "uniq (sfc coreutils) 1.6.0";
 const HELP: &str = "Usage: uniq [OPTION]... [INPUT [OUTPUT]]\n\
 Filter adjacent matching lines from INPUT (or standard input), writing to OUTPUT (or standard output).\n\
 \n\

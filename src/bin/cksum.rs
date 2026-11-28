@@ -31,7 +31,7 @@ fn crc32_posix(data: &[u8]) -> u32 {
     !crc
 }
 
-const VERSION: &str = "cksum (sfc coreutils) 0.1.0";
+const VERSION: &str = "cksum (sfc coreutils) 1.6.0";
 const HELP: &str = "Usage: cksum [FILE]...\n  or:  cksum [OPTION]\nPrint CRC checksum and byte counts of each FILE.\n\n      --help     display this help and exit\n      --version  output version information and exit\n\nWith no FILE, or when FILE is -, read standard input.";
 
 fn main() {

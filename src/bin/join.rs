@@ -3,7 +3,7 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::PathBuf;
 
-const VERSION: &str = "join (sfc coreutils) 0.1.0";
+const VERSION: &str = "join (sfc coreutils) 1.6.0";
 const HELP: &str = "Usage: join [OPTION]... FILE1 FILE2\n\
 For each pair of input lines with identical join fields, write a line to\n\
 standard output.  The default join field is the first, delimited by blanks.\n\

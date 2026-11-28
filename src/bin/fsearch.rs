@@ -3,7 +3,7 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 
-const VERSION: &str = "fsearch (sfc) 0.1.0";
+const VERSION: &str = "fsearch (sfc) 1.6.0";
 const HELP: &str = "Usage: fsearch <pattern> [directory]\n\
 Recursively search for pattern in files under directory (default: .).";
 

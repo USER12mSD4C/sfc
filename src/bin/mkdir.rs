@@ -5,7 +5,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-const VERSION: &str = "mkdir (sfc coreutils) 0.1.0";
+const VERSION: &str = "mkdir (sfc coreutils) 1.6.0";
 const HELP: &str = "Usage: mkdir [OPTION]... DIRECTORY...\n\
 Create the DIRECTORY(ies), if they do not already exist.\n\
 \n\

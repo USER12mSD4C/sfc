@@ -2,7 +2,7 @@ use std::env;
 use std::fs;
 use std::io;
 
-const VERSION: &str = "pathchk (sfc coreutils) 0.1.0";
+const VERSION: &str = "pathchk (sfc coreutils) 1.6.0";
 const HELP: &str = "Usage: pathchk [OPTION]... NAME...\n\
 Diagnose invalid or non-portable file names.\n\
 \n\

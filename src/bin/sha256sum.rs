@@ -2,7 +2,7 @@ use std::env;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read};
 
-const VERSION: &str = "sha256sum (sfc coreutils) 0.1.0";
+const VERSION: &str = "sha256sum (sfc coreutils) 1.6.0";
 const HELP: &str = "Usage: sha256sum [OPTION]... [FILE]...\n\
 Print SHA256 (256-bit) checksums.\n\
 \n\

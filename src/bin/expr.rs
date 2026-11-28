@@ -1,6 +1,6 @@
 use std::env;
 
-const VERSION: &str = "expr (sfc coreutils) 0.1.0";
+const VERSION: &str = "expr (sfc coreutils) 1.6.0";
 const HELP: &str = "Usage: expr EXPRESSION\n  or:  expr OPTION\n\n      --help     display this help and exit\n      --version  output version information and exit";
 
 #[derive(Clone, Debug)]

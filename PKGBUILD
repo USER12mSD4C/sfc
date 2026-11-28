@@ -1,6 +1,6 @@
 # Maintainer: user12ms <user12ms@localhost>
 pkgname=sfc-coreutils
-pkgver=0.1.0
+pkgver=1.6.0
 pkgrel=1
 pkgdesc="Simple & Fast Coreutils in Rust"
 arch=('x86_64')

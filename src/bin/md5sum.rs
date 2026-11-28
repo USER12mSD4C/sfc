@@ -3,7 +3,7 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read};
 
 const PROGRAM: &str = "md5sum";
-const VERSION: &str = "md5sum (sfc coreutils) 0.1.0";
+const VERSION: &str = "md5sum (sfc coreutils) 1.6.0";
 const HELP: &str = "Usage: md5sum [OPTION]... [FILE]...\n\
 Print MD5 (128-bit) checksums.\n\
 \n\
