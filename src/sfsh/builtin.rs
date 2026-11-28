@@ -59,7 +59,7 @@ pub fn run_builtin(
         "read" => Some(ExecResult::Value(builtin_read(args, vars))),
         "local" => Some(ExecResult::Value(builtin_local(args, vars))),
         "test" | "[" => Some(ExecResult::Value(builtin_test(args))),
-        "hash" => Some(ExecResult::Value(0)),
+        "hash" => Some(ExecResult::Value(builtin_hash(args))),
         "type" => Some(ExecResult::Value(builtin_type(args, &*aliases, &*funcs))),
         "umask" => Some(ExecResult::Value(builtin_umask(args))),
         "trap" => Some(ExecResult::Value(builtin_trap(args))),
@@ -111,7 +111,8 @@ pub fn run_builtin(
             args, vars, aliases, funcs, jobs, shell_pgid,
         ))),
         "coproc" => Some(ExecResult::Value(builtin_coproc(args, vars))),
-        "caller" => Some(ExecResult::Value(0)),
+        "caller" => Some(ExecResult::Value(builtin_caller(args, vars))),
+        "ulimit" => Some(ExecResult::Value(builtin_ulimit(args))),
         "let" => Some(ExecResult::Value(builtin_let(args, vars))),
         "lem" => Some(ExecResult::Value(builtin_lem(args))),
         "pushd" => Some(ExecResult::Value(builtin_pushd(args, vars))),
@@ -513,11 +514,15 @@ fn builtin_read(args: &[String], vars: &mut ShellVars) -> i32 {
     let mut raw = false;
     let mut prompt: Option<String> = None;
     let mut n_chars: Option<usize> = None;
+    let mut exact_chars = false;
+    let mut delimiter: char = '\n';
     let mut array_name: Option<String> = None;
     let mut i = 1;
 
     while i < args.len() {
         match args[i].as_str() {
+            // -s only suppresses terminal echo; stdin is never a tty here.
+            "-s" => {}
             "-r" => raw = true,
             "-a" => {
                 i += 1;
@@ -531,11 +536,27 @@ fn builtin_read(args: &[String], vars: &mut ShellVars) -> i32 {
                 i += 1;
                 n_chars = args.get(i).and_then(|s| s.parse().ok());
             }
+            "-N" => {
+                i += 1;
+                n_chars = args.get(i).and_then(|s| s.parse().ok());
+                exact_chars = true;
+            }
+            "-d" => {
+                i += 1;
+                delimiter = args.get(i).and_then(|s| s.chars().next()).unwrap_or('\0');
+            }
             _ if args[i].starts_with("-p") => {
                 prompt = Some(args[i][2..].to_string());
             }
             _ if args[i].starts_with("-n") => {
                 n_chars = args[i][2..].parse().ok();
+            }
+            _ if args[i].starts_with("-N") => {
+                n_chars = args[i][2..].parse().ok();
+                exact_chars = true;
+            }
+            _ if args[i].starts_with("-d") && args[i].len() > 2 => {
+                delimiter = args[i][2..].chars().next().unwrap_or('\0');
             }
             _ if args[i].starts_with("-a") && args[i].len() > 2 => {
                 array_name = Some(args[i][2..].to_string());
@@ -558,16 +579,31 @@ fn builtin_read(args: &[String], vars: &mut ShellVars) -> i32 {
     }
 
     let mut line = String::new();
-
-    match std::io::stdin().read_line(&mut line) {
-        Ok(0) => return 1,
-        Ok(_) => {}
-        Err(_) => return 1,
+    use std::io::Read;
+    let stdin = std::io::stdin();
+    let mut locked = stdin.lock();
+    let mut byte = [0u8; 1];
+    let limit = if exact_chars { n_chars } else { None };
+    let mut count = 0usize;
+    let mut got_input = false;
+    loop {
+        if let Some(max) = limit {
+            if count >= max { break; }
+        }
+        match locked.read(&mut byte) {
+            Ok(0) => break,
+            Ok(_) => {
+                got_input = true;
+                let ch = byte[0] as char;
+                if !exact_chars && ch == delimiter { break; }
+                line.push(ch);
+                count += 1;
+            }
+            Err(_) => return 1,
+        }
     }
-
-    if line.ends_with('\n') {
-        line.pop();
-    }
+    drop(locked);
+    if !got_input { return 1; }
 
     if !raw {
         let mut result = String::new();
@@ -1343,6 +1379,7 @@ fn is_shell_builtin(name: &str) -> bool {
             | "time"
             | "coproc"
             | "caller"
+            | "ulimit"
             | "let"
             | "kill"
     )
@@ -1901,34 +1938,46 @@ fn builtin_printf(args: &[String], vars: &mut ShellVars) -> i32 {
                 // width
                 let mut width: Option<usize> = None;
                 let mut width_buf = String::new();
-                while let Some(&next) = chars.peek() {
-                    if next.is_ascii_digit() {
-                        width_buf.push(next);
-                        raw_spec.push(next);
-                        chars.next();
-                    } else {
-                        break;
-                    }
-                }
-                if !width_buf.is_empty() {
-                    width = width_buf.parse::<usize>().ok();
-                }
-                // precision
-                let mut precision: Option<usize> = None;
-                if chars.peek() == Some(&'.') {
-                    raw_spec.push('.');
+                if chars.peek() == Some(&'*') {
                     chars.next();
-                    let mut prec_buf = String::new();
+                    width = Some(printf_parse_int(fmt_args.get(arg_idx).map(|s| s.as_str())).max(0) as usize);
+                    arg_idx += 1;
+                } else {
                     while let Some(&next) = chars.peek() {
                         if next.is_ascii_digit() {
-                            prec_buf.push(next);
+                            width_buf.push(next);
                             raw_spec.push(next);
                             chars.next();
                         } else {
                             break;
                         }
                     }
-                    precision = Some(prec_buf.parse::<usize>().unwrap_or(0));
+                    if !width_buf.is_empty() {
+                        width = width_buf.parse::<usize>().ok();
+                    }
+                }
+                // precision
+                let mut precision: Option<usize> = None;
+                if chars.peek() == Some(&'.') {
+                    raw_spec.push('.');
+                    chars.next();
+                    if chars.peek() == Some(&'*') {
+                        chars.next();
+                        precision = Some(printf_parse_int(fmt_args.get(arg_idx).map(|s| s.as_str())).max(0) as usize);
+                        arg_idx += 1;
+                    } else {
+                        let mut prec_buf = String::new();
+                        while let Some(&next) = chars.peek() {
+                            if next.is_ascii_digit() {
+                                prec_buf.push(next);
+                                raw_spec.push(next);
+                                chars.next();
+                            } else {
+                                break;
+                            }
+                        }
+                        precision = Some(prec_buf.parse::<usize>().unwrap_or(0));
+                    }
                 }
 
                 match chars.next() {
@@ -1971,6 +2020,18 @@ fn builtin_printf(args: &[String], vars: &mut ShellVars) -> i32 {
                         let val = fmt_args.get(arg_idx).map(|s| s.as_str()).unwrap_or("");
                         let ch = val.chars().next().map(|c| c.to_string()).unwrap_or_default();
                         output.push_str(&format_printf_string(&ch, &flags, width, None));
+                        arg_idx += 1;
+                    }
+                    Some('b') => {
+                        let val = fmt_args.get(arg_idx).map(|s| s.as_str()).unwrap_or("");
+                        let decoded = printf_interpret_escapes(val);
+                        output.push_str(&format_printf_string(&decoded, &flags, width, precision));
+                        arg_idx += 1;
+                    }
+                    Some('q') => {
+                        let val = fmt_args.get(arg_idx).map(|s| s.as_str()).unwrap_or("");
+                        let quoted = printf_shell_quote(val);
+                        output.push_str(&format_printf_string(&quoted, &flags, width, precision));
                         arg_idx += 1;
                     }
                     Some('%') => output.push('%'),
@@ -2139,6 +2200,85 @@ fn printf_parse_float(arg: Option<&str>) -> f64 {
         return f;
     }
     printf_parse_int(Some(s)) as f64
+}
+
+/// Interpret the backslash escapes accepted by printf's %b conversion.
+fn printf_interpret_escapes(s: &str) -> String {
+    let mut out = String::new();
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some('r') => out.push('\r'),
+            Some('\\') => out.push('\\'),
+            Some('a') => out.push('\x07'),
+            Some('b') => out.push('\x08'),
+            Some('f') => out.push('\x0c'),
+            Some('v') => out.push('\x0b'),
+            Some('0') => {
+                let mut val: u32 = 0;
+                let mut count = 0;
+                while count < 3 {
+                    if let Some(&d) = chars.peek() {
+                        if ('0'..='7').contains(&d) {
+                            val = val * 8 + (d as u32 - '0' as u32);
+                            chars.next();
+                            count += 1;
+                        } else { break; }
+                    } else { break; }
+                }
+                if let Some(ch) = char::from_u32(val & 0xff) { out.push(ch); }
+            }
+            Some('x') => {
+                let mut val: u32 = 0;
+                let mut count = 0;
+                while count < 2 {
+                    if let Some(&d) = chars.peek() {
+                        let digit = match d {
+                            '0'..='9' => Some(d as u32 - '0' as u32),
+                            'a'..='f' => Some(d as u32 - 'a' as u32 + 10),
+                            'A'..='F' => Some(d as u32 - 'A' as u32 + 10),
+                            _ => None,
+                        };
+                        if let Some(dv) = digit {
+                            val = val * 16 + dv;
+                            chars.next();
+                            count += 1;
+                        } else { break; }
+                    } else { break; }
+                }
+                if let Some(ch) = char::from_u32(val) { out.push(ch); }
+            }
+            Some(other) => { out.push('\\'); out.push(other); }
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
+fn printf_shell_quote(s: &str) -> String {
+    if s.is_empty() {
+        return "''".to_string();
+    }
+    let mut out = String::new();
+    for c in s.chars() {
+        match c {
+            'a'..='z' | 'A'..='Z' | '0'..='9' | '_' | '-' | '.' | '/' | ':' | ',' | '@' | '%' | '+' | '=' => out.push(c),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            _ => {
+                out.push('\\');
+                out.push(c);
+            }
+        }
+    }
+    out
 }
 
 fn format_printf_string(val: &str, flags: &PrintfFlags, width: Option<usize>, precision: Option<usize>) -> String {
@@ -2468,6 +2608,145 @@ fn builtin_readonly(args: &[String], vars: &mut ShellVars) -> i32 {
     }
 
     rc
+}
+
+fn hash_table() -> &'static Mutex<HashMap<String, (String, u32)>> {
+    static HASH: OnceLock<Mutex<HashMap<String, (String, u32)>>> = OnceLock::new();
+    HASH.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn builtin_hash(args: &[String]) -> i32 {
+    let mut rc = 0;
+    let mut i = 1;
+    let mut listing = args.len() == 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-r" => hash_table().lock().unwrap().clear(),
+            "-p" => {
+                i += 1;
+                let path = args.get(i).cloned();
+                i += 1;
+                let name = args.get(i).cloned();
+                if let (Some(path), Some(name)) = (path, name) {
+                    hash_table()
+                        .lock()
+                        .unwrap()
+                        .insert(name, (path, 0));
+                } else {
+                    rc = 1;
+                }
+            }
+            "-t" => {
+                i += 1;
+                match args
+                    .get(i)
+                    .and_then(|name| hash_table().lock().unwrap().get(name).cloned())
+                {
+                    Some((path, _)) => println!("{}", path),
+                    None => rc = 1,
+                }
+            }
+            "-l" => {
+                listing = true;
+                for (idx, name) in hash_table().lock().unwrap().keys().enumerate() {
+                    println!("{} {}", idx, name);
+                }
+            }
+            "-v" => listing = true,
+            name => match which(name) {
+                Ok(path) => {
+                    let mut table = hash_table().lock().unwrap();
+                    let entry = table.entry(name.to_string()).or_insert((path, 0));
+                    entry.1 += 1;
+                }
+                Err(_) => rc = 1,
+            },
+        }
+        i += 1;
+    }
+    if listing {
+        let table = hash_table().lock().unwrap();
+        println!("hits\tcommand");
+        for (path, hits) in table.values() {
+            println!("{:>4}\t{}", hits, path);
+        }
+    }
+    rc
+}
+
+fn builtin_caller(args: &[String], vars: &ShellVars) -> i32 {
+    let frame: usize = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+    if vars.func_depth == 0 {
+        return 1;
+    }
+    if frame < vars.func_depth {
+        println!("1 NULL");
+        0
+    } else {
+        1
+    }
+}
+
+fn builtin_ulimit(args: &[String]) -> i32 {
+    let mut hard = false;
+    let mut soft = false;
+    let mut resource = libc::RLIMIT_NOFILE;
+    let mut i = 1;
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            "-H" => hard = true,
+            "-S" => soft = true,
+            "-a" => {
+                unsafe {
+                    let mut lim: libc::rlimit = std::mem::zeroed();
+                    if libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) == 0 {
+                        println!("open files                      (-n) {}", lim.rlim_cur);
+                    }
+                }
+                return 0;
+            }
+            "-n" => resource = libc::RLIMIT_NOFILE,
+            "-c" => resource = libc::RLIMIT_CORE,
+            "-d" => resource = libc::RLIMIT_DATA,
+            "-f" => resource = libc::RLIMIT_FSIZE,
+            "-s" => resource = libc::RLIMIT_STACK,
+            "-v" => resource = libc::RLIMIT_AS,
+            _ => {
+                if let Ok(n) = a.parse::<u64>() {
+                    unsafe {
+                        let mut lim: libc::rlimit = std::mem::zeroed();
+                        if libc::getrlimit(resource, &mut lim) != 0 {
+                            return 1;
+                        }
+                        if hard || !soft {
+                            lim.rlim_max = n as libc::rlim_t;
+                        } else {
+                            lim.rlim_cur = n as libc::rlim_t;
+                        }
+                        if libc::setrlimit(resource, &lim) != 0 {
+                            return 1;
+                        }
+                    }
+                    return 0;
+                }
+            }
+        }
+        i += 1;
+    }
+    unsafe {
+        let mut lim: libc::rlimit = std::mem::zeroed();
+        if libc::getrlimit(resource, &mut lim) != 0 {
+            return 1;
+        }
+        let value = if hard { lim.rlim_max } else { lim.rlim_cur };
+        if value == libc::RLIM_INFINITY {
+            println!("unlimited");
+        } else {
+            println!("{}", value);
+        }
+    }
+    0
 }
 
 fn builtin_times() -> i32 {

@@ -84,6 +84,7 @@ pub enum Command {
     List(Vec<(Command, Option<String>)>),
     If(Box<Command>, Box<Command>, Option<Box<Command>>),
     For(String, Vec<Word>, Box<Command>),
+    Select(String, Vec<Word>, Box<Command>),
     CFor(Option<String>, Option<String>, Option<String>, Box<Command>),
     While(Box<Command>, Box<Command>),
     Until(Box<Command>, Box<Command>),
