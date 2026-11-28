@@ -10,6 +10,10 @@ struct Options {
     width: usize,
     omit_header: bool,
     header: Option<String>,
+    page_length: Option<usize>,
+    double_space: bool,
+    merge: bool,
+    separator: Option<u8>,
     files: Vec<PathBuf>,
 }
 
@@ -18,6 +22,10 @@ fn parse_args() -> Result<Options, String> {
     let mut width: usize = 72;
     let mut omit_header = false;
     let mut header: Option<String> = None;
+    let mut page_length: Option<usize> = None;
+    let mut double_space = false;
+    let mut merge = false;
+    let mut separator: Option<u8> = None;
     let mut files: Vec<PathBuf> = Vec::new();
     let mut args = env::args_os().skip(1);
 
@@ -30,6 +38,27 @@ fn parse_args() -> Result<Options, String> {
             number_lines = true;
         } else if arg == "-t" || arg == "--omit-header" {
             omit_header = true;
+        } else if arg == "-d" || arg == "--double-space" {
+            double_space = true;
+        } else if arg == "-m" || arg == "--merge" {
+            merge = true;
+        } else if arg == "-s" {
+            separator = Some(b'\t');
+        } else if let Some(rest) = arg.strip_prefix("-s") {
+            separator = rest.as_bytes().first().copied();
+        } else if arg == "--separator" {
+            let val = args.next().ok_or("option requires an argument -- 'separator'")?;
+            separator = val.to_string_lossy().as_bytes().first().copied();
+        } else if let Some(val) = arg.strip_prefix("--separator=") {
+            separator = val.as_bytes().first().copied();
+        } else if arg == "-l" || arg == "--length" {
+            let val = args.next().ok_or("option requires an argument -- 'l'")?;
+            page_length = Some(val.to_string_lossy().parse().map_err(|_| "invalid page length")?);
+        } else if let Some(rest) = arg.strip_prefix("-l") {
+            if rest.is_empty() { return Err("option requires an argument -- 'l'".to_string()); }
+            page_length = Some(rest.parse().map_err(|_| "invalid page length")?);
+        } else if let Some(val) = arg.strip_prefix("--length=") {
+            page_length = Some(val.parse().map_err(|_| "invalid page length")?);
         } else if arg == "-w" || arg == "--width" {
             let val = args.next().ok_or("option requires an argument -- 'w'")?;
             width = val.to_string_lossy().parse().map_err(|_| "invalid width")?;
@@ -61,6 +90,19 @@ fn parse_args() -> Result<Options, String> {
                 match c {
                     'n' => number_lines = true,
                     't' => omit_header = true,
+                    'd' => double_space = true,
+                    'm' => merge = true,
+                    's' => {
+                        let r: String = chars.collect();
+                        separator = Some(r.as_bytes().first().copied().unwrap_or(b'\t'));
+                        break;
+                    }
+                    'l' => {
+                        let r: String = chars.collect();
+                        let val = if r.is_empty() { args.next().ok_or("option requires an argument -- 'l'")?.to_string_lossy().to_string() } else { r };
+                        page_length = Some(val.parse().map_err(|_| "invalid page length")?);
+                        break;
+                    }
                     'w' => {
                         let r: String = chars.collect();
                         let val = if r.is_empty() { args.next().ok_or("option requires an argument -- 'w'")?.to_string_lossy().to_string() } else { r };
@@ -80,7 +122,17 @@ fn parse_args() -> Result<Options, String> {
     }
 
     if files.is_empty() { files.push(PathBuf::from("-")); }
-    Ok(Options { number_lines, width, omit_header, header, files })
+    Ok(Options {
+        number_lines,
+        width,
+        omit_header: omit_header || page_length.map(|n| n <= 10).unwrap_or(false),
+        header,
+        page_length,
+        double_space,
+        merge,
+        separator,
+        files,
+    })
 }
 
 fn format_timestamp(name: &str) -> String {
@@ -159,11 +211,13 @@ fn print_trailer<W: Write>(out: &mut W, lines_on_page: usize, page_len: usize) -
 }
 
 fn process_file<R: BufRead, W: Write>(mut reader: R, out: &mut W, opts: &Options, name: &str) -> io::Result<()> {
-    let page_len: usize = 56; // body lines per page
+    let page_len = opts.page_length.unwrap_or(66);
+    let body_capacity = page_len.saturating_sub(10).max(1);
     let header_name = opts.header.as_deref().unwrap_or(name);
     let ts = format_timestamp(name);
     let mut page: usize = 1;
     let mut line_on_page: usize = 0;
+    let mut body_output_lines: usize = 0;
     let mut line_no: usize = 1;
     let mut at_page_start = true;
 
@@ -186,25 +240,103 @@ fn process_file<R: BufRead, W: Write>(mut reader: R, out: &mut W, opts: &Options
         } else {
             writeln!(out, "{}", line_buf)?;
         }
+        if opts.double_space {
+            writeln!(out)?;
+            body_output_lines += 2;
+        } else {
+            body_output_lines += 1;
+        }
         line_no += 1;
         line_on_page += 1;
 
-        if line_on_page >= page_len {
+        if line_on_page >= body_capacity {
             if !opts.omit_header {
-                print_trailer(out, 0, 5)?; // trailer area: 5 blank lines
+                print_trailer(out, 5 + body_output_lines, page_len)?;
             }
             page += 1;
             line_on_page = 0;
+            body_output_lines = 0;
             at_page_start = true;
         }
     }
 
     if !at_page_start && !opts.omit_header {
-        // fill rest of page + trailer
-        print_trailer(out, line_on_page, page_len)?;
-        print_trailer(out, 0, 5)?;
+        print_trailer(out, 5 + body_output_lines, page_len)?;
     }
 
+    Ok(())
+}
+
+fn read_input_lines(path: &PathBuf) -> io::Result<Vec<String>> {
+    let mut lines = Vec::new();
+    if path.as_os_str() == "-" {
+        for line in io::stdin().lock().lines() {
+            lines.push(line?);
+        }
+    } else {
+        for line in BufReader::new(File::open(path)?).lines() {
+            lines.push(line?);
+        }
+    }
+    Ok(lines)
+}
+
+fn write_merge_row<W: Write>(out: &mut W, cells: &[String], opts: &Options) -> io::Result<()> {
+    let mut col = 0usize;
+    for (idx, cell) in cells.iter().enumerate() {
+        out.write_all(cell.as_bytes())?;
+        col += cell.chars().count();
+        if idx + 1 < cells.len() {
+            if let Some(s) = opts.separator {
+                out.write_all(&[s])?;
+                col += 1;
+            } else {
+                let target = (idx + 1) * opts.width / cells.len();
+                while (col / 8 + 1) * 8 <= target {
+                    out.write_all(b"\t")?;
+                    col = (col / 8 + 1) * 8;
+                }
+                while col < target {
+                    out.write_all(b" ")?;
+                    col += 1;
+                }
+            }
+        }
+    }
+    writeln!(out)
+}
+
+fn process_merge(opts: &Options, out: &mut impl Write) -> io::Result<()> {
+    let inputs: Vec<Vec<String>> = opts
+        .files
+        .iter()
+        .map(read_input_lines)
+        .collect::<io::Result<Vec<_>>>()?;
+    let rows = inputs.iter().map(|v| v.len()).max().unwrap_or(0);
+    let page_len = opts.page_length.unwrap_or(66);
+    let header_name = opts.header.as_deref().unwrap_or("");
+    let ts = format_timestamp(&opts.files[0].to_string_lossy());
+    let mut body_output_lines = 0usize;
+
+    if !opts.omit_header {
+        print_header(out, header_name, 1, &ts, opts.width)?;
+    }
+    for row in 0..rows {
+        let cells: Vec<String> = inputs
+            .iter()
+            .map(|lines| lines.get(row).cloned().unwrap_or_default())
+            .collect();
+        write_merge_row(out, &cells, opts)?;
+        if opts.double_space {
+            writeln!(out)?;
+            body_output_lines += 2;
+        } else {
+            body_output_lines += 1;
+        }
+    }
+    if !opts.omit_header {
+        print_trailer(out, 5 + body_output_lines, page_len)?;
+    }
     Ok(())
 }
 
@@ -216,6 +348,14 @@ fn main() -> ExitCode {
     let stdout = io::stdout();
     let mut out = io::BufWriter::new(stdout.lock());
     let mut had_error = false;
+
+    if opts.merge {
+        if let Err(e) = process_merge(&opts, &mut out) {
+            eprintln!("pr: {}", e);
+            return ExitCode::from(1);
+        }
+        return ExitCode::from(0);
+    }
 
     for path in &opts.files {
         let name = if path.as_os_str() == "-" { "".to_string() } else { path.to_string_lossy().to_string() };

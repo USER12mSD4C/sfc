@@ -33,6 +33,7 @@ fn parse_body(s: &str) -> Result<BodyStyle, String> {
     if s == "a" { return Ok(BodyStyle::All); }
     if s == "t" { return Ok(BodyStyle::NonEmpty); }
     if s == "n" { return Ok(BodyStyle::None); }
+    if s == "p" { return Ok(BodyStyle::Regex(Vec::new())); }
     if let Some(pat) = s.strip_prefix('p') {
         return Ok(BodyStyle::Regex(pat.as_bytes().to_vec()));
     }
@@ -151,6 +152,14 @@ fn parse_args() -> Result<Options, String> {
                         let rest: String = chars.collect();
                         let val = if rest.is_empty() { args.next().ok_or("option requires an argument -- 'i'")?.to_string_lossy().to_string() } else { rest };
                         increment = val.parse().map_err(|_| "invalid increment")?;
+                    }
+                    'p' => {
+                        let rest: String = chars.collect();
+                        body = if rest.is_empty() {
+                            BodyStyle::Regex(Vec::new())
+                        } else {
+                            parse_body(&format!("p{}", rest))?
+                        };
                     }
                     _ => return Err(format!("invalid option -- '{}'", c)),
                 }

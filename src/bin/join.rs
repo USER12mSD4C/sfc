@@ -15,6 +15,7 @@ standard output.  The default join field is the first, delimited by blanks.\n\
   -v FILENUM      print only unpairable lines from file FILENUM\n\
   -o FIELDS       output formatted fields (e.g. 0,1.2,2.2)\n\
   -e STRING       replace missing input fields with STRING\n\
+      --header    treat the first line of each file as a header\n\
   -z              line delimiter is NUL, not newline\n\
       --help      display this help and exit\n\
       --version   output version information and exit";
@@ -34,6 +35,7 @@ struct Options {
     output_fields: Vec<FieldSpec>,
     empty: Option<Vec<u8>>,
     zero: bool,
+    header: bool,
     ignore_case: bool,
     files: Vec<PathBuf>,
 }
@@ -66,6 +68,7 @@ fn parse_args() -> Result<Options, String> {
         output_fields: Vec::new(),
         empty: None,
         zero: false,
+        header: false,
         ignore_case: false,
         files: Vec::new(),
     };
@@ -79,6 +82,7 @@ fn parse_args() -> Result<Options, String> {
                 "--help" => { println!("{}", HELP); std::process::exit(0); }
                 "--version" => { println!("{}", VERSION); std::process::exit(0); }
                 "--zero-terminated" => { opts.zero = true; continue; }
+                "--header" => { opts.header = true; continue; }
                 "--ignore-case" => { opts.ignore_case = true; continue; }
                 "--nocheck-order" => { continue; }
                 "--check-order" => { continue; }
@@ -88,12 +92,17 @@ fn parse_args() -> Result<Options, String> {
             let mut chars = arg.chars().skip(1).peekable();
             while let Some(c) = chars.next() {
                 match c {
-                    '1' | '2' | 'a' | 'v' | 't' | 'o' | 'e' => {
+                    '1' | '2' | 'j' | 'a' | 'v' | 't' | 'o' | 'e' => {
                         let rest: String = chars.collect();
                         let val = if rest.is_empty() { args.next().ok_or_else(|| format!("option requires an argument -- '{}'", c))?.to_string_lossy().to_string() } else { rest };
                         match c {
                             '1' => opts.field1 = val.parse().map_err(|_| "invalid field number for -1")?,
                             '2' => opts.field2 = val.parse().map_err(|_| "invalid field number for -2")?,
+                            'j' => {
+                                let n: usize = val.parse().map_err(|_| "invalid field number for -j")?;
+                                opts.field1 = n;
+                                opts.field2 = n;
+                            }
                             'a' => {
                                 let n: usize = val.parse().map_err(|_| "invalid file number for -a")?;
                                 if n == 1 || n == 2 { opts.unpair[n - 1] = true; }
@@ -205,19 +214,36 @@ fn main() {
         Some(s) => vec![s],
         None => vec![b' '],
     };
-    let lines1 = match read_lines(&opts.files[0], delim) {
+    let mut lines1 = match read_lines(&opts.files[0], delim) {
         Ok(v) => v,
         Err(e) => { eprintln!("join: cannot open '{}': {}", opts.files[0].display(), e); std::process::exit(1); }
     };
-    let lines2 = match read_lines(&opts.files[1], delim) {
+    let mut lines2 = match read_lines(&opts.files[1], delim) {
         Ok(v) => v,
         Err(e) => { eprintln!("join: cannot open '{}': {}", opts.files[1].display(), e); std::process::exit(1); }
+    };
+    let headers = if opts.header {
+        let h1 = if lines1.is_empty() { None } else { Some(lines1.remove(0)) };
+        let h2 = if lines2.is_empty() { None } else { Some(lines2.remove(0)) };
+        Some((h1, h2))
+    } else {
+        None
     };
     let fields1: Vec<Vec<&[u8]>> = lines1.iter().map(|l| split_fields(l, opts.sep)).collect();
     let fields2: Vec<Vec<&[u8]>> = lines2.iter().map(|l| split_fields(l, opts.sep)).collect();
 
     let out = io::stdout();
     let mut out = io::BufWriter::new(out.lock());
+    if let Some((h1, h2)) = &headers {
+        let hf1 = h1.as_ref().map(|h| split_fields(h, opts.sep)).unwrap_or_default();
+        let hf2 = h2.as_ref().map(|h| split_fields(h, opts.sep)).unwrap_or_default();
+        let hk = if hf1.is_empty() {
+            key(&hf2, opts.field2)
+        } else {
+            key(&hf1, opts.field1)
+        };
+        let _ = write_pair(&mut out, hk, &hf1, &hf2, &opts, &sep);
+    }
     let mut i = 0usize;
     let mut j = 0usize;
     while i < fields1.len() && j < fields2.len() {
