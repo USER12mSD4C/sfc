@@ -841,7 +841,8 @@ fn builtin_mapfile(
         vars.set_array_elem(&name, origin + offset, &line);
     }
     if name != "MAPFILE" {
-        if let Some(values) = vars.get_array(&name).cloned() {
+        if vars.get_array(&name).is_some() {
+            let values = vars.array_values(&name);
             vars.set_array("MAPFILE", values);
         }
     }
@@ -3047,7 +3048,13 @@ fn declare_repr(name: &str, vars: &ShellVars) -> String {
             "({})",
             values
                 .iter()
-                .map(|v| declare_quote(v))
+                .map(|v| {
+                    if v == crate::sfsh::vars::ARRAY_UNSET {
+                        String::new()
+                    } else {
+                        declare_quote(v)
+                    }
+                })
                 .collect::<Vec<_>>()
                 .join(" ")
         )

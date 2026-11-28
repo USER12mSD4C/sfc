@@ -301,6 +301,11 @@ pub fn execute_script(
         run_exit_trap_once(vars, aliases, funcs, jobs, shell_pgid);
         shell_exit(127);
     }
+    if vars.glob_error {
+        vars.glob_error = false;
+        run_exit_trap_once(vars, aliases, funcs, jobs, shell_pgid);
+        shell_exit(1);
+    }
 
     match result {
         ExecResult::Value(v) | ExecResult::Return(v) => v,
@@ -1029,6 +1034,9 @@ fn execute_simple_inner(
     }
     if vars.nounset_error {
         return ExecResult::Exit(127);
+    }
+    if vars.glob_error {
+        return ExecResult::Value(1);
     }
 
     let mut assignment_values: Vec<(String, String)> = Vec::new();
@@ -1893,6 +1901,22 @@ fn eval_cond(
         CondExpr::Unary(op, word) => {
             if op == "-v" || op == "-R" {
                 let name = crate::sfsh::parser::word_str(word);
+                if let Some((base, idx)) = name
+                    .find('[')
+                    .and_then(|start| name.ends_with(']').then(|| (&name[..start], &name[start + 1..name.len() - 1])))
+                {
+                    if let Some(map) = vars.assoc.get(base) {
+                        return map.contains_key(idx);
+                    }
+                    let n = crate::sfsh::expand::eval_arith(idx, vars)
+                        .parse::<usize>()
+                        .unwrap_or(usize::MAX);
+                    return vars
+                        .arrays
+                        .get(base)
+                        .map(|a| a.get(n).is_some_and(|v| v != crate::sfsh::vars::ARRAY_UNSET))
+                        .unwrap_or(false);
+                }
                 return vars.get(&name).is_some();
             }
             if op == "-o" {
