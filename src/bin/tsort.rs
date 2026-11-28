@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::env;
 use std::fs;
 use std::io::{self, Read, Write};
@@ -48,12 +48,12 @@ fn tsort(tokens: &[String], label: &str) -> i32 {
         return 1;
     }
 
-    // Kahn's algorithm with deterministic choice: smallest name among zero-indegree.
-    // BTreeSet gives lexicographic order of names by storing (name,id)? Easier: use BTreeSet of (name,id) via indices.
-    let mut ready: BTreeSet<(String, usize)> = BTreeSet::new();
+    // GNU tsort processes zero-indegree nodes in the order they became ready
+    // (FIFO), not in lexicographic order.
+    let mut ready: VecDeque<usize> = VecDeque::new();
     for id in 0..names.len() {
         if indeg[id] == 0 {
-            ready.insert((names[id].clone(), id));
+            ready.push_back(id);
         }
     }
 
@@ -61,15 +61,14 @@ fn tsort(tokens: &[String], label: &str) -> i32 {
     let mut indeg_mut = indeg.clone();
     let mut adj_mut = adj.clone();
 
-    while let Some((_, u)) = ready.iter().next().cloned() {
-        ready.remove(&(names[u].clone(), u));
+    while let Some(u) = ready.pop_front() {
         out.push(u);
         let neighbors: Vec<usize> = adj_mut[u].iter().copied().collect();
         for v in neighbors {
             if indeg_mut[v] > 0 {
                 indeg_mut[v] -= 1;
                 if indeg_mut[v] == 0 {
-                    ready.insert((names[v].clone(), v));
+                    ready.push_back(v);
                 }
             }
         }
@@ -115,14 +114,13 @@ fn tsort(tokens: &[String], label: &str) -> i32 {
                 }
             }
             // Continue Kahn from newly freed nodes
-            let mut ready2: BTreeSet<(String, usize)> = BTreeSet::new();
+            let mut ready2: VecDeque<usize> = VecDeque::new();
             for id in 0..names.len() {
                 if !emitted[id] && indeg_mut[id] == 0 {
-                    ready2.insert((names[id].clone(), id));
+                    ready2.push_back(id);
                 }
             }
-            while let Some((_, n)) = ready2.iter().next().cloned() {
-                ready2.remove(&(names[n].clone(), n));
+            while let Some(n) = ready2.pop_front() {
                 if emitted[n] { continue; }
                 emitted[n] = true;
                 out.push(n);
@@ -131,7 +129,7 @@ fn tsort(tokens: &[String], label: &str) -> i32 {
                     if !emitted[v] && indeg_mut[v] > 0 {
                         indeg_mut[v] -= 1;
                         if indeg_mut[v] == 0 {
-                            ready2.insert((names[v].clone(), v));
+                            ready2.push_back(v);
                         }
                     }
                 }

@@ -254,6 +254,7 @@ fn main() {
     // Expand patterns (including repeats) into a list of boundaries.
     let mut boundaries: Vec<usize> = Vec::new();
     let mut pos = 0usize;
+    let mut output_start = 0usize;
     let mut search_start = 0usize;
     let mut last: Option<Pattern> = None;
     let mut last_arg = String::new();
@@ -270,11 +271,17 @@ fn main() {
             }
             let mut n = 0usize;
             loop {
-                match apply_pattern(&prev, &lines, pos, search_start) {
+                // GNU treats an absolute line number as relative to the
+                // previous split point when it is repeated.
+                let repeated = match &prev {
+                    Pattern::Line(k) => Pattern::Relative(*k as isize),
+                    other => other.clone(),
+                };
+                match apply_pattern(&repeated, &lines, pos, search_start) {
                     Some(newpos) if newpos <= lines.len() && newpos > pos => {
                         boundaries.push(newpos);
                         pos = newpos;
-                        search_start = if matches!(prev, Pattern::Regex(_) | Pattern::SkipRegex(_)) { newpos + 1 } else { newpos };
+                        search_start = if matches!(repeated, Pattern::Regex(_) | Pattern::SkipRegex(_)) { newpos + 1 } else { newpos };
                         n += 1;
                         if let Some(c) = count { if n >= c { break; } }
                         if newpos >= lines.len() { break; }
@@ -282,9 +289,9 @@ fn main() {
                     _ => {
                         if let Some(c) = count {
                             if n < c {
-                                let msg = match prev {
-                                    Pattern::Regex(_) | Pattern::SkipRegex(_) => format!("'{}': match not found on repetition {}", last_arg, n + 1),
-                                    _ => format!("'{}': line number out of range on repetition {}", last_arg, n + 1),
+                                let msg = match repeated {
+                                    Pattern::Regex(_) | Pattern::SkipRegex(_) => format!("‘{}’: match not found on repetition {}", last_arg, n + 1),
+                                    _ => format!("‘{}’: line number out of range on repetition {}", last_arg, n + 1),
                                 };
                                 error = Some(msg);
                             }
@@ -305,22 +312,41 @@ fn main() {
         last_arg = arg.clone();
         match apply_pattern(&pat, &lines, pos, search_start) {
             Some(newpos) if newpos <= lines.len() => {
-                if !is_skip { boundaries.push(newpos); }
-                pos = newpos;
-                search_start = if matches!(pat, Pattern::Regex(_) | Pattern::SkipRegex(_)) { newpos + 1 } else { newpos };
+                if is_skip {
+                    // Skip patterns discard everything before the match, but
+                    // the matching line starts the next output file.
+                    output_start = newpos;
+                    pos = newpos;
+                    search_start = newpos + 1;
+                } else {
+                    if let Pattern::Line(n) = pat {
+                        if boundaries.last() == Some(&newpos) && newpos > 0 {
+                            eprintln!("csplit: warning: line number ‘{}’ is the same as preceding line number", n);
+                        }
+                    }
+                    boundaries.push(newpos);
+                    pos = newpos;
+                    search_start = match pat {
+                        Pattern::Regex(_) | Pattern::SkipRegex(_) => newpos + 1,
+                        _ => newpos,
+                    };
+                }
             }
-            Some(_) => { error = Some(format!("'{}': line number out of range on repetition 0", arg)); }
+            Some(_) => { error = Some(format!("‘{}’: line number out of range", arg)); }
             None => {
-                if !is_skip { error = Some(format!("'{}': match not found", arg)); }
+                let msg = match pat {
+                    Pattern::Line(_) | Pattern::Relative(_) => format!("‘{}’: line number out of range", arg),
+                    _ => format!("‘{}’: match not found", arg),
+                };
+                error = Some(msg);
             }
         }
         idx += 1;
     }
     boundaries.sort_unstable();
-    boundaries.dedup();
-    boundaries.retain(|&b| b <= lines.len());
+    boundaries.retain(|&b| b <= lines.len() && b >= output_start);
 
-    let mut start = 0usize;
+    let mut start = output_start;
     let mut file_idx = 0usize;
     let mut created: Vec<String> = Vec::new();
     let mut stdout = io::BufWriter::new(io::stdout().lock());
@@ -342,12 +368,13 @@ fn main() {
         }
         start = end;
     }
-    let _ = stdout.flush();
     if let Some(msg) = error {
         for name in &created { let _ = std::fs::remove_file(name); }
         eprintln!("csplit: {}", msg);
+        let _ = stdout.flush();
         std::process::exit(1);
     }
+    let _ = stdout.flush();
 }
 
 fn apply_pattern(pat: &Pattern, lines: &[Vec<u8>], pos: usize, search_start: usize) -> Option<usize> {
@@ -368,7 +395,7 @@ fn apply_pattern(pat: &Pattern, lines: &[Vec<u8>], pos: usize, search_start: usi
         }
         Pattern::SkipRegex(re) => {
             for (i, line) in lines.iter().enumerate().skip(search_start) {
-                if regex_match(re, line) { return Some(i + 1); }
+                if regex_match(re, line) { return Some(i); }
             }
             None
         }
