@@ -64,7 +64,7 @@ fn array_indices(base: &str, vars: &ShellVars) -> Vec<String> {
             .map(|a| {
                 a.iter()
                     .enumerate()
-                    .filter(|(_, v)| !v.is_empty())
+                    .filter(|(_, v)| v.as_str() != crate::sfsh::vars::ARRAY_UNSET)
                     .map(|(i, _)| i.to_string())
                     .collect()
             })
@@ -157,7 +157,7 @@ pub fn expand_word(
         if let WordPart::Param(name, None) = &w.0[0] {
             if let Some((base, index)) = parse_array_subscript(name) {
                 if index == "@" || index == "*" {
-                    let arr = vars.get_array(base).cloned().unwrap_or_default();
+                    let arr = vars.array_values(base);
                     let noglob = vars.opts.get(&'f').copied().unwrap_or(false);
 
                     if noglob {
@@ -502,10 +502,10 @@ fn expand_dquote_fields(
         if let WordPart::Param(name, None) = &parts[0] {
             if let Some((base, index)) = parse_array_subscript(name) {
                 if index == "@" {
-                    return vars.get_array(base).cloned().unwrap_or_default();
+                    return vars.array_values(base);
                 }
                 if index == "*" {
-                    let arr = vars.get_array(base).cloned().unwrap_or_default();
+                    let arr = vars.array_values(base);
                     let sep = vars
                         .get("IFS")
                         .unwrap_or_else(|| " \t\n".to_string())
@@ -550,7 +550,7 @@ fn expand_dquote_fields(
             }
             if let Some((base, index)) = parse_array_subscript(name) {
                 if index == "@" {
-                    let vals = vars.get_array(base).cloned().unwrap_or_default();
+                    let vals = vars.array_values(base);
                     return vals
                         .iter()
                         .map(|v| transform_parameter(v, *kind, name, vars))
@@ -645,7 +645,7 @@ fn glob_path(pattern: &str, vars: &ShellVars) -> Vec<String> {
     if components.is_empty() {
         return vec![if absolute { "/".to_string() } else { String::new() }];
     }
-    let nocase = vars.shopt("nocasematch");
+    let nocase = vars.shopt("nocaseglob");
     let dotglob = vars.shopt("dotglob");
     let globstar = vars.shopt("globstar");
     let mut paths: Vec<String> = vec![if absolute { "/".to_string() } else { String::new() }];
@@ -683,12 +683,27 @@ fn glob_path(pattern: &str, vars: &ShellVars) -> Vec<String> {
     paths
 }
 
-fn glob_word(s: &str, vars: &ShellVars) -> Vec<String> {
-    if !s.contains('*') && !s.contains('?') && !s.contains('[') {
+fn has_glob_meta(s: &str) -> bool {
+    if s.contains('*') || s.contains('?') || s.contains('[') {
+        return true;
+    }
+    let bytes = s.as_bytes();
+    (0..bytes.len()).any(|i| {
+        matches!(bytes[i], b'@' | b'!' | b'+' | b'?' | b'*')
+            && bytes.get(i + 1) == Some(&b'(')
+    })
+}
+
+fn glob_word(s: &str, vars: &mut ShellVars) -> Vec<String> {
+    if !has_glob_meta(s) {
         return vec![s.to_string()];
     }
     let mut res = glob_path(s, vars);
-    if res.is_empty() && vars.shopt("nullglob") {
+    if res.is_empty() && vars.shopt("failglob") {
+        eprintln!("sfsh: no match: {}", s);
+        vars.glob_error = true;
+        Vec::new()
+    } else if res.is_empty() && vars.shopt("nullglob") {
         Vec::new()
     } else if res.is_empty() {
         vec![s.to_string()]
@@ -1006,7 +1021,7 @@ fn expand_part(
                         let len = if base == "FUNCNAME" {
                             vars.func_names.len()
                         } else {
-                            vars.get_array_len(base)
+                            vars.array_assigned_len(base)
                         };
                         out.push_str(&len.to_string());
                     } else {
@@ -1023,7 +1038,7 @@ fn expand_part(
                 }
 
                 if index == "@" || index == "*" {
-                    let mut arr = vars.get_array(base).cloned().unwrap_or_default();
+                    let mut arr = vars.array_values(base);
 
                     if let Some(o) = op {
                         match o {

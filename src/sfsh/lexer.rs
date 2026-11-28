@@ -555,6 +555,11 @@ pub fn parse_word(s: &str) -> Word {
     while let Some(c) = cs.peek() {
         if c == '$' && cs.as_str().as_bytes().get(1) == Some(&b'\'') {
             parts.push(read_ansi_c_quote(&mut cs));
+        } else if c == '$' && cs.as_str().as_bytes().get(1) == Some(&b'"') {
+            // `$"..."` is a locale-translated double-quoted string. Without
+            // locale catalogs, treat it as an ordinary double-quoted word.
+            cs.next();
+            parts.push(read_dquote(&mut cs));
         } else if c == '\'' {
             parts.push(read_squote(&mut cs));
         } else if c == '"' {
@@ -590,6 +595,9 @@ pub fn parse_word_cond(s: &str) -> Word {
     while let Some(c) = cs.peek() {
         if c == '$' && cs.as_str().as_bytes().get(1) == Some(&b'\'') {
             parts.push(read_ansi_c_quote(&mut cs));
+        } else if c == '$' && cs.as_str().as_bytes().get(1) == Some(&b'"') {
+            cs.next();
+            parts.push(read_dquote(&mut cs));
         } else if c == '\'' {
             parts.push(read_squote(&mut cs));
         } else if c == '"' {

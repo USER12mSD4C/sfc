@@ -1,6 +1,10 @@
 use std::collections::{HashMap, HashSet};
 use std::env;
 
+/// Marker for an unassigned slot in an indexed array. Shell values cannot
+/// contain NUL, so this is safe as an internal sentinel.
+pub const ARRAY_UNSET: &str = "\u{0}";
+
 pub struct ShellVars {
     pub vars: HashMap<String, String>,
     pub exported: HashMap<String, String>,
@@ -10,6 +14,8 @@ pub struct ShellVars {
     pub last_status: i32,
     /// Set when an unbound variable is expanded with `set -u`.
     pub nounset_error: bool,
+    /// Set when a glob fails to match while `failglob` is enabled.
+    pub glob_error: bool,
     pub last_bg_pid: u32,
     pub shell_pid: u32,
     pub opts: HashMap<char, bool>,
@@ -52,6 +58,7 @@ impl ShellVars {
             positional: Vec::new(),
             last_status: 0,
             nounset_error: false,
+            glob_error: false,
             last_bg_pid: 0,
             shell_pid: std::process::id(),
             opts,
@@ -350,7 +357,30 @@ impl ShellVars {
     }
 
     pub fn get_array_elem(&self, name: &str, idx: usize) -> Option<String> {
-        self.arrays.get(name).and_then(|a| a.get(idx).cloned())
+        self.arrays
+            .get(name)
+            .and_then(|a| a.get(idx))
+            .filter(|v| v.as_str() != ARRAY_UNSET)
+            .cloned()
+    }
+
+    pub fn array_values(&self, name: &str) -> Vec<String> {
+        self.arrays
+            .get(name)
+            .map(|a| {
+                a.iter()
+                    .filter(|v| v.as_str() != ARRAY_UNSET)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn array_assigned_len(&self, name: &str) -> usize {
+        self.arrays
+            .get(name)
+            .map(|a| a.iter().filter(|v| v.as_str() != ARRAY_UNSET).count())
+            .unwrap_or(0)
     }
 
     pub fn remove_array_elem(&mut self, name: &str, idx: usize) {
@@ -369,7 +399,7 @@ impl ShellVars {
         let arr = self.arrays.entry(name.to_string()).or_default();
 
         if idx >= arr.len() {
-            arr.resize(idx + 1, String::new());
+            arr.resize(idx + 1, ARRAY_UNSET.to_string());
         }
 
         arr[idx] = val.to_string();
