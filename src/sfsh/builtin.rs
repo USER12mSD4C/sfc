@@ -108,7 +108,7 @@ pub fn run_builtin(
         "test" | "[" => Some(ExecResult::Value(builtin_test(args, vars))),
         "hash" => Some(ExecResult::Value(builtin_hash(args))),
         "enable" => Some(ExecResult::Value(builtin_enable(args))),
-        "type" => Some(ExecResult::Value(builtin_type(args, &*aliases, &*funcs))),
+        "type" => Some(ExecResult::Value(builtin_type(args, vars, &*aliases, &*funcs))),
         "umask" => Some(ExecResult::Value(builtin_umask(args))),
         "trap" => Some(ExecResult::Value(builtin_trap(args, vars))),
         "wait" => Some(ExecResult::Value(builtin_wait(args, vars, jobs))),
@@ -1165,11 +1165,75 @@ fn builtin_mapfile(
     0
 }
 
-const KNOWN_SHOPTS: &[&str] = &[
-    "checkwinsize", "cmdhist", "dotglob", "expand_aliases", "extglob", "failglob",
-    "globstar", "histappend", "huponexit", "interactive_comments", "login_shell",
-    "nocaseglob", "nocasematch", "nullglob", "promptvars", "sourcepath",
+const KNOWN_SHOPTS: &[(&str, bool)] = &[
+    ("array_expand_once", false),
+    ("assoc_expand_once", false),
+    ("autocd", false),
+    ("bash_source_fullpath", false),
+    ("cdable_vars", false),
+    ("cdspell", false),
+    ("checkhash", false),
+    ("checkjobs", false),
+    ("checkwinsize", true),
+    ("cmdhist", true),
+    ("compat31", false),
+    ("compat32", false),
+    ("compat40", false),
+    ("compat41", false),
+    ("compat42", false),
+    ("compat43", false),
+    ("compat44", false),
+    ("complete_fullquote", true),
+    ("direxpand", false),
+    ("dirspell", false),
+    ("dotglob", false),
+    ("execfail", false),
+    ("expand_aliases", false),
+    ("extdebug", false),
+    ("extglob", false),
+    ("extquote", true),
+    ("failglob", false),
+    ("force_fignore", true),
+    ("globasciiranges", true),
+    ("globskipdots", true),
+    ("globstar", false),
+    ("gnu_errfmt", false),
+    ("histappend", false),
+    ("histreedit", false),
+    ("histverify", false),
+    ("hostcomplete", true),
+    ("huponexit", false),
+    ("inherit_errexit", false),
+    ("interactive_comments", true),
+    ("lastpipe", false),
+    ("lithist", false),
+    ("localvar_inherit", false),
+    ("localvar_unset", false),
+    ("login_shell", false),
+    ("mailwarn", false),
+    ("no_empty_cmd_completion", false),
+    ("nocaseglob", false),
+    ("nocasematch", false),
+    ("noexpand_translation", false),
+    ("nullglob", false),
+    ("patsub_replacement", true),
+    ("progcomp", true),
+    ("progcomp_alias", false),
+    ("promptvars", true),
+    ("restricted_shell", false),
+    ("shift_verbose", false),
+    ("sourcepath", true),
+    ("varredir_close", false),
+    ("xpg_echo", false),
 ];
+
+pub(crate) fn shopt_default(name: &str) -> Option<bool> {
+    KNOWN_SHOPTS.iter().find(|(n, _)| *n == name).map(|(_, v)| *v)
+}
+
+fn is_known_shopt(name: &str) -> bool {
+    shopt_default(name).is_some()
+}
 
 fn builtin_shopt(args: &[String], vars: &mut ShellVars) -> i32 {
     let mut set: Option<bool> = None;
@@ -1199,18 +1263,12 @@ fn builtin_shopt(args: &[String], vars: &mut ShellVars) -> i32 {
     }
 
     if names.is_empty() {
-        let mut all: Vec<&str> = KNOWN_SHOPTS.to_vec();
-        all.sort_unstable();
-        all.dedup();
-        for name in all {
+        for (name, _) in KNOWN_SHOPTS {
+            let enabled = vars.shopt(name);
             if print {
-                println!(
-                    "shopt -{} {}",
-                    if vars.shopt(name) { "s" } else { "u" },
-                    name
-                );
+                println!("shopt -{} {}", if enabled { "s" } else { "u" }, name);
             } else {
-                println!("{}\t{}", name, if vars.shopt(name) { "on" } else { "off" });
+                println!("{}\t{}", name, if enabled { "on" } else { "off" });
             }
         }
         return 0;
@@ -1219,7 +1277,26 @@ fn builtin_shopt(args: &[String], vars: &mut ShellVars) -> i32 {
     let mut rc = 0;
     for name in names {
         if let Some(value) = set {
+            if !is_known_shopt(&name) {
+                eprintln!("shopt: {}: invalid shell option name", name);
+                rc = 1;
+                continue;
+            }
             vars.set_shopt(&name, value);
+            continue;
+        }
+        if !is_known_shopt(&name) {
+            if query {
+                rc = 1;
+                continue;
+            }
+            if print {
+                println!("shopt -u {}", name);
+                rc = 1;
+                continue;
+            }
+            eprintln!("shopt: {}: invalid shell option name", name);
+            rc = 1;
             continue;
         }
         let enabled = vars.shopt(&name);
@@ -1862,6 +1939,7 @@ fn test_expr(vars: &ShellVars, args: &[String]) -> i32 {
 
 fn builtin_type(
     args: &[String],
+    vars: &ShellVars,
     aliases: &HashMap<String, String>,
     funcs: &HashMap<String, AstCommand>,
 ) -> i32 {
@@ -1870,13 +1948,14 @@ fn builtin_type(
     let terse = args[1..].iter().any(|a| a == "-t");
     // `-P` forces a PATH search, ignoring shell builtins and functions.
     let path_only = args[1..].iter().any(|a| a == "-P");
+    let show_aliases = vars.shopt("expand_aliases");
 
     for arg in args[1..]
         .iter()
         .filter(|a| !matches!(a.as_str(), "-a" | "-t" | "-P" | "-p") && !a.starts_with('-'))
     {
         let mut found = false;
-        let alias = if path_only { None } else { aliases.get(arg) };
+        let alias = if path_only || !show_aliases { None } else { aliases.get(arg) };
         if let Some(alias) = alias {
             if terse {
                 println!("alias");
@@ -3044,8 +3123,9 @@ fn builtin_printf(args: &[String], vars: &mut ShellVars) -> i32 {
     let fmt_args = &args[idx + 1..];
     let mut arg_idx = 0;
     let mut output = String::new();
+    let mut status = 0;
 
-    loop {
+    'format_loop: loop {
         let start_idx = arg_idx;
         let mut chars = fmt.chars().peekable();
         while let Some(c) = chars.next() {
@@ -3088,7 +3168,12 @@ fn builtin_printf(args: &[String], vars: &mut ShellVars) -> i32 {
                 let mut width_buf = String::new();
                 if chars.peek() == Some(&'*') {
                     chars.next();
-                    width = Some(printf_parse_int(fmt_args.get(arg_idx).map(|s| s.as_str())).max(0) as usize);
+                    let (w, ok) = printf_parse_int(fmt_args.get(arg_idx).map(|s| s.as_str()));
+                    if !ok {
+                        eprintln!("printf: {}: invalid number", fmt_args.get(arg_idx).map(|s| s.as_str()).unwrap_or(""));
+                        status = 1;
+                    }
+                    width = Some(w.max(0) as usize);
                     arg_idx += 1;
                 } else {
                     while let Some(&next) = chars.peek() {
@@ -3111,7 +3196,12 @@ fn builtin_printf(args: &[String], vars: &mut ShellVars) -> i32 {
                     chars.next();
                     if chars.peek() == Some(&'*') {
                         chars.next();
-                        precision = Some(printf_parse_int(fmt_args.get(arg_idx).map(|s| s.as_str())).max(0) as usize);
+                        let (p, ok) = printf_parse_int(fmt_args.get(arg_idx).map(|s| s.as_str()));
+                        if !ok {
+                            eprintln!("printf: {}: invalid number", fmt_args.get(arg_idx).map(|s| s.as_str()).unwrap_or(""));
+                            status = 1;
+                        }
+                        precision = Some(p.max(0) as usize);
                         arg_idx += 1;
                     } else {
                         let mut prec_buf = String::new();
@@ -3144,10 +3234,15 @@ fn builtin_printf(args: &[String], vars: &mut ShellVars) -> i32 {
                             output.push_str(&timefmt);
                             continue;
                         }
-                        let mut epoch = fmt_args
-                            .get(arg_idx)
-                            .map(|s| printf_parse_int(Some(s)))
-                            .unwrap_or_else(|| unsafe { libc::time(std::ptr::null_mut()) } as i64);
+                        let arg = fmt_args.get(arg_idx).map(|s| s.as_str());
+                        let (mut epoch, ok) = match arg {
+                            Some(s) => printf_parse_int(Some(s)),
+                            None => (unsafe { libc::time(std::ptr::null_mut()) } as i64, true),
+                        };
+                        if arg.is_some() && !ok {
+                            eprintln!("printf: {}: invalid number", arg.unwrap_or(""));
+                            status = 1;
+                        }
                         if epoch == -1 {
                             epoch = unsafe { libc::time(std::ptr::null_mut()) } as i64;
                         }
@@ -3163,32 +3258,62 @@ fn builtin_printf(args: &[String], vars: &mut ShellVars) -> i32 {
                         arg_idx += 1;
                     }
                     Some('d') | Some('i') => {
-                        let val = printf_parse_int(fmt_args.get(arg_idx).map(|s| s.as_str()));
+                        let arg = fmt_args.get(arg_idx).map(|s| s.as_str());
+                        let (val, ok) = printf_parse_int(arg);
+                        if arg.is_some() && !ok {
+                            eprintln!("printf: {}: invalid number", arg.unwrap_or(""));
+                            status = 1;
+                        }
                         output.push_str(&format_printf_int(val, 10, false, &flags, width, precision));
                         arg_idx += 1;
                     }
                     Some('u') => {
-                        let val = printf_parse_int(fmt_args.get(arg_idx).map(|s| s.as_str())) as u64;
-                        output.push_str(&format_printf_uint(val, 10, false, &flags, width, precision));
+                        let arg = fmt_args.get(arg_idx).map(|s| s.as_str());
+                        let (val, ok) = printf_parse_int(arg);
+                        if arg.is_some() && !ok {
+                            eprintln!("printf: {}: invalid number", arg.unwrap_or(""));
+                            status = 1;
+                        }
+                        output.push_str(&format_printf_uint(val as u64, 10, false, &flags, width, precision));
                         arg_idx += 1;
                     }
                     Some('x') => {
-                        let val = printf_parse_int(fmt_args.get(arg_idx).map(|s| s.as_str())) as u64;
-                        output.push_str(&format_printf_uint(val, 16, false, &flags, width, precision));
+                        let arg = fmt_args.get(arg_idx).map(|s| s.as_str());
+                        let (val, ok) = printf_parse_int(arg);
+                        if arg.is_some() && !ok {
+                            eprintln!("printf: {}: invalid number", arg.unwrap_or(""));
+                            status = 1;
+                        }
+                        output.push_str(&format_printf_uint(val as u64, 16, false, &flags, width, precision));
                         arg_idx += 1;
                     }
                     Some('X') => {
-                        let val = printf_parse_int(fmt_args.get(arg_idx).map(|s| s.as_str())) as u64;
-                        output.push_str(&format_printf_uint(val, 16, true, &flags, width, precision));
+                        let arg = fmt_args.get(arg_idx).map(|s| s.as_str());
+                        let (val, ok) = printf_parse_int(arg);
+                        if arg.is_some() && !ok {
+                            eprintln!("printf: {}: invalid number", arg.unwrap_or(""));
+                            status = 1;
+                        }
+                        output.push_str(&format_printf_uint(val as u64, 16, true, &flags, width, precision));
                         arg_idx += 1;
                     }
                     Some('o') => {
-                        let val = printf_parse_int(fmt_args.get(arg_idx).map(|s| s.as_str())) as u64;
-                        output.push_str(&format_printf_uint(val, 8, false, &flags, width, precision));
+                        let arg = fmt_args.get(arg_idx).map(|s| s.as_str());
+                        let (val, ok) = printf_parse_int(arg);
+                        if arg.is_some() && !ok {
+                            eprintln!("printf: {}: invalid number", arg.unwrap_or(""));
+                            status = 1;
+                        }
+                        output.push_str(&format_printf_uint(val as u64, 8, false, &flags, width, precision));
                         arg_idx += 1;
                     }
                     Some('f') | Some('F') => {
-                        let val = printf_parse_float(fmt_args.get(arg_idx).map(|s| s.as_str()));
+                        let arg = fmt_args.get(arg_idx).map(|s| s.as_str());
+                        let (val, ok) = printf_parse_float(arg);
+                        if arg.is_some() && !ok {
+                            eprintln!("printf: {}: invalid number", arg.unwrap_or(""));
+                            status = 1;
+                        }
                         output.push_str(&format_printf_float(val, &flags, width, precision));
                         arg_idx += 1;
                     }
@@ -3200,9 +3325,12 @@ fn builtin_printf(args: &[String], vars: &mut ShellVars) -> i32 {
                     }
                     Some('b') => {
                         let val = fmt_args.get(arg_idx).map(|s| s.as_str()).unwrap_or("");
-                        let decoded = printf_interpret_escapes(val);
+                        let (decoded, stop) = printf_interpret_escapes_with_stop(val);
                         output.push_str(&format_printf_string(&decoded, &flags, width, precision));
                         arg_idx += 1;
+                        if stop {
+                            break 'format_loop;
+                        }
                     }
                     Some('q') => {
                         let val = fmt_args.get(arg_idx).map(|s| s.as_str()).unwrap_or("");
@@ -3226,6 +3354,9 @@ fn builtin_printf(args: &[String], vars: &mut ShellVars) -> i32 {
                     Some('\\') => output.push('\\'),
                     Some('a') => output.push('\x07'),
                     Some('b') => output.push('\x08'),
+                    Some('c') => {
+                        break 'format_loop;
+                    }
                     Some('f') => output.push('\x0c'),
                     Some('v') => output.push('\x0b'),
                     Some('0') => {
@@ -3320,7 +3451,7 @@ fn builtin_printf(args: &[String], vars: &mut ShellVars) -> i32 {
         print!("{}", output);
         let _ = std::io::Write::flush(&mut std::io::stdout());
     }
-    0
+    status
 }
 
 #[derive(Default, Clone, Copy)]
@@ -3332,16 +3463,16 @@ struct PrintfFlags {
     zero: bool,
 }
 
-fn printf_parse_int(arg: Option<&str>) -> i64 {
-    let Some(s) = arg else { return 0 };
+fn printf_parse_int(arg: Option<&str>) -> (i64, bool) {
+    let Some(s) = arg else { return (0, true) };
     let s = s.trim();
     if s.is_empty() {
-        return 0;
+        return (0, true);
     }
     // Bash printf numeric arguments: allow leading +/-, 0x/0X hex, 0NNN octal, decimal.
     // Also accepts character constants like 'a or "a in bash; handle common case.
     if let Some(rest) = s.strip_prefix('"').or_else(|| s.strip_prefix('\'')) {
-        return rest.chars().next().map(|c| c as i64).unwrap_or(0);
+        return (rest.chars().next().map(|c| c as i64).unwrap_or(0), true);
     }
     let (sign, body) = if let Some(r) = s.strip_prefix('-') {
         (-1i64, r)
@@ -3350,36 +3481,49 @@ fn printf_parse_int(arg: Option<&str>) -> i64 {
     } else {
         (1i64, s)
     };
-    let mag = if let Some(hex) = body.strip_prefix("0x").or_else(|| body.strip_prefix("0X")) {
-        u64::from_str_radix(hex, 16).unwrap_or(0)
+    let (mag, ok) = if let Some(hex) = body.strip_prefix("0x").or_else(|| body.strip_prefix("0X")) {
+        match u64::from_str_radix(hex, 16) {
+            Ok(v) => (v, true),
+            Err(_) => (0, false),
+        }
     } else if body.len() > 1 && body.starts_with('0') {
         // octal
-        u64::from_str_radix(&body[1..], 8).unwrap_or_else(|_| body.parse::<u64>().unwrap_or(0))
+        match u64::from_str_radix(&body[1..], 8) {
+            Ok(v) => (v, true),
+            Err(_) => match body.parse::<u64>() {
+                Ok(v) => (v, true),
+                Err(_) => (0, false),
+            },
+        }
     } else {
-        body.parse::<u64>().unwrap_or(0)
+        match body.parse::<u64>() {
+            Ok(v) => (v, true),
+            Err(_) => (0, false),
+        }
     };
-    (mag as i64).wrapping_mul(sign)
+    ((mag as i64).wrapping_mul(sign), ok)
 }
 
-fn printf_parse_float(arg: Option<&str>) -> f64 {
-    let Some(s) = arg else { return 0.0 };
+fn printf_parse_float(arg: Option<&str>) -> (f64, bool) {
+    let Some(s) = arg else { return (0.0, true) };
     let s = s.trim();
     if s.is_empty() {
-        return 0.0;
+        return (0.0, true);
     }
     if let Some(rest) = s.strip_prefix('"').or_else(|| s.strip_prefix('\'')) {
-        return rest.chars().next().map(|c| c as u32 as f64).unwrap_or(0.0);
+        return (rest.chars().next().map(|c| c as u32 as f64).unwrap_or(0.0), true);
     }
-    // Allow hex/octal int forms in float context too? bash does via arithmetic evaluation rules in some cases;
-    // keep simple: try float parse, then int parse.
     if let Ok(f) = s.parse::<f64>() {
-        return f;
+        return (f, true);
     }
-    printf_parse_int(Some(s)) as f64
+    let (i, ok) = printf_parse_int(Some(s));
+    (i as f64, ok)
 }
 
 /// Interpret the backslash escapes accepted by printf's %b conversion.
-pub(crate) fn printf_interpret_escapes(s: &str) -> String {
+/// Returns (decoded, stopped) where `stopped` is true if `\c` was encountered,
+/// in which case output should cease immediately.
+pub(crate) fn printf_interpret_escapes_with_stop(s: &str) -> (String, bool) {
     let mut out = String::new();
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
@@ -3394,6 +3538,7 @@ pub(crate) fn printf_interpret_escapes(s: &str) -> String {
             Some('\\') => out.push('\\'),
             Some('a') => out.push('\x07'),
             Some('b') => out.push('\x08'),
+            Some('c') => return (out, true),
             Some('f') => out.push('\x0c'),
             Some('v') => out.push('\x0b'),
             Some(d @ '0'..='7') => {
@@ -3436,7 +3581,12 @@ pub(crate) fn printf_interpret_escapes(s: &str) -> String {
             None => out.push('\\'),
         }
     }
-    out
+    (out, false)
+}
+
+/// Interpret the backslash escapes accepted by printf's %b conversion.
+pub(crate) fn printf_interpret_escapes(s: &str) -> String {
+    printf_interpret_escapes_with_stop(s).0
 }
 
 /// Interpret the ANSI-C escapes used by `${parameter@P}`, in the same way as
@@ -3908,18 +4058,16 @@ fn builtin_readonly(
 }
 
 fn builtin_names() -> Vec<&'static str> {
-    const EXTRA: &[&str] = &[
-        "alias", "bg", "bind", "break", "builtin", "cd", "caller", "command", "compgen",
-        "complete", "continue", "declare", "dirs", "disown", "echo", "enable", "eval",
-        "exec", "exit", "export", "false", "fg", "getopts", "hash", "help", "jobs", "kill",
-        "let", "local", "popd", "printf", "pushd", "pwd", "read", "readonly", "return",
-        "set", "shift", "shopt", "source", "test", "times", "trap", "true", "type",
-        "typeset", "ulimit", "umask", "unalias", "unset", "wait",
+    const NAMES: &[&str] = &[
+        ".", ":", "[", "alias", "bg", "bind", "break", "builtin", "caller", "cd", "command",
+        "compgen", "complete", "compopt", "continue", "declare", "dirs", "disown", "echo",
+        "enable", "eval", "exec", "exit", "export", "false", "fc", "fg", "getopts", "hash",
+        "help", "history", "jobs", "kill", "let", "local", "logout", "mapfile", "popd",
+        "printf", "pushd", "pwd", "read", "readarray", "readonly", "return", "set", "shift",
+        "shopt", "source", "suspend", "test", "times", "trap", "true", "type", "typeset",
+        "ulimit", "umask", "unalias", "unset", "wait",
     ];
-    let mut names: Vec<&'static str> = EXTRA.to_vec();
-    names.sort_unstable();
-    names.dedup();
-    names
+    NAMES.to_vec()
 }
 
 fn builtin_enable(args: &[String]) -> i32 {
@@ -4025,9 +4173,15 @@ fn builtin_hash(args: &[String]) -> i32 {
     }
     if listing {
         let table = hash_table().lock().unwrap();
+        if table.is_empty() {
+            println!("hash: hash table empty");
+            return rc;
+        }
         println!("hits\tcommand");
-        for (path, hits) in table.values() {
-            println!("{:>4}\t{}", hits, path);
+        let mut entries: Vec<_> = table.iter().collect();
+        entries.sort_by(|a, b| a.0.cmp(b.0));
+        for (_, (path, hits)) in entries {
+            println!("{}\t{}", hits, path);
         }
     }
     rc

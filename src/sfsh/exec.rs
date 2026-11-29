@@ -715,6 +715,12 @@ pub fn execute_command(
             ExecResult::Value(last)
         }
         AstCommand::CFor(init, cond, step, body) => {
+            // Like `while`, the loop's status is the status of the last body
+            // command, or zero if no body command ran (including when the
+            // loop exits via `break`/`continue`). The arithmetic header
+            // expressions only control iteration; their values are not the
+            // loop's exit status.
+            let mut last = 0;
             if let Some(expr) = init {
                 let _ = crate::sfsh::expand::eval_arith(expr, vars);
             }
@@ -732,13 +738,25 @@ pub fn execute_command(
                 }
                 let mut continue_loop = false;
                 match execute_command(body, vars, aliases, funcs, jobs, shell_pgid, false, None) {
-                    ExecResult::Break(n) if n <= 1 => break,
+                    // `break` and `continue` are successful commands: when
+                    // they end an iteration, the loop's status is zero even
+                    // if earlier body commands in this iteration failed.
+                    ExecResult::Break(n) if n <= 1 => {
+                        last = 0;
+                        break;
+                    }
                     ExecResult::Break(n) => return ExecResult::Break(n - 1),
-                    ExecResult::Continue(n) if n <= 1 => continue_loop = true,
+                    ExecResult::Continue(n) if n <= 1 => {
+                        last = 0;
+                        continue_loop = true;
+                    }
                     ExecResult::Continue(n) => return ExecResult::Continue(n - 1),
                     ExecResult::Return(v) => return ExecResult::Return(v),
                     ExecResult::Exit(v) => return ExecResult::Exit(v),
-                    ExecResult::Value(v) => vars.last_status = v,
+                    ExecResult::Value(v) => {
+                        last = v;
+                        vars.last_status = v;
+                    }
                 }
                 if let Some(expr) = step {
                     let _ = crate::sfsh::expand::eval_arith(expr, vars);
@@ -747,7 +765,8 @@ pub fn execute_command(
                     continue;
                 }
             }
-            ExecResult::Value(vars.last_status)
+            vars.last_status = last;
+            ExecResult::Value(last)
         }
         AstCommand::Coproc(name, body) => {
             let command = coproc_command_text(body, vars);

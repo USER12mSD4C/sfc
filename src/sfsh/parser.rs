@@ -418,10 +418,20 @@ impl Parser {
                 self.expect("do");
                 let body = self.parse_list();
                 self.expect("done");
+                // An omitted arithmetic-for clause (e.g. `for ((i=0;;i++))`)
+                // must stay omitted: an empty condition means "loop forever",
+                // not the arithmetic value 0.
+                let part = |idx: usize| {
+                    parts
+                        .get(idx)
+                        .map(|s| s.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .map(str::to_owned)
+                };
                 return Command::CFor(
-                    parts.first().cloned(),
-                    parts.get(1).cloned(),
-                    parts.get(2).cloned(),
+                    part(0),
+                    part(1),
+                    part(2),
                     Box::new(body),
                 );
             }
