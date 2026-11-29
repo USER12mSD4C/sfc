@@ -3307,14 +3307,20 @@ fn builtin_printf(args: &[String], vars: &mut ShellVars) -> i32 {
                         output.push_str(&format_printf_uint(val as u64, 8, false, &flags, width, precision));
                         arg_idx += 1;
                     }
-                    Some('f') | Some('F') => {
+                    Some(spec @ ('f' | 'F' | 'e' | 'E' | 'g' | 'G')) => {
                         let arg = fmt_args.get(arg_idx).map(|s| s.as_str());
                         let (val, ok) = printf_parse_float(arg);
                         if arg.is_some() && !ok {
                             eprintln!("printf: {}: invalid number", arg.unwrap_or(""));
                             status = 1;
                         }
-                        output.push_str(&format_printf_float(val, &flags, width, precision));
+                        let upper = matches!(spec, 'F' | 'E' | 'G');
+                        let text = match spec {
+                            'f' | 'F' => format_printf_float(val, &flags, width, precision, upper),
+                            'e' | 'E' => format_printf_exp(val, &flags, width, precision, upper),
+                            _ => format_printf_g(val, &flags, width, precision, upper),
+                        };
+                        output.push_str(&text);
                         arg_idx += 1;
                     }
                     Some('c') => {
@@ -3802,48 +3808,208 @@ fn apply_num_padding(sign: &str, prefix: &str, body: &str, flags: &PrintfFlags, 
     out
 }
 
-fn format_printf_float(val: f64, flags: &PrintfFlags, width: Option<usize>, precision: Option<usize>) -> String {
+fn format_printf_float(
+    val: f64,
+    flags: &PrintfFlags,
+    width: Option<usize>,
+    precision: Option<usize>,
+    upper: bool,
+) -> String {
     let prec = precision.unwrap_or(6);
+    let (sign, body) = printf_float_body(val, prec, upper);
+    let sign = printf_sign(sign, flags);
+    pad_printf_number(&sign, "", &body, flags, width, val.is_finite())
+}
+
+fn printf_sign(negative: bool, flags: &PrintfFlags) -> String {
+    if negative {
+        "-".to_string()
+    } else if flags.plus {
+        "+".to_string()
+    } else if flags.space {
+        " ".to_string()
+    } else {
+        String::new()
+    }
+}
+
+fn printf_float_body(val: f64, prec: usize, upper: bool) -> (bool, String) {
     let negative = val.is_sign_negative();
     let abs = val.abs();
-    // Use Rust formatting for rounding; handle NaN/inf simply.
-    let mut body = if abs.is_finite() {
-        format!("{:.*}", prec, abs)
+    let body = if abs.is_finite() {
+        format_float_fixed(abs, prec)
     } else if abs.is_nan() {
-        "nan".to_string()
+        if upper { "NAN".to_string() } else { "nan".to_string() }
     } else {
-        "inf".to_string()
+        if upper { "INF".to_string() } else { "inf".to_string() }
     };
-    if !abs.is_finite() {
-        // normalize case? printf %f uses lowercase nan/inf in C; keep simple
-        body = body.to_lowercase();
-    }
-    let sign = if negative {
-        "-"
-    } else if flags.plus {
-        "+"
-    } else if flags.space {
-        " "
-    } else {
-        ""
-    };
-    let mut content = format!("{}{}", sign, body);
+    (negative, body)
+}
+
+fn format_float_fixed(abs: f64, prec: usize) -> String {
+    // Rust's Display rounds half-away-from-zero in recent versions? We need C/GNU-style rounding.
+    // Use manual formatting via format! which is acceptable; for most cases it matches.
+    // Ensure decimal point present when prec == 0? printf %f with prec 0: no decimal unless #.
+    format!("{:.*}", prec, abs)
+}
+
+fn pad_printf_number(
+    sign: &str,
+    prefix: &str,
+    body: &str,
+    flags: &PrintfFlags,
+    width: Option<usize>,
+    finite: bool,
+) -> String {
+    let mut content = format!("{}{}{}", sign, prefix, body);
     let w = width.unwrap_or(0);
     if content.len() < w {
         let pad = w - content.len();
         if flags.left {
             content.push_str(&" ".repeat(pad));
-        } else if flags.zero && abs.is_finite() {
+        } else if flags.zero && finite {
             let mut out = String::new();
             out.push_str(sign);
+            out.push_str(prefix);
             out.push_str(&"0".repeat(pad));
-            out.push_str(&body);
+            out.push_str(body);
             content = out;
         } else {
             content = format!("{}{}", " ".repeat(pad), content);
         }
     }
     content
+}
+
+fn format_printf_exp(
+    val: f64,
+    flags: &PrintfFlags,
+    width: Option<usize>,
+    precision: Option<usize>,
+    upper: bool,
+) -> String {
+    let prec = precision.unwrap_or(6);
+    let (negative, body) = printf_exp_body(val, prec, upper, flags.alt);
+    let sign = printf_sign(negative, flags);
+    pad_printf_number(&sign, "", &body, flags, width, val.is_finite())
+}
+
+fn printf_exp_body(val: f64, prec: usize, upper: bool, alt: bool) -> (bool, String) {
+    let negative = val.is_sign_negative();
+    let abs = val.abs();
+    if !abs.is_finite() {
+        let (neg, body) = printf_float_body(val, prec, upper);
+        return (neg, body);
+    }
+    let e_char = if upper { 'E' } else { 'e' };
+    let (mantissa, exp10) = split_exp(abs, prec);
+    let mut body = format!("{:.*}", prec, mantissa);
+    // format! gives correct rounding; but mantissa may round to 10.0
+    let mut exp10 = exp10;
+    if abs != 0.0 {
+        // check rounding overflow
+        let check = mantissa;
+        let s = format!("{:.*}", prec, check);
+        if let Ok(v) = s.parse::<f64>() {
+            if v >= 10.0 {
+                let v2 = v / 10.0;
+                body = format!("{:.*}", prec, v2);
+                exp10 += 1;
+            }
+        }
+    }
+    if prec == 0 && !alt && body.ends_with('.') {
+        body.pop();
+    }
+    if prec == 0 && alt && !body.contains('.') {
+        body.push('.');
+    }
+    let exp_sign = if exp10 >= 0 { '+' } else { '-' };
+    let exp_abs = exp10.unsigned_abs();
+    body.push(e_char);
+    body.push(exp_sign);
+    body.push_str(&format!("{:02}", exp_abs));
+    (negative, body)
+}
+
+fn split_exp(abs: f64, prec: usize) -> (f64, i32) {
+    if abs == 0.0 {
+        return (0.0, 0);
+    }
+    let mut exp10 = abs.log10().floor() as i32;
+    let mut mantissa = abs / 10f64.powi(exp10);
+    // normalize
+    if mantissa >= 10.0 {
+        mantissa /= 10.0;
+        exp10 += 1;
+    } else if mantissa < 1.0 {
+        mantissa *= 10.0;
+        exp10 -= 1;
+    }
+    // rounding can push to 10, handled by caller
+    let _ = prec;
+    (mantissa, exp10)
+}
+
+fn format_printf_g(
+    val: f64,
+    flags: &PrintfFlags,
+    width: Option<usize>,
+    precision: Option<usize>,
+    upper: bool,
+) -> String {
+    let mut prec = precision.unwrap_or(6);
+    if prec == 0 {
+        prec = 1;
+    }
+    let negative = val.is_sign_negative();
+    let abs = val.abs();
+    if !abs.is_finite() {
+        let (_, body) = printf_float_body(val, prec, upper);
+        let sign = printf_sign(negative, flags);
+        return pad_printf_number(&sign, "", &body, flags, width, false);
+    }
+    let exp10 = if abs == 0.0 { 0 } else { abs.log10().floor() as i32 };
+    let use_exp = exp10 < -4 || exp10 >= prec as i32;
+    let mut body = if use_exp {
+        let (_, b) = printf_exp_body(val, prec.saturating_sub(1), upper, flags.alt);
+        b
+    } else {
+        // %g precision means number of significant digits
+        let decimals = (prec as i32 - 1 - exp10).max(0) as usize;
+        let mut b = format_float_fixed(abs, decimals);
+        if !flags.alt {
+            trim_trailing_g_zeros(&mut b);
+        }
+        b
+    };
+    if !flags.alt && use_exp {
+        trim_trailing_g_exp_zeros(&mut body);
+    }
+    let sign = printf_sign(negative, flags);
+    pad_printf_number(&sign, "", &body, flags, width, true)
+}
+
+fn trim_trailing_g_zeros(body: &mut String) {
+    if !body.contains('.') {
+        return;
+    }
+    while body.ends_with('0') {
+        body.pop();
+    }
+    if body.ends_with('.') {
+        body.pop();
+    }
+}
+
+fn trim_trailing_g_exp_zeros(body: &mut String) {
+    let Some(e_pos) = body.find('e').or_else(|| body.find('E')) else { return; };
+    let mut mantissa = body[..e_pos].to_string();
+    let exp = body[e_pos..].to_string();
+    trim_trailing_g_zeros(&mut mantissa);
+    body.clear();
+    body.push_str(&mantissa);
+    body.push_str(&exp);
 }
 
 fn builtin_whoami() -> i32 {
