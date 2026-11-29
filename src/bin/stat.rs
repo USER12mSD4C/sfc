@@ -375,6 +375,12 @@ fn take_value(attached: &str, args: &[OsString], i: &mut usize) -> Option<String
 }
 
 fn main() -> io::Result<()> {
+    // Rust ignores SIGPIPE at startup; restore the default handler so a
+    // downstream `head` terminates us with SIGPIPE like GNU coreutils.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
+
     let args: Vec<OsString> = env::args_os().collect();
 
     let mut format: Option<(String, bool, bool)> = None;
