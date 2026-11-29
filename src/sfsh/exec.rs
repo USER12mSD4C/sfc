@@ -305,7 +305,7 @@ fn save_fds(redirs: &[Redirect]) -> Vec<SavedFd> {
     for redir in redirs {
         let mut to_save: Vec<RawFd> = Vec::new();
         match redir {
-            Redirect::HereString(_) => to_save.push(0),
+            Redirect::HereString(fd, _) => to_save.push(fd.unwrap_or(0) as RawFd),
             Redirect::OutErr(_) | Redirect::OutErrAppend(_) => {
                 to_save.push(1);
                 to_save.push(2);
@@ -2319,7 +2319,7 @@ fn apply_redirects(
                     }
                 }
             }
-            Redirect::HereString(word) => {
+            Redirect::HereString(fd, word) => {
                 let mut content = expand_word(word, vars, aliases, funcs).join(" ");
                 content.push('\n');
                 let name = CString::new("sfsh_herestring").unwrap();
@@ -2353,7 +2353,8 @@ fn apply_redirects(
                 unsafe {
                     libc::lseek(raw, 0, libc::SEEK_SET);
                 }
-                if !dup_fd(raw, 0) {
+                let target = fd.unwrap_or(0) as RawFd;
+                if !dup_fd(raw, target) {
                     return false;
                 }
             }
