@@ -253,9 +253,8 @@ fn indirect_value(name: &str, vars: &ShellVars) -> String {
         if let Some(value) = map.get("0") {
             return value.clone();
         }
-        let mut keys: Vec<&String> = map.keys().collect();
-        keys.sort();
-        return keys.first().and_then(|k| map.get(*k)).cloned().unwrap_or_default();
+        let keys = ShellVars::assoc_keys_ordered(map);
+        return keys.first().and_then(|k| map.get(k)).cloned().unwrap_or_default();
     }
     String::new()
 }
@@ -291,11 +290,10 @@ fn attribute_flags(name: &str, vars: &ShellVars, container: Option<char>) -> Str
 fn array_assignment_repr(base: &str, vars: &ShellVars) -> String {
     if let Some(map) = vars.get_assoc(base) {
         let attrs = attribute_flags(base, vars, Some('A'));
-        let mut keys: Vec<&String> = map.keys().collect();
-        keys.sort();
+        let keys = ShellVars::assoc_keys_ordered(map);
         let parts: Vec<String> = keys
             .iter()
-            .map(|k| format!("[{}]={}", k, double_quote_value(&map[*k])))
+            .map(|k| format!("[{}]={}", k, double_quote_value(&map[k])))
             .collect();
         if parts.is_empty() {
             format!("declare -{} {}", attrs, base)
@@ -437,9 +435,7 @@ fn array_indices(base: &str, vars: &ShellVars) -> Vec<String> {
         return (0..len).map(|i| i.to_string()).collect();
     }
     if let Some(map) = vars.get_assoc(base) {
-        let mut keys: Vec<String> = map.keys().cloned().collect();
-        keys.sort();
-        keys
+        ShellVars::assoc_keys_ordered(map)
     } else {
         vars.get_array(base)
             .map(|a| {
