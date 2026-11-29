@@ -1,4 +1,5 @@
 use sfc::regex::{char_ranges_to_bytes, Mode, Regex};
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 use std::fs;
@@ -404,6 +405,42 @@ enum Expr {
     In(Box<Expr>, String),
     IncDec(Box<Expr>, bool, i32),
     Getline(Option<Box<Expr>>, Option<Box<Expr>>, bool), // (var, file/cmd, from_pipe)
+}
+
+/// Ordering requested by `asort`, `asorti`, or `PROCINFO["sorted_in"]`.
+/// One factory and one comparator serve all three call sites.
+#[derive(Clone, Debug)]
+enum SortSpec {
+    /// No explicit ordering (GNU uses hash order; we retain lexical keys).
+    KeysLexical,
+    ValuesNumeric { descending: bool },
+    ValuesString { descending: bool },
+    ValuesByType { descending: bool },
+    KeysNumeric { descending: bool },
+    KeysString { descending: bool },
+    /// User function called as cmp(i1, v1, i2, v2).
+    Function(String),
+}
+
+fn numeric_like(v: &Val) -> bool {
+    match v {
+        Val::Num(_) => true,
+        Val::Str(s) => {
+            let t = s.trim();
+            !t.is_empty() && t.parse::<f64>().is_ok()
+        }
+    }
+}
+
+fn val_expr(v: &Val) -> Expr {
+    match v {
+        Val::Num(n) => Expr::Num(*n),
+        Val::Str(s) => Expr::Str(s.clone()),
+    }
+}
+
+fn type_rank(v: &Val) -> u8 {
+    if numeric_like(v) { 0 } else { 1 }
 }
 
 #[derive(Clone, Debug)]
@@ -1719,24 +1756,25 @@ impl Interp {
         }
     }
 
-    fn compare(&self, a: &Val, b: &Val, f: impl Fn(std::cmp::Ordering) -> bool) -> bool {
-        use std::cmp::Ordering;
-        let ord = match (a, b) {
+    /// Self-written value ordering shared with the array sort comparators.
+    /// Numeric values and numeric strings compare numerically when mixed;
+    /// two ordinary strings compare bytewise (LC_ALL=C).
+    fn value_ordering(&self, a: &Val, b: &Val) -> Ordering {
+        match (a, b) {
             (Val::Num(x), Val::Num(y)) => x.partial_cmp(y).unwrap_or(Ordering::Equal),
             (Val::Str(x), Val::Str(y)) => x.cmp(y),
             _ => {
-                let a_is_num_str = matches!(a, Val::Str(_)) && !a.text().trim().is_empty() && a.text().trim().parse::<f64>().is_ok();
-                let b_is_num_str = matches!(b, Val::Str(_)) && !b.text().trim().is_empty() && b.text().trim().parse::<f64>().is_ok();
-                let a_num = matches!(a, Val::Num(_)) || a_is_num_str;
-                let b_num = matches!(b, Val::Num(_)) || b_is_num_str;
-                if a_num && b_num {
+                if numeric_like(a) && numeric_like(b) {
                     a.num().partial_cmp(&b.num()).unwrap_or(Ordering::Equal)
                 } else {
                     self.val_to_str(a).cmp(&self.val_to_str(b))
                 }
             }
-        };
-        f(ord)
+        }
+    }
+
+    fn compare(&self, a: &Val, b: &Val, f: impl Fn(Ordering) -> bool) -> bool {
+        f(self.value_ordering(a, b))
     }
 
     fn compare_eq(&self, a: &Val, b: &Val) -> bool {
@@ -1754,6 +1792,115 @@ impl Interp {
                     self.val_to_str(a) == self.val_to_str(b)
                 }
             }
+        }
+    }
+
+    /// Parse a GNU sorting order name; a user function name is resolved by
+    /// `entry_cmp` through the ordinary call path. Unknown names keep the
+    /// caller's default.
+    fn parse_sort_spec(&self, how: Option<&str>, default: SortSpec) -> SortSpec {
+        let Some(how) = how else { return default };
+        let descending = how.ends_with("_desc");
+        match how {
+            "@val_num_asc" | "@val_num_desc" => SortSpec::ValuesNumeric { descending },
+            "@val_str_asc" | "@val_str_desc" => SortSpec::ValuesString { descending },
+            "@val_type_asc" | "@val_type_desc" => SortSpec::ValuesByType { descending },
+            "@ind_num_asc" | "@ind_num_desc" => SortSpec::KeysNumeric { descending },
+            "@ind_str_asc" | "@ind_str_desc" => SortSpec::KeysString { descending },
+            name if self.funcs.contains_key(name) => SortSpec::Function(name.to_string()),
+            _ => default,
+        }
+    }
+
+    /// GNU sorts `asort` numerically when every value is numeric or a numeric
+    /// string; otherwise it sorts values as strings.
+    fn default_asort_spec(&self, entries: &[(String, Val)]) -> SortSpec {
+        if entries.iter().all(|(_, v)| numeric_like(v)) {
+            SortSpec::ValuesNumeric { descending: false }
+        } else {
+            SortSpec::ValuesString { descending: false }
+        }
+    }
+
+    fn sorted_in_spec(&self) -> SortSpec {
+        let value = match self.vars.get("PROCINFO") {
+            Some(Cell::Array(a)) => a.get("sorted_in").cloned(),
+            _ => None,
+        };
+        let text = value.map(|v| self.val_to_str(&v));
+        self.parse_sort_spec(text.as_deref(), SortSpec::KeysLexical)
+    }
+
+    fn entry_cmp(
+        &mut self,
+        spec: &SortSpec,
+        a: &(String, Val),
+        b: &(String, Val),
+    ) -> Result<Ordering, String> {
+        let ordinal = match spec {
+            SortSpec::KeysLexical | SortSpec::KeysString { descending: false } => a.0.cmp(&b.0),
+            SortSpec::KeysString { descending: true } => b.0.cmp(&a.0),
+            SortSpec::KeysNumeric { descending } => {
+                let an = a.0.trim().parse::<f64>().unwrap_or(0.0);
+                let bn = b.0.trim().parse::<f64>().unwrap_or(0.0);
+                let ord = an.partial_cmp(&bn).unwrap_or(Ordering::Equal);
+                if *descending { ord.reverse() } else { ord }
+            }
+            SortSpec::ValuesNumeric { descending } => {
+                let ord = a.1.num().partial_cmp(&b.1.num()).unwrap_or(Ordering::Equal);
+                if *descending { ord.reverse() } else { ord }
+            }
+            SortSpec::ValuesString { descending } => {
+                let ord = self.val_to_str(&a.1).cmp(&self.val_to_str(&b.1));
+                if *descending { ord.reverse() } else { ord }
+            }
+            SortSpec::ValuesByType { descending } => {
+                let ord = type_rank(&a.1)
+                    .cmp(&type_rank(&b.1))
+                    .then_with(|| self.value_ordering(&a.1, &b.1));
+                if *descending { ord.reverse() } else { ord }
+            }
+            SortSpec::Function(name) => {
+                // GNU calls comparator functions with four arguments:
+                // index/value of the left entry, then index/value of the right.
+                let args = vec![
+                    Expr::Str(a.0.clone()),
+                    val_expr(&a.1),
+                    Expr::Str(b.0.clone()),
+                    val_expr(&b.1),
+                ];
+                let result = self.call(name, &args)?;
+                let n = result.num();
+                if n < 0.0 {
+                    Ordering::Less
+                } else if n > 0.0 {
+                    Ordering::Greater
+                } else {
+                    Ordering::Equal
+                }
+            }
+        };
+        Ok(ordinal)
+    }
+
+    fn sort_entries(
+        &mut self,
+        entries: &mut [(String, Val)],
+        spec: &SortSpec,
+    ) -> Result<(), String> {
+        let mut error: Option<String> = None;
+        entries.sort_by(|a, b| match self.entry_cmp(spec, a, b) {
+            Ok(order) => order,
+            Err(e) => {
+                if error.is_none() {
+                    error = Some(e);
+                }
+                Ordering::Equal
+            }
+        });
+        match error {
+            Some(e) => Err(e),
+            None => Ok(()),
         }
     }
 
@@ -1841,26 +1988,47 @@ impl Interp {
         Ok(match name {
             "asort" => {
                 // asort(src[, dest[, how]]) - sort values, replace indices with 1..n
-                let src = match args.first() { Some(Expr::Var(n))=>n.clone(), Some(e)=>self.eval(e)?.text(), None=>String::new() };
-                let dest = match args.get(1) { Some(Expr::Var(n))=>Some(n.clone()), Some(e)=>{ let t=self.eval(e)?.text(); if t.is_empty(){None}else{Some(t)} }, None=>None };
-                let (vals, _keys) = match self.vars.get(&src) {
-                    Some(Cell::Array(a)) => { let mut items: Vec<(String,Val)> = a.iter().map(|(k,v)|(k.clone(),v.clone())).collect(); items.sort_by(|x,y| self.val_to_str(&x.1).cmp(&self.val_to_str(&y.1))); (items.iter().map(|(_,v)|v.clone()).collect::<Vec<_>>(), items.iter().map(|(k,_)|k.clone()).collect::<Vec<_>>()) },
-                    _ => (Vec::new(), Vec::new()),
+                let src = match args.first() { Some(Expr::Var(n)) => n.clone(), Some(e) => self.eval(e)?.text(), None => String::new() };
+                let dest = match args.get(1) { Some(Expr::Var(n)) => Some(n.clone()), Some(e) => { let t = self.eval(e)?.text(); if t.is_empty() { None } else { Some(t) } }, None => None };
+                let mut entries: Vec<(String, Val)> = match self.vars.get(&src) {
+                    Some(Cell::Array(a)) => a.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+                    _ => Vec::new(),
                 };
-                let target = dest.unwrap_or(src.clone());
+                let default = self.default_asort_spec(&entries);
+                let how = vals.get(2).map(|v| self.val_to_str(v));
+                let spec = self.parse_sort_spec(how.as_deref(), default);
+                self.sort_entries(&mut entries, &spec)?;
+                let count = entries.len();
+                let target = dest.unwrap_or(src);
                 let cell = self.vars.entry(target).or_insert_with(|| Cell::Array(HashMap::new()));
-                if let Cell::Array(a) = cell { a.clear(); for (i,v) in vals.iter().enumerate() { a.insert((i+1).to_string(), v.clone()); } }
-                Val::Num(vals.len() as f64)
+                if let Cell::Array(a) = cell {
+                    a.clear();
+                    for (i, (_, v)) in entries.into_iter().enumerate() {
+                        a.insert((i + 1).to_string(), v);
+                    }
+                }
+                Val::Num(count as f64)
             }
             "asorti" => {
-                let src = match args.first() { Some(Expr::Var(n))=>n.clone(), Some(e)=>self.eval(e)?.text(), None=>String::new() };
-                let dest = match args.get(1) { Some(Expr::Var(n))=>Some(n.clone()), Some(e)=>{ let t=self.eval(e)?.text(); if t.is_empty(){None}else{Some(t)} }, None=>None };
-                let mut keys: Vec<String> = match self.vars.get(&src) { Some(Cell::Array(a)) => a.keys().cloned().collect(), _ => Vec::new() };
-                keys.sort();
-                let target = dest.unwrap_or(src.clone());
+                let src = match args.first() { Some(Expr::Var(n)) => n.clone(), Some(e) => self.eval(e)?.text(), None => String::new() };
+                let dest = match args.get(1) { Some(Expr::Var(n)) => Some(n.clone()), Some(e) => { let t = self.eval(e)?.text(); if t.is_empty() { None } else { Some(t) } }, None => None };
+                let mut entries: Vec<(String, Val)> = match self.vars.get(&src) {
+                    Some(Cell::Array(a)) => a.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+                    _ => Vec::new(),
+                };
+                let how = vals.get(2).map(|v| self.val_to_str(v));
+                let spec = self.parse_sort_spec(how.as_deref(), SortSpec::KeysString { descending: false });
+                self.sort_entries(&mut entries, &spec)?;
+                let count = entries.len();
+                let target = dest.unwrap_or(src);
                 let cell = self.vars.entry(target).or_insert_with(|| Cell::Array(HashMap::new()));
-                if let Cell::Array(a) = cell { a.clear(); for (i,k) in keys.iter().enumerate() { a.insert((i+1).to_string(), Val::Str(k.clone())); } }
-                Val::Num(keys.len() as f64)
+                if let Cell::Array(a) = cell {
+                    a.clear();
+                    for (i, (k, _)) in entries.into_iter().enumerate() {
+                        a.insert((i + 1).to_string(), Val::Str(k));
+                    }
+                }
+                Val::Num(count as f64)
             }
             "length" => {
                 if vals.is_empty() {
@@ -2274,12 +2442,16 @@ impl Interp {
                 Flow::Normal
             }
             Stmt::ForIn(var, array, body) => {
-                let mut keys: Vec<String> = match self.vars.get(array) {
-                    Some(Cell::Array(a)) => a.keys().cloned().collect(),
+                let spec = self.sorted_in_spec();
+                let mut entries: Vec<(String, Val)> = match self.vars.get(array) {
+                    Some(Cell::Array(a)) => a.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
                     _ => Vec::new(),
                 };
-                keys.sort();
-                for k in keys {
+                if let Err(err) = self.sort_entries(&mut entries, &spec) {
+                    eprintln!("awk: {err}");
+                    return Flow::Exit(2);
+                }
+                for (k, _) in entries {
                     self.set(var, Val::Str(k));
                     match self.exec(body) {
                         Flow::Normal | Flow::Continue => {}
