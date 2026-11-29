@@ -98,6 +98,8 @@ pub struct ShellVars {
     pub glob_error: bool,
     /// Set when an arithmetic expression has invalid syntax.
     pub arith_error: bool,
+    /// Right-hand source of a division by zero, reported by bash as an error token.
+    pub arith_div_zero: Option<String>,
     /// Set when an invalid braced parameter expansion is encountered.
     pub bad_subst_error: bool,
     /// Exit status of the most recent command substitution, recorded by the
@@ -210,6 +212,7 @@ impl ShellVars {
             nounset_error: false,
             glob_error: false,
             arith_error: false,
+            arith_div_zero: None,
             bad_subst_error: false,
             last_cmdsub_status: None,
             last_bg_pid: 0,
