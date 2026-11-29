@@ -74,7 +74,7 @@ fn double_quote_value(s: &str) -> String {
 
 /// `${!name}` where `name` is a nameref expands to the name it points at.
 /// bash follows chains of namerefs to the final, non-nameref target name.
-fn nameref_target_name(name: &str, vars: &ShellVars) -> Option<String> {
+pub(crate) fn nameref_target_name(name: &str, vars: &ShellVars) -> Option<String> {
     if !vars.namerefs.contains_key(name) {
         return None;
     }

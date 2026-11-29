@@ -97,6 +97,9 @@ pub struct ShellVars {
     pub arith_error: bool,
     /// Set when an invalid braced parameter expansion is encountered.
     pub bad_subst_error: bool,
+    /// Exit status of the most recent command substitution, recorded by the
+    /// parent so assignment-only commands can adopt it as bash does.
+    pub last_cmdsub_status: Option<i32>,
     pub last_bg_pid: u32,
     pub shell_pid: u32,
     pub opts: HashMap<char, bool>,
@@ -183,6 +186,7 @@ impl ShellVars {
             glob_error: false,
             arith_error: false,
             bad_subst_error: false,
+            last_cmdsub_status: None,
             last_bg_pid: 0,
             shell_pid: std::process::id(),
             opts,
@@ -730,7 +734,7 @@ pub fn capitalize_value(s: &str) -> String {
     out
 }
 
-fn is_var_name(s: &str) -> bool {
+pub(crate) fn is_var_name(s: &str) -> bool {
     let mut chars = s.chars();
 
     match chars.next() {

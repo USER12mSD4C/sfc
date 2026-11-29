@@ -427,11 +427,31 @@ fn builtin_unset(
         }
 
         if unset_vars {
-            let subscript = t.strip_suffix(']').and_then(|rest| {
+            // `unset r` follows a nameref to its target, leaving the nameref
+            // itself in place; `unset -n r` is the only way to remove it.
+            let resolved = if let Some(name) =
+                crate::sfsh::expand::nameref_target_name(t, vars)
+            {
+                name
+            } else if let Some(start) = t.find('[') {
+                // `unset "r[k]"` where `r` itself is a nameref to an array.
+                if t.ends_with(']') {
+                    match crate::sfsh::expand::nameref_target_name(&t[..start], vars) {
+                        Some(base) => format!("{}{}", base, &t[start..]),
+                        None => t.to_string(),
+                    }
+                } else {
+                    t.to_string()
+                }
+            } else {
+                t.to_string()
+            };
+            let target = resolved.as_str();
+            let subscript = target.strip_suffix(']').and_then(|rest| {
                 rest.rfind('[')
                     .map(|start| (&rest[..start], &rest[start + 1..]))
             });
-            let base = subscript.map(|(base, _)| base).unwrap_or(t);
+            let base = subscript.map(|(base, _)| base).unwrap_or(target);
             if vars.is_readonly(base) {
                 eprintln!("sfsh: unset: {}: cannot unset: readonly variable", base);
                 return 1;
@@ -451,7 +471,7 @@ fn builtin_unset(
                         }
                     }
                 }
-                None => vars.unset(t),
+                None => vars.unset(target),
             }
         }
 
@@ -3190,6 +3210,24 @@ fn printf_format_time(format: &str, epoch: i64) -> String {
     }
 }
 
+/// Bash accepts `name` or `name[subscript]` as a `printf -v` target.
+fn printf_valid_target(name: &str) -> bool {
+    if let Some(start) = name.find('[') {
+        if !name.ends_with(']') {
+            return false;
+        }
+        let base = &name[..start];
+        let subscript = &name[start + 1..name.len() - 1];
+        return crate::sfsh::vars::is_var_name(base)
+            && !subscript.is_empty()
+            && !subscript.contains('[')
+            && !subscript.contains(']')
+            && subscript != "@"
+            && subscript != "*";
+    }
+    crate::sfsh::vars::is_var_name(name)
+}
+
 fn builtin_printf(args: &[String], vars: &mut ShellVars) -> i32 {
     let mut idx = 1usize;
     if args.get(idx).map(|s| s.as_str()) == Some("--") {
@@ -3201,6 +3239,19 @@ fn builtin_printf(args: &[String], vars: &mut ShellVars) -> i32 {
         idx += 2;
         if args.get(idx).map(|s| s.as_str()) == Some("--") {
             idx += 1;
+        }
+    }
+    if let Some(name) = &target {
+        if !printf_valid_target(name) {
+            eprintln!("printf: `{}': not a valid identifier", name);
+            return 2;
+        }
+        let resolved = crate::sfsh::expand::nameref_target_name(name, vars)
+            .unwrap_or_else(|| name.clone());
+        let base = resolved.split('[').next().unwrap_or(&resolved);
+        if vars.is_readonly(base) {
+            eprintln!("{}: readonly variable", base);
+            return 1;
         }
     }
     if idx >= args.len() {
@@ -4660,7 +4711,11 @@ fn declare_repr(name: &str, vars: &ShellVars) -> String {
         attrs.push('x');
     }
 
-    let value = if let Some(map) = vars.get_assoc(name) {
+    // A nameref's declared value is the name it points at, not the value of
+    // its target (which may be unset).
+    let value = if let Some(target) = vars.namerefs.get(name) {
+        declare_quote(target)
+    } else if let Some(map) = vars.get_assoc(name) {
         let keys = ShellVars::assoc_keys_ordered(map);
         let parts: Vec<String> = keys
             .iter()
@@ -5010,6 +5065,7 @@ fn builtin_declare(args: &[String], vars: &mut ShellVars, funcs: &HashMap<String
 
         if print {
             if vars.get(&name).is_none()
+                && !vars.namerefs.contains_key(&name)
                 && !vars.arrays.contains_key(&name)
                 && !vars.assoc.contains_key(&name)
             {

@@ -582,7 +582,12 @@ pub fn execute_script_capture(
             let mut output = String::new();
             let mut file = unsafe { File::from_raw_fd(fds[0]) };
             file.read_to_string(&mut output).ok();
-            let _ = wait_nointr(child, None, || {});
+            let status = wait_nointr(child, None, || {})
+                .map(extract_status)
+                .unwrap_or(1);
+            // The child's variable state is private; hand only the command
+            // substitution's exit status back to the parent.
+            vars.last_cmdsub_status = Some(status);
             Ok(output)
         }
         Err(e) => Err(e.to_string()),
@@ -1418,6 +1423,10 @@ fn execute_simple_inner(
             return ExecResult::Value(1);
         }
         let mut failed = false;
+        // Bash gives an assignment-only command the status of the last
+        // command substitution performed while expanding it; a plain
+        // assignment resets the status to zero.
+        vars.last_cmdsub_status = None;
         for assign in assignments {
             if let Some((name, val)) = apply_assignment(assign, vars, aliases, funcs) {
                 let base = name.split('[').next().unwrap_or(&name);
@@ -1429,12 +1438,13 @@ fn execute_simple_inner(
                 }
             }
         }
+        let cmdsub_status = vars.last_cmdsub_status.take();
         restore_fds(&saved);
         // A non-interactive shell aborts when an assignment hits a readonly variable.
         return if failed || vars.arith_error {
             ExecResult::Exit(1)
         } else {
-            ExecResult::Value(0)
+            ExecResult::Value(cmdsub_status.unwrap_or(0))
         };
     }
 
