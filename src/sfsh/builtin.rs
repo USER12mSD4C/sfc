@@ -3850,10 +3850,9 @@ fn builtin_printf(args: &[String], vars: &mut ShellVars) -> i32 {
         }
     }
     if let Some(name) = target {
-        vars.set(&name, &output, false);
+        vars.set(&name, &decode_raw_byte_markers_to_string(&output), false);
     } else {
-        print!("{}", output);
-        let _ = std::io::Write::flush(&mut std::io::stdout());
+        write_raw_stdout(&output);
     }
     status
 }
@@ -4019,6 +4018,39 @@ enum PrintfEscape {
     Stop,
 }
 
+/// Private-use characters carry raw bytes through the string-based expansion
+/// pipeline without turning each byte into a Unicode code point.
+const RAW_BYTE_MARKER_BASE: u32 = 0xF0000;
+
+pub(crate) fn raw_byte_marker(byte: u8) -> char {
+    char::from_u32(RAW_BYTE_MARKER_BASE + byte as u32).unwrap()
+}
+
+fn decode_raw_byte_markers_to_bytes(s: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(s.len());
+    for c in s.chars() {
+        let value = c as u32;
+        if (RAW_BYTE_MARKER_BASE..RAW_BYTE_MARKER_BASE + 256).contains(&value) {
+            out.push((value - RAW_BYTE_MARKER_BASE) as u8);
+        } else {
+            let mut buf = [0u8; 4];
+            out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+        }
+    }
+    out
+}
+
+pub(crate) fn decode_raw_byte_markers_to_string(s: &str) -> String {
+    String::from_utf8_lossy(&decode_raw_byte_markers_to_bytes(s)).into_owned()
+}
+
+fn write_raw_stdout(s: &str) {
+    let bytes = decode_raw_byte_markers_to_bytes(s);
+    let mut stdout = std::io::stdout().lock();
+    let _ = std::io::Write::write_all(&mut stdout, &bytes);
+    let _ = std::io::Write::flush(&mut stdout);
+}
+
 /// Decode one backslash escape from `chars`.  `\c` requests that output stop;
 /// all other escapes yield the text to append.
 fn printf_decode_escape(
@@ -4058,7 +4090,7 @@ fn printf_decode_escape(
                     _ => break,
                 }
             }
-            ((value & 0xff) as u8 as char).to_string()
+            raw_byte_marker((value & 0xff) as u8).to_string()
         }
         d @ '1'..='7' => {
             let mut value: u32 = d as u32 - '0' as u32;
@@ -4073,7 +4105,7 @@ fn printf_decode_escape(
                     _ => break,
                 }
             }
-            ((value & 0xff) as u8 as char).to_string()
+            raw_byte_marker((value & 0xff) as u8).to_string()
         }
         'x' => {
             let mut value: u32 = 0;
@@ -4091,7 +4123,7 @@ fn printf_decode_escape(
             if digits == 0 {
                 "\\x".to_string()
             } else {
-                (value as u8 as char).to_string()
+                raw_byte_marker(value as u8).to_string()
             }
         }
         u @ ('u' | 'U') => {
@@ -4143,13 +4175,14 @@ fn printf_decode_escapes(s: &str, mode: PrintfEscapeMode) -> (String, bool) {
 /// Interpret the backslash escapes accepted by printf's `%b` conversion.
 /// Returns `(decoded, stopped)`; `stopped` means `\c` was encountered.
 pub(crate) fn printf_interpret_escapes_with_stop(s: &str) -> (String, bool) {
-    printf_decode_escapes(s, PrintfEscapeMode::PercentB)
+    let (out, stop) = printf_decode_escapes(s, PrintfEscapeMode::PercentB);
+    (decode_raw_byte_markers_to_string(&out), stop)
 }
 
 /// Interpret the backslash escapes accepted by printf's `%b` conversion.
 pub(crate) fn printf_interpret_escapes(s: &str) -> String {
     let (out, _) = printf_decode_escapes(s, PrintfEscapeMode::AnsiC);
-    out
+    decode_raw_byte_markers_to_string(&out)
 }
 
 fn prompt_effective_uid() -> Option<String> {
