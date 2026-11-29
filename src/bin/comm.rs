@@ -1,7 +1,9 @@
 use std::env;
+use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process;
 
 const VERSION: &str = "comm (sfc coreutils) 1.6.0";
 const HELP: &str = "Usage: comm [OPTION]... FILE1 FILE2\n\
@@ -25,9 +27,148 @@ struct Options {
     total: bool,
     output_delimiter: Option<Vec<u8>>,
     files: Vec<PathBuf>,
+    /// GNU reads stdin alternately into the two operands when both are `-`,
+    /// then reports `comm: -` after producing the comparison output.
+    two_dash_stdin: bool,
 }
 
-fn parse_args() -> Result<Options, String> {
+/// Option/operand errors get the usual Try line; the special two-`-` operand
+/// error is printed without one, matching GNU.
+enum CliError {
+    WithTry(String),
+}
+
+fn with_try(message: impl Into<String>) -> CliError {
+    CliError::WithTry(message.into())
+}
+
+fn fail(error: CliError) -> ! {
+    match error {
+        CliError::WithTry(message) => {
+            eprintln!("comm: {}", message);
+            eprintln!("Try 'comm --help' for more information.");
+        }
+    }
+    process::exit(1)
+}
+
+/// `io::Error::to_string()` appends `(os error N)`; GNU strerror text does not.
+fn io_message(error: &io::Error) -> String {
+    let text = error.to_string();
+    match text.rfind(" (os error ") {
+        Some(index) => text[..index].to_string(),
+        None => text,
+    }
+}
+
+fn io_error(path: &Path, error: &io::Error) -> ! {
+    eprintln!("comm: {}: {}", path.display(), io_message(error));
+    process::exit(1)
+}
+
+#[derive(Clone, Copy)]
+enum LongOption {
+    CheckOrder,
+    NoCheckOrder,
+    OutputDelimiter,
+    Total,
+    ZeroTerminated,
+    Suppress1,
+    Suppress2,
+    Suppress3,
+    Help,
+    Version,
+}
+
+const LONG_OPTIONS: &[(&str, LongOption)] = &[
+    ("--check-order", LongOption::CheckOrder),
+    ("--nocheck-order", LongOption::NoCheckOrder),
+    ("--output-delimiter", LongOption::OutputDelimiter),
+    ("--total", LongOption::Total),
+    ("--zero-terminated", LongOption::ZeroTerminated),
+    ("--suppress-column-1", LongOption::Suppress1),
+    ("--suppress-column-2", LongOption::Suppress2),
+    ("--suppress-column-3", LongOption::Suppress3),
+    ("--help", LongOption::Help),
+    ("--version", LongOption::Version),
+];
+
+/// Accept an exact long name or a unique abbreviation of one.
+fn resolve_long(name: &str) -> Option<(&'static str, LongOption)> {
+    if let Some(found) = LONG_OPTIONS.iter().find(|(canonical, _)| *canonical == name) {
+        return Some(*found);
+    }
+    let mut matches = LONG_OPTIONS
+        .iter()
+        .filter(|(canonical, _)| canonical.starts_with(name));
+    let first = *matches.next()?;
+    if matches.next().is_some() {
+        None
+    } else {
+        Some(first)
+    }
+}
+
+fn delimiter_bytes(value: &str) -> Vec<u8> {
+    // GNU represents an empty --output-delimiter as a NUL separator rather
+    // than omitting the separator entirely.
+    if value.is_empty() {
+        vec![0]
+    } else {
+        value.as_bytes().to_vec()
+    }
+}
+
+fn apply_long(
+    opts: &mut Options,
+    original: &str,
+    name: &str,
+    value: Option<&str>,
+    args: &mut impl Iterator<Item = OsString>,
+) -> Result<(), CliError> {
+    let (canonical, option) = resolve_long(name)
+        .ok_or_else(|| with_try(format!("unrecognized option '{}'", original)))?;
+    let takes_argument = matches!(option, LongOption::OutputDelimiter);
+    if value.is_some() && !takes_argument {
+        return Err(with_try(format!(
+            "option '{}' doesn't allow an argument",
+            canonical
+        )));
+    }
+    match option {
+        LongOption::CheckOrder => opts.check_order = true,
+        LongOption::NoCheckOrder => opts.check_order = false,
+        LongOption::Total => opts.total = true,
+        LongOption::ZeroTerminated => opts.zero_terminated = true,
+        LongOption::Suppress1 => opts.suppress[0] = true,
+        LongOption::Suppress2 => opts.suppress[1] = true,
+        LongOption::Suppress3 => opts.suppress[2] = true,
+        LongOption::OutputDelimiter => {
+            let argument = match value {
+                Some(value) => value.to_string(),
+                None => args
+                    .next()
+                    .ok_or_else(|| {
+                        with_try(format!("option '{}' requires an argument", canonical))
+                    })?
+                    .to_string_lossy()
+                    .into_owned(),
+            };
+            opts.output_delimiter = Some(delimiter_bytes(&argument));
+        }
+        LongOption::Help => {
+            println!("{}", HELP);
+            process::exit(0);
+        }
+        LongOption::Version => {
+            println!("{}", VERSION);
+            process::exit(0);
+        }
+    }
+    Ok(())
+}
+
+fn parse_args() -> Result<Options, CliError> {
     let mut opts = Options {
         suppress: [false; 3],
         check_order: true,
@@ -35,48 +176,60 @@ fn parse_args() -> Result<Options, String> {
         total: false,
         output_delimiter: None,
         files: Vec::new(),
+        two_dash_stdin: false,
     };
     let mut args = env::args_os().skip(1);
     let mut end_of_opts = false;
     while let Some(arg_os) = args.next() {
         let arg = arg_os.to_string_lossy().to_string();
         if !end_of_opts && arg.starts_with('-') && arg.len() > 1 {
-            match arg.as_str() {
-                "--" => { end_of_opts = true; continue; }
-                "--help" => { println!("{}", HELP); std::process::exit(0); }
-                "--version" => { println!("{}", VERSION); std::process::exit(0); }
-                "--check-order" => { opts.check_order = true; continue; }
-                "--nocheck-order" => { opts.check_order = false; continue; }
-                "--zero-terminated" => { opts.zero_terminated = true; continue; }
-                "--total" => { opts.total = true; continue; }
-                "--suppress-column-1" => { opts.suppress[0] = true; continue; }
-                _ if arg.starts_with("--output-delimiter=") => {
-                    opts.output_delimiter = Some(arg["--output-delimiter=".len()..].as_bytes().to_vec());
-                    continue;
-                }
-                "--suppress-column-2" => { opts.suppress[1] = true; continue; }
-                "--suppress-column-3" => { opts.suppress[2] = true; continue; }
-                _ => {}
+            if arg == "--" {
+                end_of_opts = true;
+                continue;
             }
-            if arg.starts_with("--") { return Err(format!("unrecognized option '{}'", arg)); }
+            if let Some(long) = arg.strip_prefix("--") {
+                let (name, value) = match long.split_once('=') {
+                    Some((name, value)) => (format!("--{}", name), Some(value)),
+                    None => (format!("--{}", long), None),
+                };
+                apply_long(&mut opts, &arg, &name, value, &mut args)?;
+                continue;
+            }
             for c in arg.chars().skip(1) {
                 match c {
                     '1' => opts.suppress[0] = true,
                     '2' => opts.suppress[1] = true,
                     '3' => opts.suppress[2] = true,
                     'z' => opts.zero_terminated = true,
-                    _ => return Err(format!("invalid option -- '{}'", c)),
+                    _ => return Err(with_try(format!("invalid option -- '{}'", c))),
                 }
             }
         } else {
             opts.files.push(PathBuf::from(arg_os));
         }
     }
-    if opts.files.len() != 2 { return Err("extra operand or missing operand".to_string()); }
+
+    match opts.files.len() {
+        0 => return Err(with_try("missing operand")),
+        1 => {
+            return Err(with_try(format!(
+                "missing operand after '{}'",
+                opts.files[0].display()
+            )))
+        }
+        2 => {}
+        _ => {
+            return Err(with_try(format!(
+                "extra operand '{}'",
+                opts.files[2].display()
+            )))
+        }
+    }
+    opts.two_dash_stdin = opts.files.iter().all(|path| path.as_os_str() == "-");
     Ok(opts)
 }
 
-fn read_lines(path: &PathBuf, delim: u8) -> io::Result<Vec<Vec<u8>>> {
+fn read_lines(path: &Path, delim: u8) -> io::Result<Vec<Vec<u8>>> {
     let mut reader: Box<dyn BufRead> = if path.as_os_str() == "-" {
         Box::new(BufReader::new(io::stdin().lock()))
     } else {
@@ -86,35 +239,65 @@ fn read_lines(path: &PathBuf, delim: u8) -> io::Result<Vec<Vec<u8>>> {
     loop {
         let mut line = Vec::new();
         let n = reader.read_until(delim, &mut line)?;
-        if n == 0 { break; }
-        if line.last() == Some(&delim) { line.pop(); }
+        if n == 0 {
+            break;
+        }
+        if line.last() == Some(&delim) {
+            line.pop();
+        }
         lines.push(line);
     }
     Ok(lines)
 }
 
+type Lines = Vec<Vec<u8>>;
+
+/// With two `-` operands GNU alternates stdin records between them.
+fn read_interleaved_stdin(delim: u8) -> io::Result<(Lines, Lines)> {
+    let mut reader = BufReader::new(io::stdin().lock());
+    let mut first = Vec::new();
+    let mut second = Vec::new();
+    let mut to_first = true;
+    loop {
+        let mut line = Vec::new();
+        let n = reader.read_until(delim, &mut line)?;
+        if n == 0 {
+            break;
+        }
+        if line.last() == Some(&delim) {
+            line.pop();
+        }
+        if to_first {
+            first.push(line);
+        } else {
+            second.push(line);
+        }
+        to_first = !to_first;
+    }
+    Ok((first, second))
+}
+
 fn main() {
     let opts = match parse_args() {
-        Ok(o) => o,
-        Err(e) => {
-            eprintln!("comm: {}", e);
-            std::process::exit(1);
-        }
+        Ok(options) => options,
+        Err(error) => fail(error),
     };
     let delim = if opts.zero_terminated { b'\0' } else { b'\n' };
-    let f1 = match read_lines(&opts.files[0], delim) {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("comm: cannot open '{}': {}", opts.files[0].display(), e);
-            std::process::exit(1);
+    let (f1, f2) = if opts.two_dash_stdin {
+        match read_interleaved_stdin(delim) {
+            Ok(lines) => lines,
+            Err(error) => io_error(Path::new("-"), &error),
         }
-    };
-    let f2 = match read_lines(&opts.files[1], delim) {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("comm: cannot open '{}': {}", opts.files[1].display(), e);
-            std::process::exit(1);
-        }
+    } else {
+        let first = match read_lines(&opts.files[0], delim) {
+            Ok(lines) => lines,
+            Err(error) => io_error(&opts.files[0], &error),
+        };
+        let second = match read_lines(&opts.files[1], delim) {
+            Ok(lines) => lines,
+            Err(error) => io_error(&opts.files[1], &error),
+        };
+        (first, second)
     };
 
     let mut disordered = false;
@@ -151,16 +334,33 @@ fn main() {
         match ord {
             std::cmp::Ordering::Less => i += 1,
             std::cmp::Ordering::Greater => j += 1,
-            std::cmp::Ordering::Equal => { i += 1; j += 1; }
+            std::cmp::Ordering::Equal => {
+                i += 1;
+                j += 1;
+            }
         }
     }
     for line in &f1[i..] {
         counts[0] += 1;
-        emit(&mut out, 0, line, &opts.suppress, delim, opts.output_delimiter.as_deref());
+        emit(
+            &mut out,
+            0,
+            line,
+            &opts.suppress,
+            delim,
+            opts.output_delimiter.as_deref(),
+        );
     }
     for line in &f2[j..] {
         counts[1] += 1;
-        emit(&mut out, 1, line, &opts.suppress, delim, opts.output_delimiter.as_deref());
+        emit(
+            &mut out,
+            1,
+            line,
+            &opts.suppress,
+            delim,
+            opts.output_delimiter.as_deref(),
+        );
     }
 
     if opts.total {
@@ -179,7 +379,11 @@ fn main() {
     let _ = out.flush();
     if disordered {
         eprintln!("comm: input is not in sorted order");
-        std::process::exit(1);
+        process::exit(1);
+    }
+    if opts.two_dash_stdin {
+        eprintln!("comm: -");
+        process::exit(1);
     }
 }
 
@@ -191,10 +395,14 @@ fn emit<W: Write>(
     delim: u8,
     output_delimiter: Option<&[u8]>,
 ) {
-    if suppress[column] { return; }
+    if suppress[column] {
+        return;
+    }
     let sep: &[u8] = output_delimiter.unwrap_or(b"\t");
     for &s in &suppress[..column] {
-        if !s { let _ = out.write_all(sep); }
+        if !s {
+            let _ = out.write_all(sep);
+        }
     }
     let _ = out.write_all(line);
     let _ = out.write_all(&[delim]);
