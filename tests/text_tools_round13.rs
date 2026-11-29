@@ -8,7 +8,8 @@ fn run_sed(script: &str, input: &[u8]) -> (String, i32) {
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
-    child.stdin.take().unwrap().write_all(input).unwrap();
+    // An invalid script can make sed exit before all input is written.
+    let _ = child.stdin.take().unwrap().write_all(input);
     let out = child.wait_with_output().unwrap();
     (
         String::from_utf8_lossy(&out.stdout).into_owned(),
