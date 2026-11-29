@@ -1380,12 +1380,15 @@ fn print_long<W: Write>(
     let mut max_user = 0;
     let mut max_group = 0;
     let mut max_size = 0;
+    let mut max_blocks = 0;
+    let mut max_inode = 0;
     let mut rows = Vec::with_capacity(entries.len());
     let mut total_blocks = 0u64;
 
     for e in entries {
         let meta = e.metadata.as_ref().unwrap();
-        total_blocks += meta.blocks() / 2;
+        let blocks = meta.blocks() / 2;
+        total_blocks += blocks;
         let links = meta.nlink();
         let user = if opts.numeric_ids {
             meta.uid().to_string()
@@ -1402,6 +1405,8 @@ fn print_long<W: Write>(
         max_links = std::cmp::max(max_links, links.to_string().len());
         max_user = std::cmp::max(max_user, user.len());
         max_group = std::cmp::max(max_group, group.len());
+        max_blocks = max_blocks.max(blocks.to_string().len());
+        max_inode = max_inode.max(meta.ino().to_string().len());
         let size_str = if opts.human_readable {
             human_readable(size)
         } else {
@@ -1434,6 +1439,8 @@ fn print_long<W: Write>(
                 size.to_string()
             };
             max_size = max_size.max(size_str.len());
+            max_blocks = max_blocks.max((meta.blocks() / 2).to_string().len());
+            max_inode = max_inode.max(meta.ino().to_string().len());
         }
     }
 
@@ -1452,10 +1459,19 @@ fn print_long<W: Write>(
         let time = format_time(secs, nsecs, opts.time_style.as_deref());
         let formatted = format_name(e, opts);
 
-        let mut fields = vec![
-            perms,
-            format!("{:>width$}", links, width = max_links),
-        ];
+        let mut fields = Vec::new();
+        if opts.blocks {
+            fields.push(format!(
+                "{:>width$}",
+                meta.blocks() / 2,
+                width = max_blocks
+            ));
+        }
+        if opts.inode {
+            fields.push(format!("{:>width$}", meta.ino(), width = max_inode));
+        }
+        fields.push(perms);
+        fields.push(format!("{:>width$}", links, width = max_links));
         if !opts.group_only {
             fields.push(format!("{:<width$}", user, width = max_user));
         }
@@ -1652,8 +1668,8 @@ fn main() -> ExitCode {
             let mut extra = Vec::new();
             if opts.long {
                 for dir in &dirs {
-                    if let Ok(child_entries) = collect_entries(dir, &opts) {
-                        extra.extend(child_entries);
+                    if let Ok(entry) = operand_entry(dir, &opts) {
+                        extra.push(entry);
                     }
                 }
             }

@@ -33,6 +33,7 @@ struct Config {
     megabytes: bool,
     all: bool,
     total: bool,
+    include: Vec<String>,
     exclude: Vec<String>,
     output: Option<Vec<String>>,
     paths: Vec<OsString>,
@@ -357,6 +358,12 @@ fn print_rows(rows: &[Row], cfg: &Config) {
         w_a = w_a.max(5);
     }
     let sep1 = if human || (!cfg.inodes && rows.iter().all(|r| r.a == "0")) { 2 } else { 1 };
+    // In the ordinary block modes GNU reserves at least five columns for
+    // Used; the human-readable and all-zero layouts use a wider separator
+    // instead and keep the column at the header's width.
+    if sep1 == 1 {
+        w_b = w_b.max(5);
+    }
 
     let mut line = format!("{:<fs_field$} ", headers[0]);
     if cfg.types {
@@ -487,6 +494,7 @@ fn main() -> ExitCode {
         megabytes: false,
         all: false,
         total: false,
+        include: Vec::new(),
         exclude: Vec::new(),
         output: None,
         paths: Vec::new(),
@@ -517,6 +525,16 @@ fn main() -> ExitCode {
             cfg.megabytes = true;
         } else if s == "--total" {
             cfg.total = true;
+        } else if s == "--type" {
+            if idx >= args.len() {
+                eprintln!("df: option '--type' requires an argument");
+                eprintln!("Try 'df --help' for more information.");
+                return ExitCode::from(1);
+            }
+            cfg.include.push(args[idx].to_string_lossy().into_owned());
+            idx += 1;
+        } else if let Some(value) = s.strip_prefix("--type=") {
+            cfg.include.push(value.to_string());
         } else if s == "--exclude-type" {
             if idx >= args.len() {
                 eprintln!("df: option '--exclude-type' requires an argument");
@@ -545,19 +563,21 @@ fn main() -> ExitCode {
             }
         } else if s.starts_with("--") {
             eprintln!("df: unrecognized option '{s}'");
+            eprintln!("Try 'df --help' for more information.");
             return ExitCode::from(1);
         } else {
-            // Short options may be clustered; -x consumes the rest of the
-            // cluster as its argument, or the following argv element.
+            // Short options may be clustered; -t and -x consume the rest
+            // of the cluster as their argument, or the following argv
+            // element.
             let mut opts = s.char_indices().skip(1).peekable();
             while let Some((_, c)) = opts.next() {
                 match c {
-                    'x' => {
+                    't' | 'x' => {
                         let value = match opts.peek() {
                             Some(&(pos, _)) => s[pos..].to_string(),
                             None => {
                                 if idx >= args.len() {
-                                    eprintln!("df: option requires an argument -- 'x'");
+                                    eprintln!("df: option requires an argument -- '{c}'");
                                     eprintln!("Try 'df --help' for more information.");
                                     return ExitCode::from(1);
                                 }
@@ -566,7 +586,11 @@ fn main() -> ExitCode {
                                 value
                             }
                         };
-                        cfg.exclude.push(value);
+                        if c == 't' {
+                            cfg.include.push(value);
+                        } else {
+                            cfg.exclude.push(value);
+                        }
                         break;
                     }
                     'h' => cfg.human = true,
@@ -582,6 +606,7 @@ fn main() -> ExitCode {
                     'k' | 'l' => {}
                     other => {
                         eprintln!("df: invalid option -- '{other}'");
+                        eprintln!("Try 'df --help' for more information.");
                         return ExitCode::from(1);
                     }
                 }
@@ -603,8 +628,21 @@ fn main() -> ExitCode {
         }
     }
 
+    for fstype in &cfg.include {
+        if cfg.exclude.iter().any(|excluded| excluded == fstype) {
+            eprintln!(
+                "df: file system type {} both selected and excluded",
+                quote(fstype)
+            );
+            return ExitCode::from(1);
+        }
+    }
+
     let mounts = read_mounts();
-    let is_excluded = |m: &Mount| cfg.exclude.iter().any(|t| *t == m.fstype);
+    let is_selected = |m: &Mount| {
+        (cfg.include.is_empty() || cfg.include.iter().any(|t| *t == m.fstype))
+            && !cfg.exclude.iter().any(|t| *t == m.fstype)
+    };
     let mut rows = Vec::new();
     let mut totals = Totals::default();
     let mut failed = false;
@@ -614,7 +652,7 @@ fn main() -> ExitCode {
             if !cfg.all && PSEUDO_FS.contains(&m.fstype.as_str()) {
                 continue;
             }
-            if is_excluded(m) {
+            if !is_selected(m) {
                 continue;
             }
             match statvfs_at(&m.point) {
@@ -644,6 +682,18 @@ fn main() -> ExitCode {
                     Err(_) => path.clone(),
                 }
             };
+            // GNU diagnoses an unusable operand before applying the type
+            // filters, so a nonexistent path is reported even when its
+            // filesystem would have been excluded.
+            let stats = match statvfs_at(&path.to_string_lossy()) {
+                Ok(stats) => stats,
+                Err(errno) => {
+                    let e = io::Error::from_raw_os_error(errno);
+                    eprintln!("df: {}: {}", path.display(), io_message(&e));
+                    failed = true;
+                    continue;
+                }
+            };
             let m = match best_mount(&mounts, &absolute) {
                 Some(m) => m.clone(),
                 None => {
@@ -652,24 +702,18 @@ fn main() -> ExitCode {
                     continue;
                 }
             };
-            if is_excluded(&m) {
+            if !is_selected(&m) {
                 continue;
             }
-            match statvfs_at(&path.to_string_lossy()) {
-                Ok(stats) => {
-                    add_totals(&mut totals, stats);
-                    rows.push(make_row(&m, &cfg, stats, &path.to_string_lossy()));
-                }
-                Err(errno) => {
-                    let e = io::Error::from_raw_os_error(errno);
-                    eprintln!("df: {}: {}", path.display(), io_message(&e));
-                    failed = true;
-                }
-            }
+            add_totals(&mut totals, stats);
+            rows.push(make_row(&m, &cfg, stats, &path.to_string_lossy()));
         }
     }
 
-    if rows.is_empty() && !cfg.exclude.is_empty() {
+    if rows.is_empty()
+        && !failed
+        && (!cfg.include.is_empty() || !cfg.exclude.is_empty())
+    {
         eprintln!("df: no file systems processed");
         failed = true;
     }
