@@ -1324,8 +1324,9 @@ fn execute_simple_inner(
         let mut failed = false;
         for assign in assignments {
             if let Some((name, val)) = apply_assignment(assign, vars, aliases, funcs) {
-                if vars.is_readonly(&name) {
-                    eprintln!("sfsh: {}: readonly variable", name);
+                let base = name.split('[').next().unwrap_or(&name);
+                if vars.is_readonly(base) {
+                    eprintln!("sfsh: {}: readonly variable", base);
                     failed = true;
                 } else {
                     vars.set(&name, &val, false);
@@ -1359,8 +1360,9 @@ fn execute_simple_inner(
     let mut assignment_failed = false;
     for assign in assignments {
         if let Some((name, val)) = apply_assignment(assign, vars, aliases, funcs) {
-            if vars.is_readonly(&name) {
-                eprintln!("sfsh: {}: readonly variable", name);
+            let base = name.split('[').next().unwrap_or(&name);
+            if vars.is_readonly(base) {
+                eprintln!("sfsh: {}: readonly variable", base);
                 assignment_failed = true;
             } else {
                 assignment_values.push((name, val));

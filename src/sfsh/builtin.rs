@@ -1868,13 +1868,16 @@ fn builtin_type(
     let mut rc = 0;
     let all = args[1..].iter().any(|a| a == "-a");
     let terse = args[1..].iter().any(|a| a == "-t");
+    // `-P` forces a PATH search, ignoring shell builtins and functions.
+    let path_only = args[1..].iter().any(|a| a == "-P");
 
     for arg in args[1..]
         .iter()
-        .filter(|a| a.as_str() != "-a" && a.as_str() != "-t" && !a.starts_with('-'))
+        .filter(|a| !matches!(a.as_str(), "-a" | "-t" | "-P" | "-p") && !a.starts_with('-'))
     {
         let mut found = false;
-        if let Some(alias) = aliases.get(arg) {
+        let alias = if path_only { None } else { aliases.get(arg) };
+        if let Some(alias) = alias {
             if terse {
                 println!("alias");
             } else {
@@ -1885,7 +1888,8 @@ fn builtin_type(
                 continue;
             }
         }
-        if let Some(body) = funcs.get(arg) {
+        let func = if path_only { None } else { funcs.get(arg) };
+        if let Some(body) = func {
             if terse {
                 println!("function");
             } else {
@@ -1897,7 +1901,7 @@ fn builtin_type(
                 continue;
             }
         }
-        if is_shell_builtin(arg) {
+        if !path_only && is_shell_builtin(arg) {
             if terse {
                 println!("builtin");
             } else {
@@ -1911,6 +1915,8 @@ fn builtin_type(
         if let Ok(path) = which(arg) {
             if terse {
                 println!("file");
+            } else if path_only {
+                println!("{}", path);
             } else {
                 println!("{} is {}", arg, path);
             }
@@ -4888,6 +4894,81 @@ fn sync_dirstack(vars: &mut ShellVars) {
     vars.set("DIRSTACK", &vars.dir_stack.join(" "), false);
 }
 
+/// Combined directory stack: the current directory first, then `$DIRSTACK`.
+fn dirstack_combined(vars: &ShellVars) -> Vec<String> {
+    let mut items = Vec::with_capacity(vars.dir_stack.len() + 1);
+    if let Ok(cur) = env::current_dir() {
+        items.push(cur.to_string_lossy().into_owned());
+    }
+    items.extend(vars.dir_stack.iter().cloned());
+    items
+}
+
+/// Handle `pushd +N`/`pushd -N` and `popd +N`/`popd -N` rotations.
+fn dirstack_by_index(spec: &str, vars: &mut ShellVars, push: bool) -> i32 {
+    let n = match spec[1..].parse::<usize>() {
+        Ok(n) => n,
+        Err(_) => return 1,
+    };
+    let combined = dirstack_combined(vars);
+    if combined.is_empty() || n >= combined.len() {
+        eprintln!("{}: {}: directory stack index out of range", if push { "pushd" } else { "popd" }, spec);
+        return 1;
+    }
+    let idx = if spec.starts_with('+') {
+        n
+    } else {
+        combined.len() - 1 - n
+    };
+
+    if push {
+        let target = combined[idx].clone();
+        let mut rotated = combined[idx + 1..].to_vec();
+        rotated.extend(combined[..idx].iter().cloned());
+        let old = env::current_dir().ok();
+        if let Err(e) = env::set_current_dir(&target) {
+            eprintln!("pushd: {}: {}", target, e);
+            return 1;
+        }
+        if let Some(old) = old {
+            vars.set("OLDPWD", &old.to_string_lossy(), true);
+        }
+        if let Ok(new) = env::current_dir() {
+            vars.set("PWD", &new.to_string_lossy(), true);
+        }
+        vars.dir_stack = rotated;
+        sync_dirstack(vars);
+        let mut display = vec![target];
+        display.extend(vars.dir_stack.iter().cloned());
+        println!("{}", display.join(" "));
+    } else {
+        let target = if idx == 0 { combined.get(1).cloned() } else { None };
+        let mut remaining = combined.clone();
+        remaining.remove(idx);
+        vars.dir_stack = remaining.into_iter().skip(1).collect();
+        if let Some(target) = target {
+            let old = env::current_dir().ok();
+            if let Err(e) = env::set_current_dir(&target) {
+                eprintln!("popd: {}: {}", target, e);
+                return 1;
+            }
+            if let Some(old) = old {
+                vars.set("OLDPWD", &old.to_string_lossy(), true);
+            }
+            if let Ok(new) = env::current_dir() {
+                vars.set("PWD", &new.to_string_lossy(), true);
+            }
+        }
+        sync_dirstack(vars);
+        let mut display = vec![env::current_dir()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default()];
+        display.extend(vars.dir_stack.iter().cloned());
+        println!("{}", display.join(" "));
+    }
+    0
+}
+
 fn builtin_pushd(args: &[String], vars: &mut ShellVars) -> i32 {
     let mut no_cd = false;
     let mut dest: Option<String> = None;
@@ -4917,6 +4998,12 @@ fn builtin_pushd(args: &[String], vars: &mut ShellVars) -> i32 {
     }
 
     if let Some(d) = dest {
+        if d.len() > 1
+            && (d.starts_with('+') || d.starts_with('-'))
+            && d[1..].chars().all(|c| c.is_ascii_digit())
+        {
+            return dirstack_by_index(&d, vars, true);
+        }
         let d = if d == "-" {
             vars.get("OLDPWD").unwrap_or_default()
         } else {
@@ -5008,6 +5095,12 @@ fn builtin_popd(args: &[String], vars: &mut ShellVars) -> i32 {
             }
             "--" => {
                 break;
+            }
+            spec if spec.len() > 1
+                && (spec.starts_with('+') || spec.starts_with('-'))
+                && spec[1..].chars().all(|c| c.is_ascii_digit()) =>
+            {
+                return dirstack_by_index(spec, vars, false);
             }
             _ => {
                 break;
