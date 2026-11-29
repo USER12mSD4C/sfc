@@ -104,7 +104,7 @@ pub fn lex_with_extglob(input: &str, extglob: bool) -> Vec<Token> {
             continue;
         }
         if starts_with_procsub(&mut cs) {
-            let w = read_word(&mut cs, extglob);
+            let w = read_word(&mut cs, extglob || in_cond);
             if !w.is_empty() {
                 if let Some(strip) = expect_heredoc.take() {
                     let (delim, _quoted) = parse_heredoc_delim(&w);
@@ -136,7 +136,7 @@ pub fn lex_with_extglob(input: &str, extglob: bool) -> Vec<Token> {
             continue;
         }
 
-        let w = read_word(&mut cs, extglob);
+        let w = read_word(&mut cs, extglob || in_cond);
 
         if !w.is_empty() {
             if let Some(strip) = expect_heredoc.take() {
