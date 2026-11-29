@@ -411,10 +411,62 @@ fn group_digits(s: &str) -> String {
     format!("{sign}{grouped}")
 }
 
-fn apply_format(fmt: &str, value: f64, negative: bool, extra_len: usize) -> String {
+// The precision used by the first directive in a printf-style format.  GNU
+// rounds the value again at this precision after choosing the final unit.
+fn format_precision(fmt: &str) -> usize {
+    let bytes = fmt.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'%' {
+            i += 1;
+            continue;
+        }
+        i += 1;
+        if i < bytes.len() && bytes[i] == b'%' {
+            i += 1;
+            continue;
+        }
+        while i < bytes.len() && matches!(bytes[i], b'-' | b'0' | b'+' | b' ' | b'#' | b'\'') {
+            i += 1;
+        }
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b'.' {
+            i += 1;
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            return std::str::from_utf8(&bytes[start..i])
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(6);
+        }
+        return 6;
+    }
+    6
+}
+
+// Render an already-rounded value (scaled by 10^precision) as a fixed-point
+// decimal string with exactly `precision` fractional digits.
+fn decimal_string(scaled: u128, precision: usize) -> String {
+    if precision == 0 {
+        return scaled.to_string();
+    }
+    let mut digits = scaled.to_string();
+    if digits.len() <= precision {
+        digits = format!("{}{}", "0".repeat(precision + 1 - digits.len()), digits);
+    }
+    let split = digits.len() - precision;
+    format!("{}.{}", &digits[..split], &digits[split..])
+}
+
+fn apply_format(fmt: &str, scaled: u128, negative: bool, suffix: &str) -> String {
     let bytes = fmt.as_bytes();
     let mut out = String::new();
     let mut i = 0;
+    let mut suffix_added = false;
     while i < bytes.len() {
         if bytes[i] != b'%' {
             out.push(bytes[i] as char);
@@ -446,8 +498,7 @@ fn apply_format(fmt: &str, value: f64, negative: bool, extra_len: usize) -> Stri
         let width: usize = std::str::from_utf8(&bytes[width_start..i])
             .ok()
             .and_then(|s| s.parse().ok())
-            .unwrap_or(0usize)
-            .saturating_sub(extra_len);
+            .unwrap_or(0usize);
         let mut precision = 6;
         if i < bytes.len() && bytes[i] == b'.' {
             i += 1;
@@ -463,24 +514,36 @@ fn apply_format(fmt: &str, value: f64, negative: bool, extra_len: usize) -> Stri
         if i < bytes.len() && bytes[i] == b'f' {
             i += 1;
         }
-        let mut number = format!("{:.*}", precision, value.abs());
+        let mut number = decimal_string(scaled, precision);
         if plus && !negative {
             number.insert(0, '+');
         } else if negative {
             number.insert(0, '-');
         }
-        if width > number.len() {
-            let padding = width - number.len();
-            if left {
-                number.push_str(&" ".repeat(padding));
-            } else if zero {
+        let this_suffix = if suffix_added { "" } else { suffix };
+        suffix_added = true;
+        if left {
+            number.push_str(this_suffix);
+            if width > number.len() {
+                number.push_str(&" ".repeat(width - number.len()));
+            }
+        } else if zero {
+            if width > number.len() {
                 let sign_len = usize::from(number.starts_with('-') || number.starts_with('+'));
-                number.insert_str(sign_len, &"0".repeat(padding));
-            } else {
+                number.insert_str(sign_len, &"0".repeat(width - number.len()));
+            }
+            number.push_str(this_suffix);
+        } else {
+            if width > number.len() + this_suffix.len() {
+                let padding = width - number.len() - this_suffix.len();
                 number.insert_str(0, &" ".repeat(padding));
             }
+            number.push_str(this_suffix);
         }
         out.push_str(&number);
+    }
+    if !suffix_added {
+        out.push_str(suffix);
     }
     out
 }
@@ -556,11 +619,44 @@ fn format_number(input: &str, cfg: &Config) -> Result<String, String> {
     }
 
     let (value_string, label) = if let Some(fmt) = &cfg.format {
-        let divisor = den.checked_mul(power(base, index)).unwrap_or(u128::MAX);
-        let scaled = (num as f64) / (divisor as f64);
-        let label = unit_label(cfg.to, index);
-        let text = apply_format(fmt, scaled, negative, label.len() + cfg.suffix.len());
-        (text, label.to_string())
+        let precision = format_precision(fmt);
+        let factor = power(10, precision);
+        if cfg.to == Mode::None {
+            let numerator = num.checked_mul(factor).unwrap_or(u128::MAX);
+            let scaled = round_value(numerator, den, cfg.round, negative);
+            let text = apply_format(fmt, scaled, negative && num != 0, &cfg.suffix);
+            (text, String::new())
+        } else {
+            // GNU rounds the input to an integer first (using --round), then
+            // picks the unit from that integer and rounds again at the
+            // precision requested by the format.  Its internal scale is at
+            // most 10^3, so higher precisions are padded with zeros.
+            let rounded = round_value(num, den, cfg.round, negative);
+            let mut idx = 0usize;
+            while idx < max_index && rounded >= power(base, idx + 1) {
+                idx += 1;
+            }
+            let round_precision = precision.min(3);
+            let factor = power(10, round_precision);
+            let limit = base.checked_mul(factor).unwrap_or(u128::MAX);
+            let (scaled, label) = loop {
+                let divisor = power(base, idx);
+                let numerator = rounded.checked_mul(factor).unwrap_or(u128::MAX);
+                let scaled = round_value(numerator, divisor, cfg.round, negative);
+                let label = unit_label(cfg.to, idx);
+                if idx < max_index && scaled >= limit {
+                    idx += 1;
+                    continue;
+                }
+                break (scaled, label.to_string());
+            };
+            let padded = scaled
+                .checked_mul(power(10, precision - round_precision))
+                .unwrap_or(u128::MAX);
+            let suffix = format!("{label}{}", cfg.suffix);
+            let text = apply_format(fmt, padded, negative && rounded != 0, &suffix);
+            (text, label)
+        }
     } else if cfg.to == Mode::None {
         let result = round_value(num, den, cfg.round, negative);
         let mut text = if negative && result != 0 {
@@ -618,7 +714,11 @@ fn format_number(input: &str, cfg: &Config) -> Result<String, String> {
         }
     };
 
-    let mut out = format!("{value_string}{label}{}", cfg.suffix);
+    let mut out = if cfg.format.is_some() {
+        value_string
+    } else {
+        format!("{value_string}{label}{}", cfg.suffix)
+    };
     if cfg.padding > out.len() {
         let spaces = cfg.padding - out.len();
         out.insert_str(0, &" ".repeat(spaces));
