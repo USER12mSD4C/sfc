@@ -100,6 +100,8 @@ pub struct ShellVars {
     pub arith_error: bool,
     /// Right-hand source of a division by zero, reported by bash as an error token.
     pub arith_div_zero: Option<String>,
+    /// Error token for a negative exponent in `**`.
+    pub arith_exponent_error: Option<String>,
     /// Set when an invalid braced parameter expansion is encountered.
     pub bad_subst_error: bool,
     /// Exit status of the most recent command substitution, recorded by the
@@ -213,6 +215,7 @@ impl ShellVars {
             glob_error: false,
             arith_error: false,
             arith_div_zero: None,
+            arith_exponent_error: None,
             bad_subst_error: false,
             last_cmdsub_status: None,
             last_bg_pid: 0,
