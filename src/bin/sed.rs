@@ -897,7 +897,12 @@ fn case_insensitive_pattern(pat: &str) -> String {
 /// Parse a `/regexp/[I]` address starting at `s[pos..]`. The optional
 /// uppercase `I` makes the match case-insensitive (GNU's address modifier).
 /// Returns the address and the position just past the whole address.
-fn parse_regex_at(s: &str, pos: usize, mode: Mode) -> Result<Option<(Address, usize)>, String> {
+fn parse_regex_at(
+    s: &str,
+    pos: usize,
+    mode: Mode,
+    origin: usize,
+) -> Result<Option<(Address, usize)>, String> {
     let bytes = s.as_bytes();
     if bytes.get(pos) != Some(&b'/') {
         return Ok(None);
@@ -922,7 +927,8 @@ fn parse_regex_at(s: &str, pos: usize, mode: Mode) -> Result<Option<(Address, us
         } else {
             pat.to_string()
         };
-        let re = Regex::new(&pattern, mode).map_err(|e| format!("invalid regex: {e}"))?;
+        let re = Regex::compile_strict(&pattern, mode)
+            .map_err(|e| expr_error(origin, end, &e.message))?;
         Address::Regex(re)
     };
     Ok(Some((addr, next)))
@@ -944,7 +950,7 @@ fn parse_instruction(raw: &str, mode: Mode, origin: usize) -> Result<Instruction
 
     match bytes.first() {
         Some(b'/') => {
-            if let Some((addr, next)) = parse_regex_at(s, 0, mode)? {
+            if let Some((addr, next)) = parse_regex_at(s, 0, mode, origin)? {
                 start_addr = Some(addr);
                 pos = next;
             }
@@ -973,7 +979,7 @@ fn parse_instruction(raw: &str, mode: Mode, origin: usize) -> Result<Instruction
         pos = skip_address_ws(bytes, pos + 1);
         let rest_start = pos;
         if bytes.get(pos) == Some(&b'/') {
-            if let Some((addr, next)) = parse_regex_at(&s[rest_start..], 0, mode)? {
+            if let Some((addr, next)) = parse_regex_at(&s[rest_start..], 0, mode, origin + rest_start)? {
                 end_addr = Some(addr);
                 pos = rest_start + next;
             }
@@ -1076,7 +1082,10 @@ fn parse_instruction(raw: &str, mode: Mode, origin: usize) -> Result<Instruction
                 }
             }
             let pattern = if ignore_case { case_insensitive_pattern(pat) } else { pat.to_string() };
-            let re = Regex::new(&pattern, mode).map_err(|e| format!("invalid regex: {e}"))?;
+            let re = Regex::compile_strict(&pattern, mode).map_err(|e| {
+                // GNU points at the closing delimiter of the `s` command.
+                expr_error(origin, flags_pos.saturating_sub(1), &e.message)
+            })?;
             Command::Substitute {
                 re,
                 repl: repl.to_string(),

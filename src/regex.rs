@@ -7,6 +7,8 @@
 //! inline case-insensitive flags and zero-width lookaround assertions.
 //! No external regex crate.
 
+use std::fmt;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Bre,
@@ -14,6 +16,26 @@ pub enum Mode {
     /// ERE-like syntax plus Perl zero-width assertions (`(?=...)`, `(?<=...)`).
     Perl,
 }
+
+/// A regex compilation error with a 0-based character offset into the pattern.
+///
+/// `Regex::new` keeps its string-based API for existing callers; tools that
+/// need GNU-style diagnostics (sed) use the structured error instead.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RegexError {
+    /// 0-based offset of the offending character in the compiled pattern.
+    pub pos: usize,
+    /// GNU-compatible message, without a program-name prefix.
+    pub message: String,
+}
+
+impl fmt::Display for RegexError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for RegexError {}
 
 #[derive(Clone)]
 enum ClassItem {
@@ -188,16 +210,34 @@ struct Parser {
     groups: usize,
     /// Current inline case-insensitivity state (Perl mode only).
     ci: bool,
+    /// sed requires GNU's strict quantifier/interval validation; grep stays
+    /// lenient about malformed braces and leading quantifiers.
+    strict: bool,
 }
 
 impl Parser {
-    fn new(pattern: &str, mode: Mode) -> Self {
+    fn new(pattern: &str, mode: Mode, strict: bool) -> Self {
         Self {
             chars: pattern.chars().collect(),
             pos: 0,
             mode,
             groups: 0,
             ci: false,
+            strict,
+        }
+    }
+
+    fn error(&self, message: impl Into<String>) -> RegexError {
+        RegexError {
+            pos: self.pos,
+            message: message.into(),
+        }
+    }
+
+    fn error_at(&self, pos: usize, message: impl Into<String>) -> RegexError {
+        RegexError {
+            pos,
+            message: message.into(),
         }
     }
 
@@ -237,12 +277,12 @@ impl Parser {
         c
     }
 
-    fn parse(&mut self) -> Result<Ast, String> {
+    fn parse(&mut self) -> Result<Ast, RegexError> {
         let ast = self.parse_alt()?;
         Ok(ast)
     }
 
-    fn parse_alt(&mut self) -> Result<Ast, String> {
+    fn parse_alt(&mut self) -> Result<Ast, RegexError> {
         let mut branches = vec![self.parse_concat()?];
         loop {
             let is_alt = match self.mode {
@@ -262,13 +302,10 @@ impl Parser {
         }
     }
 
-    fn parse_concat(&mut self) -> Result<Ast, String> {
+    fn parse_concat(&mut self) -> Result<Ast, RegexError> {
         let mut items = Vec::new();
-        loop {
-            let c = match self.peek() {
-                Some(c) => c,
-                None => break,
-            };
+        let mut can_quantify = false;
+        while let Some(c) = self.peek() {
             let stops = match self.mode {
                 Mode::Ere | Mode::Perl => c == '|' || c == ')',
                 Mode::Bre => {
@@ -280,7 +317,12 @@ impl Parser {
             if stops {
                 break;
             }
-            items.push(self.parse_repeat()?);
+            if !can_quantify && self.starts_quantifier() {
+                return Err(self.error("Invalid preceding regular expression"));
+            }
+            let item = self.parse_repeat()?;
+            can_quantify = ast_accepts_quantifier(&item);
+            items.push(item);
         }
         if items.is_empty() {
             Ok(Ast::Empty)
@@ -291,69 +333,90 @@ impl Parser {
         }
     }
 
-    fn parse_repeat(&mut self) -> Result<Ast, String> {
-        let atom = self.parse_atom()?;
-        let mut quant: Option<(usize, Option<usize>)> = None;
+    /// True when a quantifier starts here. In BRE a leading `*`, `\+`, `\?`
+    /// or `\{` is an ordinary literal, so only ERE/Perl reject it.
+    fn starts_quantifier(&self) -> bool {
         match self.mode {
             Mode::Ere | Mode::Perl => match self.peek() {
-                Some('*') => {
-                    self.pos += 1;
-                    quant = Some((0, None));
-                }
-                Some('+') => {
-                    self.pos += 1;
-                    quant = Some((1, None));
-                }
-                Some('?') => {
-                    self.pos += 1;
-                    quant = Some((0, Some(1)));
-                }
-                Some('{') => {
-                    if let Some((next, m, n)) = parse_interval(&self.chars, self.pos) {
-                        self.pos = next;
-                        quant = Some((m, n));
-                    }
-                }
-                _ => {}
+                Some('*') | Some('+') | Some('?') => true,
+                Some('{') => matches!(
+                    parse_interval(&self.chars, self.pos, self.mode, false),
+                    Ok(Some(_))
+                ),
+                _ => false,
             },
-            Mode::Bre => match (self.peek(), self.chars.get(self.pos + 1)) {
-                (Some('*'), _) => {
-                    self.pos += 1;
-                    quant = Some((0, None));
-                }
-                (Some('\\'), Some('+')) => {
-                    self.pos += 2;
-                    quant = Some((1, None));
-                }
-                (Some('\\'), Some('?')) => {
-                    self.pos += 2;
-                    quant = Some((0, Some(1)));
-                }
-                (Some('\\'), Some('{')) => {
-                    if let Some((next, m, n)) = parse_interval(&self.chars, self.pos + 1) {
-                        self.pos = next;
-                        quant = Some((m, n));
-                    }
-                }
-                _ => {}
-            },
+            Mode::Bre => false,
         }
-        let Some((min, max)) = quant else {
-            return Ok(atom);
-        };
-        let greedy = if self.peek() == Some('?')
-            && matches!(self.mode, Mode::Ere | Mode::Perl)
-        {
-            self.pos += 1;
-            false
-        } else {
-            true
-        };
-        Ok(Ast::Repeat(Box::new(atom), min, max, greedy))
     }
 
-    fn parse_atom(&mut self) -> Result<Ast, String> {
-        let c = self.next().ok_or("unexpected end of pattern")?;
+    /// Consume one quantifier if present. `allowed` is false immediately after
+    /// a zero-width atom or at the start of a concatenation.
+    fn take_quantifier(
+        &mut self,
+        allowed: bool,
+    ) -> Result<Option<(usize, Option<usize>)>, RegexError> {
+        let start = self.pos;
+        let (next, min, max) = match self.mode {
+            Mode::Ere | Mode::Perl => match self.peek() {
+                Some('*') => (start + 1, 0, None),
+                Some('+') => (start + 1, 1, None),
+                Some('?') => (start + 1, 0, Some(1)),
+                Some('{') => match parse_interval(&self.chars, start, self.mode, self.strict)? {
+                    Some((next, m, n)) => (next, m, n),
+                    None => return Ok(None),
+                },
+                _ => return Ok(None),
+            },
+            Mode::Bre => match (self.peek(), self.chars.get(self.pos + 1)) {
+                (Some('*'), _) => (start + 1, 0, None),
+                (Some('\\'), Some('+')) => (start + 2, 1, None),
+                (Some('\\'), Some('?')) => (start + 2, 0, Some(1)),
+                (Some('\\'), Some('{')) => {
+                    match parse_interval(&self.chars, start + 1, self.mode, self.strict)? {
+                        Some((next, m, n)) => (next, m, n),
+                        None => return Ok(None),
+                    }
+                }
+                _ => return Ok(None),
+            },
+        };
+        if !allowed {
+            // In BRE a quantifier after a zero-width atom is an ordinary
+            // literal (`^*` means `^\*`), while ERE/Perl reject it.
+            if self.mode == Mode::Bre {
+                return Ok(None);
+            }
+            return Err(self.error_at(start, "Invalid preceding regular expression"));
+        }
+        self.pos = next;
+        Ok(Some((min, max)))
+    }
+
+    /// Apply all quantifiers following one atom. GNU ERE treats a second
+    /// quantifier as a nested repetition (`a**` == `(a*)*`); only Perl mode
+    /// uses `?` immediately after a quantifier as a lazy modifier.
+    fn parse_repeat(&mut self) -> Result<Ast, RegexError> {
+        let atom = self.parse_atom()?;
+        let mut ast = atom;
+        let mut allowed = ast_accepts_quantifier(&ast);
+        while let Some((min, max)) = self.take_quantifier(allowed)? {
+            let greedy = if self.mode == Mode::Perl && self.peek() == Some('?') {
+                self.pos += 1;
+                false
+            } else {
+                true
+            };
+            ast = Ast::Repeat(Box::new(ast), min, max, greedy);
+            allowed = true;
+        }
+        Ok(ast)
+    }
+
+    fn parse_atom(&mut self) -> Result<Ast, RegexError> {
+        let c = match self.next() {
+            Some(c) => c,
+            None => return Err(self.error("unexpected end of pattern")),
+        };
         let ast = match c {
             '^' => Ast::Bol,
             '$' if self.peek().is_none() || matches!(self.mode, Mode::Ere | Mode::Perl) => {
@@ -371,7 +434,7 @@ impl Parser {
                 self.pos += 2;
                 let inner = self.parse_alt()?;
                 if self.next() != Some(')') {
-                    return Err("unmatched lookahead assertion".to_string());
+                    return Err(self.error("unmatched lookahead assertion"));
                 }
                 let sub = Regex::compile_ast(&inner, 2 * (self.groups + 1), self.mode);
                 if neg { Ast::NegLookAhead(sub) } else { Ast::LookAhead(sub) }
@@ -387,7 +450,7 @@ impl Parser {
                 self.pos += 3;
                 let inner = self.parse_alt()?;
                 if self.next() != Some(')') {
-                    return Err("unmatched lookbehind assertion".to_string());
+                    return Err(self.error("unmatched lookbehind assertion"));
                 }
                 let sub = Regex::compile_ast(&inner, 2 * (self.groups + 1), self.mode);
                 if neg { Ast::NegLookBehind(sub) } else { Ast::LookBehind(sub) }
@@ -402,7 +465,7 @@ impl Parser {
                     self.ci = ci;
                     let inner = self.parse_alt()?;
                     if self.next() != Some(')') {
-                        return Err("unmatched inline flag group".to_string());
+                        return Err(self.error("unmatched inline flag group"));
                     }
                     self.ci = outer;
                     Ast::Case(Box::new(inner), ci)
@@ -419,7 +482,7 @@ impl Parser {
                 self.pos += 2;
                 let inner = self.parse_alt()?;
                 if self.next() != Some(')') {
-                    return Err("unmatched '(?:'".to_string());
+                    return Err(self.error("unmatched '(?:'"));
                 }
                 inner
             }
@@ -428,12 +491,12 @@ impl Parser {
                 let g = self.groups;
                 let inner = self.parse_alt()?;
                 if self.next() != Some(')') {
-                    return Err("unmatched '('".to_string());
+                    return Err(self.error("unmatched '('"));
                 }
                 Ast::Group(g, Box::new(inner))
             }
             ')' if matches!(self.mode, Mode::Ere | Mode::Perl) => {
-                return Err("unmatched ')'".to_string())
+                return Err(self.error("unmatched ')'"))
             }
             '\\' => self.parse_escape()?,
             other => Ast::Lit(other),
@@ -447,8 +510,11 @@ impl Parser {
         })
     }
 
-    fn parse_escape(&mut self) -> Result<Ast, String> {
-        let c = self.next().ok_or("trailing backslash")?;
+    fn parse_escape(&mut self) -> Result<Ast, RegexError> {
+        let c = match self.next() {
+            Some(c) => c,
+            None => return Err(self.error("trailing backslash")),
+        };
         let ast = match c {
             'd' => Ast::Class(CharClass {
                 negate: false,
@@ -488,17 +554,17 @@ impl Parser {
                 let g = self.groups;
                 let inner = self.parse_alt()?;
                 if self.next() != Some('\\') || self.next() != Some(')') {
-                    return Err("unmatched \\(".to_string());
+                    return Err(self.error("unmatched \\("));
                 }
                 Ast::Group(g, Box::new(inner))
             }
-            ')' if self.mode == Mode::Bre => return Err("unmatched \\)".to_string()),
+            ')' if self.mode == Mode::Bre => return Err(self.error("unmatched \\)")),
             other => Ast::Lit(other),
         };
         Ok(ast)
     }
 
-    fn parse_class(&mut self) -> Result<CharClass, String> {
+    fn parse_class(&mut self) -> Result<CharClass, RegexError> {
         let mut negate = false;
         if self.peek() == Some('^') {
             negate = true;
@@ -518,8 +584,10 @@ impl Parser {
                 let rest: String = self.chars[self.pos + 2..].iter().collect();
                 if let Some(end) = rest.find(":]") {
                     let name = &rest[..end];
-                    let p = Posix::parse(name)
-                        .ok_or_else(|| format!("invalid character class '{name}'"))?;
+                    let p = match Posix::parse(name) {
+                        Some(p) => p,
+                        None => return Err(self.error(format!("invalid character class '{name}'"))),
+                    };
                     self.pos += 4 + end;
                     items.push(ClassItem::Posix(p));
                     continue;
@@ -534,13 +602,19 @@ impl Parser {
                 items.push(ClassItem::Char(start));
             }
         }
-        Err("unterminated character class".to_string())
+        Err(self.error("unterminated character class"))
     }
 
-    fn class_char(&mut self) -> Result<char, String> {
-        let c = self.next().ok_or("unterminated character class")?;
+    fn class_char(&mut self) -> Result<char, RegexError> {
+        let c = match self.next() {
+            Some(c) => c,
+            None => return Err(self.error("unterminated character class")),
+        };
         if c == '\\' {
-            let e = self.next().ok_or("trailing backslash in class")?;
+            let e = match self.next() {
+                Some(e) => e,
+                None => return Err(self.error("trailing backslash in class")),
+            };
             Ok(match e {
                 'n' => '\n',
                 't' => '\t',
@@ -553,41 +627,92 @@ impl Parser {
     }
 }
 
-fn parse_interval(chars: &[char], mut pos: usize) -> Option<(usize, usize, Option<usize>)> {
-    // chars[pos] == '{'
-    pos += 1;
-    let start = pos;
-    while pos < chars.len() && chars[pos].is_ascii_digit() {
-        pos += 1;
+/// Zero-width atoms cannot be quantified in GNU ERE.
+fn ast_accepts_quantifier(ast: &Ast) -> bool {
+    match ast {
+        Ast::Bol
+        | Ast::Eol
+        | Ast::WordBoundary(_)
+        | Ast::Empty
+        | Ast::LookAhead(_)
+        | Ast::LookBehind(_)
+        | Ast::NegLookAhead(_)
+        | Ast::NegLookBehind(_)
+        | Ast::ResetStart => false,
+        Ast::Case(child, _) => ast_accepts_quantifier(child),
+        _ => true,
     }
-    if pos == start {
-        return None;
+}
+
+/// Parse the interval starting at `pos` (which points at `{`).
+///
+/// `strict` selects sed's GNU validation: every brace that is not a valid
+/// interval is an error. Non-strict (grep) keeps malformed braces as literals,
+/// except for an empty interval or reversed bounds, which GNU rejects too.
+fn parse_interval(
+    chars: &[char],
+    pos: usize,
+    _mode: Mode,
+    strict: bool,
+) -> Result<Option<(usize, usize, Option<usize>)>, RegexError> {
+    let content_start = pos + 1;
+    let mut close = None;
+    let mut j = content_start;
+    while j < chars.len() {
+        if chars[j] == '}' {
+            close = Some((j, 1));
+            break;
+        }
+        // BRE closes intervals with `\}`, but accepting it in ERE too keeps
+        // previously working patterns working.
+        if chars[j] == '\\' && chars.get(j + 1) == Some(&'}') {
+            close = Some((j, 2));
+            break;
+        }
+        j += 1;
     }
-    let min: usize = chars[start..pos].iter().collect::<String>().parse().ok()?;
-    let max = if chars.get(pos) == Some(&',') {
-        pos += 1;
-        let s2 = pos;
-        while pos < chars.len() && chars[pos].is_ascii_digit() {
-            pos += 1;
+    let Some((close_at, close_len)) = close else {
+        if strict {
+            return Err(RegexError {
+                pos,
+                message: "Unmatched \\{".to_string(),
+            });
         }
-        if pos == s2 {
-            None
-        } else {
-            Some(chars[s2..pos].iter().collect::<String>().parse().ok()?)
-        }
-    } else {
-        Some(min)
+        return Ok(None);
     };
-    // In BRE the closing brace of an interval is escaped (`\{2\}`); in ERE
-    // and Perl mode it is a plain `}`.
-    if chars.get(pos) == Some(&'}') {
-        pos += 1;
-    } else if chars.get(pos) == Some(&'\\') && chars.get(pos + 1) == Some(&'}') {
-        pos += 2;
-    } else {
-        return None;
+
+    let content: String = chars[content_start..close_at].iter().collect();
+    let mut fields = content.split(',');
+    let min_text = fields.next().unwrap_or("");
+    let max_text = fields.next();
+    let too_many_commas = fields.next().is_some();
+    let digits = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit());
+    let max_ok = match max_text {
+        None => true,
+        Some(s) => s.is_empty() || digits(s),
+    };
+    let valid = digits(min_text) && !too_many_commas && max_ok;
+
+    let invalid = |message: &str| RegexError {
+        pos,
+        message: message.to_string(),
+    };
+    if !valid {
+        if strict || content.is_empty() {
+            return Err(invalid("Invalid content of \\{\\}"));
+        }
+        return Ok(None);
     }
-    Some((pos, min, max))
+    let min: usize = min_text.parse().map_err(|_| invalid("Invalid content of \\{\\}"))?;
+    let max = match max_text {
+        None => Some(min),
+        Some("") => None,
+        Some(text) => Some(text.parse().map_err(|_| invalid("Invalid content of \\{\\}"))?),
+    };
+    if max.is_some_and(|n| min > n) {
+        return Err(invalid("Invalid content of \\{\\}"));
+    }
+    Ok(Some((close_at + close_len, min, max)))
 }
 
 struct Compiler {
@@ -806,9 +931,24 @@ fn ast_max_width(ast: &Ast) -> usize {
 }
 
 impl Regex {
-    /// Compile `pattern`.  Invalid patterns return an error string.
+    /// Compile `pattern` with grep-compatible (lenient) brace handling.
+    /// Invalid patterns return an error string for existing callers.
     pub fn new(pattern: &str, mode: Mode) -> Result<Self, String> {
-        let mut parser = Parser::new(pattern, mode);
+        Self::compile(pattern, mode).map_err(|e| e.message)
+    }
+
+    /// Compile with grep's lenient interval rules.
+    pub fn compile(pattern: &str, mode: Mode) -> Result<Self, RegexError> {
+        Self::compile_with(pattern, mode, false)
+    }
+
+    /// Compile with sed's strict GNU quantifier/interval validation.
+    pub fn compile_strict(pattern: &str, mode: Mode) -> Result<Self, RegexError> {
+        Self::compile_with(pattern, mode, true)
+    }
+
+    fn compile_with(pattern: &str, mode: Mode, strict: bool) -> Result<Self, RegexError> {
+        let mut parser = Parser::new(pattern, mode, strict);
         let ast = parser.parse()?;
         let cap_base = 2 * (parser.groups + 1);
         let mut re = Self::compile_ast(&ast, cap_base, mode);

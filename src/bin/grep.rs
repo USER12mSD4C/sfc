@@ -836,7 +836,7 @@ fn main() -> ExitCode {
             }) {
                 Ok(re) => matcher.regexes.push(re),
                 Err(e) => {
-                    eprintln!("grep: invalid regular expression: {e}");
+                    eprintln!("grep: {e}");
                     return ExitCode::from(2);
                 }
             },
