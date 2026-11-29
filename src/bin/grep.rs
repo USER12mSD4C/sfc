@@ -1,4 +1,5 @@
 use sfc::regex::{char_ranges_to_bytes, Mode, Regex};
+use std::borrow::Cow;
 use std::fs;
 use std::io::{self, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
@@ -80,6 +81,7 @@ struct Options {
     files_with: bool,
     files_without: bool,
     quiet: bool,
+    suppress_errors: bool,
     max_count: Option<usize>,
     null_filename: bool,
     binary_mode: BinaryMode,
@@ -117,6 +119,7 @@ impl Default for Options {
             files_with: false,
             files_without: false,
             quiet: false,
+            suppress_errors: false,
             max_count: None,
             null_filename: false,
             binary_mode: BinaryMode::Binary,
@@ -154,6 +157,46 @@ fn parse_binary_mode(v: &str) -> BinaryMode {
         "text" => BinaryMode::Text,
         "without-match" => BinaryMode::WithoutMatch,
         _ => usage(&format!("invalid argument '{v}' for '--binary-files'")),
+    }
+}
+
+/// GNU names the offending value in context-length diagnostics.
+fn parse_context(v: &str) -> usize {
+    match v.parse() {
+        Ok(n) => n,
+        Err(_) => {
+            eprintln!("grep: {v}: invalid context length argument");
+            std::process::exit(2);
+        }
+    }
+}
+
+/// `io::Error` appends ` (os error N)`; GNU reports only the strerror text.
+fn clean_error(e: &io::Error) -> String {
+    let text = e.to_string();
+    match text.rfind(" (os error ") {
+        Some(i) => text[..i].to_string(),
+        None => text,
+    }
+}
+
+/// `-s` hides file/operand diagnostics but never changes the exit status.
+fn report_error(opts: &Options, msg: &str) {
+    if !opts.suppress_errors {
+        eprintln!("grep: {msg}");
+    }
+}
+
+/// Count lines carry a file name when several operands were given (or -H).
+fn count_prefix(opts: &Options, name: &str, multi: bool) -> String {
+    if opts.with_filename.unwrap_or(multi) && !name.is_empty() {
+        if opts.null_filename {
+            format!("{name}\0")
+        } else {
+            format!("{name}:")
+        }
+    } else {
+        String::new()
     }
 }
 
@@ -203,6 +246,7 @@ fn parse_args() -> Options {
             "-l" | "--files-with-matches" => o.files_with = true,
             "-L" | "--files-without-match" => o.files_without = true,
             "-q" | "--quiet" | "--silent" => o.quiet = true,
+            "-s" | "--no-messages" => o.suppress_errors = true,
             "-m" | "--max-count" => {
                 let v = val!();
                 o.max_count = Some(v.parse().unwrap_or_else(|_| usage("invalid max count")));
@@ -225,17 +269,17 @@ fn parse_args() -> Options {
             "-f" | "--file" => o.pattern_files.push(PathBuf::from(val!())),
             "-A" | "--after-context" => {
                 let v = val!();
-                o.after = v.parse().unwrap_or_else(|_| usage("invalid context length"));
+                o.after = parse_context(&v);
                 o.context_requested = true;
             }
             "-B" | "--before-context" => {
                 let v = val!();
-                o.before = v.parse().unwrap_or_else(|_| usage("invalid context length"));
+                o.before = parse_context(&v);
                 o.context_requested = true;
             }
             "-C" | "--context" => {
                 let v = val!();
-                o.before = v.parse().unwrap_or_else(|_| usage("invalid context length"));
+                o.before = parse_context(&v);
                 o.after = o.before;
                 o.context_requested = true;
             }
@@ -282,6 +326,20 @@ fn parse_args() -> Options {
                 let v = &a[12..];
                 o.max_count = Some(v.parse().unwrap_or_else(|_| usage("invalid max count")));
             }
+            _ if a.starts_with("--after-context=") => {
+                o.after = parse_context(&a[16..]);
+                o.context_requested = true;
+            }
+            _ if a.starts_with("--before-context=") => {
+                o.before = parse_context(&a[17..]);
+                o.context_requested = true;
+            }
+            _ if a.starts_with("--context=") => {
+                let n = parse_context(&a[10..]);
+                o.before = n;
+                o.after = n;
+                o.context_requested = true;
+            }
             _ if a.starts_with('-') && a.len() > 1 => {
                 let mut chars = a[1..].chars().peekable();
                 while let Some(c) = chars.next() {
@@ -297,6 +355,7 @@ fn parse_args() -> Options {
                         'l' => o.files_with = true,
                         'L' => o.files_without = true,
                         'q' => o.quiet = true,
+                        's' => o.suppress_errors = true,
                         'm' => {
                             let rest: String = chars.clone().collect();
                             let v = if rest.is_empty() { val!() } else { rest };
@@ -325,7 +384,7 @@ fn parse_args() -> Options {
                             } else if c == 'f' {
                                 o.pattern_files.push(PathBuf::from(v));
                             } else {
-                                let n = v.parse().unwrap_or_else(|_| usage("invalid context length"));
+                                let n = parse_context(&v);
                                 if c == 'A' {
                                     o.after = n;
                                 } else if c == 'B' {
@@ -358,7 +417,9 @@ fn parse_args() -> Options {
                 }
             }
             Err(e) => {
-                eprintln!("grep: {}: {}", p.display(), e);
+                // GNU treats a missing pattern file as an option error; -s
+                // does not suppress it.
+                eprintln!("grep: {}: {}", p.display(), clean_error(&e));
                 std::process::exit(2);
             }
         }
@@ -501,12 +562,20 @@ fn file_selected(opts: &Options, name: &str) -> bool {
     selected
 }
 
-fn collect_files(opts: &Options) -> Vec<PathBuf> {
-    fn walk(dir: &Path, opts: &Options, out: &mut Vec<PathBuf>) {
+/// Error inputs stay in operand order so `-c` prints a directory's zero
+/// count at the same position GNU does.
+enum Input {
+    File(PathBuf),
+    DirError(PathBuf),
+    WalkError(PathBuf, String),
+}
+
+fn collect_files(opts: &Options) -> Vec<Input> {
+    fn walk(dir: &Path, opts: &Options, out: &mut Vec<Input>) {
         let rd = match fs::read_dir(dir) {
             Ok(rd) => rd,
             Err(e) => {
-                eprintln!("grep: {}: {}", dir.display(), e);
+                out.push(Input::WalkError(dir.to_path_buf(), clean_error(&e)));
                 return;
             }
         };
@@ -533,7 +602,7 @@ fn collect_files(opts: &Options) -> Vec<PathBuf> {
                     walk(&path, opts, out);
                 }
             } else if file_selected(opts, &name) {
-                out.push(path);
+                out.push(Input::File(path));
             }
         }
     }
@@ -543,6 +612,8 @@ fn collect_files(opts: &Options) -> Vec<PathBuf> {
         if p.is_dir() {
             if opts.recursive {
                 walk(p, opts, &mut out);
+            } else {
+                out.push(Input::DirError(p.clone()));
             }
         } else {
             let name = p
@@ -551,7 +622,7 @@ fn collect_files(opts: &Options) -> Vec<PathBuf> {
                 .unwrap_or_else(|| p.to_string_lossy().into_owned());
             // A lone `-` denotes stdin, which glob options never filter.
             if p.as_os_str() == "-" || file_selected(opts, &name) {
-                out.push(p.clone());
+                out.push(Input::File(p.clone()));
             }
         }
     }
@@ -635,20 +706,7 @@ fn emit_hits<W: Write>(
 ) -> io::Result<bool> {
     let matched = all.iter().filter(|h| !h.ranges.is_empty()).count();
     if opts.count {
-        writeln!(
-            out,
-            "{}{}",
-            if opts.with_filename.unwrap_or(multi) && !name.is_empty() {
-                if opts.null_filename {
-                    format!("{name}\0")
-                } else {
-                    format!("{name}:")
-                }
-            } else {
-                String::new()
-            },
-            matched
-        )?;
+        writeln!(out, "{}{}", count_prefix(opts, name, multi), matched)?;
         return Ok(true);
     }
     let sep = if opts.null_data { 0 } else { b'\n' };
@@ -689,7 +747,9 @@ fn emit_hits<W: Write>(
                 // With -o GNU prints only the matching ranges; context lines
                 // are suppressed but still occupy `printed` so that gaps
                 // between groups are detected.
-                if !is_context {
+                // GNU has no matching subrange for an inverted match, so
+                // `-o -v` emits nothing (counts are unaffected).
+                if !is_context && !opts.invert {
                     for &(a, b) in &h.ranges {
                         out.write_all(p.as_bytes())?;
                         out.write_all(&h.text[a..b])?;
@@ -712,6 +772,16 @@ fn emit_hits<W: Write>(
 fn is_binary(data: &[u8]) -> bool {
     let limit = data.len().min(8192);
     data[..limit].contains(&0)
+}
+
+/// When counting a binary file GNU treats NUL as a line delimiter as well
+/// as newline, so `a\0b\nc\n` has three lines.
+fn count_view<'a>(data: &'a [u8], binary: bool, count: bool) -> Cow<'a, [u8]> {
+    if binary && count {
+        Cow::Owned(data.iter().map(|&b| if b == 0 { b'\n' } else { b }).collect())
+    } else {
+        Cow::Borrowed(data)
+    }
 }
 
 fn lower_pattern(p: &str) -> String {
@@ -781,7 +851,14 @@ fn main() -> ExitCode {
     }
 
     let had_file_args = !opts.files.is_empty();
-    let files = collect_files(&opts);
+    let inputs = collect_files(&opts);
+    let files: Vec<PathBuf> = inputs
+        .iter()
+        .filter_map(|i| match i {
+            Input::File(p) => Some(p.clone()),
+            _ => None,
+        })
+        .collect();
     // GNU prefixes matches with the file name whenever a directory is
     // searched recursively, even if only one file ends up being scanned.
     let searched_dir = opts.recursive && opts.files.iter().any(|p| p.is_dir());
@@ -797,27 +874,31 @@ fn main() -> ExitCode {
     // a group separator before the first group of a later input.
     let mut any_output = false;
 
-    if files.is_empty() && had_file_args {
+    if inputs.is_empty() && had_file_args {
         // Explicit operands were filtered out by --include/--exclude; GNU
         // does not fall back to stdin in that case.
         return ExitCode::from(1);
     }
 
-    if files.is_empty() {
+    if inputs.is_empty() {
         let name = "";
         let mut data = Vec::new();
         if let Err(e) = io::stdin().lock().read_to_end(&mut data) {
-            eprintln!("grep: {e}");
+            report_error(&opts, &clean_error(&e));
             return ExitCode::from(2);
         }
         let binary = !opts.null_data && is_binary(&data) && opts.binary_mode != BinaryMode::Text;
         if binary && opts.binary_mode == BinaryMode::WithoutMatch {
+            if opts.count {
+                writeln!(out, "0").ok();
+            }
             return ExitCode::from(1);
         }
-        let hits = match scan(Cursor::new(&data), &matcher, if opts.null_data { 0 } else { b'\n' }) {
+        let view = count_view(&data, binary, opts.count);
+        let hits = match scan(Cursor::new(&*view), &matcher, if opts.null_data { 0 } else { b'\n' }) {
             Ok(h) => h,
             Err(e) => {
-                eprintln!("grep: {e}");
+                report_error(&opts, &clean_error(&e));
                 return ExitCode::from(2);
             }
         };
@@ -832,34 +913,54 @@ fn main() -> ExitCode {
             } else if opts.files_without && !matched {
                 writeln!(out, "(standard input)").ok();
             }
-        } else if binary && matched {
+        } else if binary && matched && !opts.count {
+            // GNU reports binary matches even when -s suppresses other errors.
             eprintln!("grep: (standard input): binary file matches");
         } else {
             emit_hits(&mut out, &opts, name, &hits, multi, false).ok();
         }
     } else {
-        for path in &files {
+        for input in &inputs {
+            let path = match input {
+                Input::File(p) => p,
+                Input::DirError(p) => {
+                    report_error(&opts, &format!("{}: Is a directory", p.display()));
+                    if opts.count {
+                        writeln!(out, "{}0", count_prefix(&opts, &p.to_string_lossy(), multi)).ok();
+                    }
+                    had_error = true;
+                    continue;
+                }
+                Input::WalkError(p, msg) => {
+                    report_error(&opts, &format!("{}: {msg}", p.display()));
+                    had_error = true;
+                    continue;
+                }
+            };
             let data = match fs::read(path) {
                 Ok(d) => d,
                 Err(e) => {
-                    eprintln!("grep: {}: {}", path.display(), e);
+                    report_error(&opts, &format!("{}: {}", path.display(), clean_error(&e)));
                     had_error = true;
                     continue;
                 }
             };
             let name = path.to_string_lossy().into_owned();
             let binary = !opts.null_data && is_binary(&data) && opts.binary_mode != BinaryMode::Text;
-            let hits = match scan(Cursor::new(&data), &matcher, if opts.null_data { 0 } else { b'\n' }) {
+            let view = count_view(&data, binary, opts.count);
+            let hits = match scan(Cursor::new(&*view), &matcher, if opts.null_data { 0 } else { b'\n' }) {
                 Ok(h) => h,
                 Err(e) => {
-                    eprintln!("grep: {}: {}", path.display(), e);
+                    report_error(&opts, &format!("{}: {}", path.display(), clean_error(&e)));
                     had_error = true;
                     continue;
                 }
             };
             let matched = !hits.iter().all(|h| h.ranges.is_empty());
             if binary && opts.binary_mode == BinaryMode::WithoutMatch {
-                if opts.files_without {
+                if opts.count {
+                    writeln!(out, "{}0", count_prefix(&opts, &name, multi)).ok();
+                } else if opts.files_without {
                     if opts.null_filename {
                         out.write_all(name.as_bytes()).ok();
                         out.write_all(&[0]).ok();
@@ -891,7 +992,8 @@ fn main() -> ExitCode {
                         writeln!(out, "{name}").ok();
                     }
                 }
-            } else if binary && matched {
+            } else if binary && matched && !opts.count {
+                // Not gated by -s: GNU always announces a binary match.
                 eprintln!("grep: {name}: binary file matches");
             } else {
                 let wrote = emit_hits(
