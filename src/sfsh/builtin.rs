@@ -270,8 +270,13 @@ fn builtin_exit(args: &[String]) -> ExecResult {
 
 fn builtin_export(args: &[String], vars: &mut ShellVars) -> i32 {
     if args.len() == 1 || args.iter().any(|a| a == "-p") {
-        let mut keys: Vec<&String> = vars.exported.keys().collect();
+        let mut keys: Vec<&String> = vars
+            .exported
+            .keys()
+            .chain(vars.exported_unset.iter())
+            .collect();
         keys.sort();
+        keys.dedup();
         for k in keys {
             if let Some(v) = vars.exported.get(k) {
                 if args.len() == 1 {
@@ -281,6 +286,8 @@ fn builtin_export(args: &[String], vars: &mut ShellVars) -> i32 {
                 } else {
                     println!("declare -x {}={}", k, declare_quote(v));
                 }
+            } else {
+                println!("declare -x {}", k);
             }
         }
         return 0;
@@ -5495,6 +5502,10 @@ fn builtin_declare(args: &[String], vars: &mut ShellVars, funcs: &HashMap<String
             i += 1;
             break;
         }
+        // A bare `-` is a name, not an option flag group.
+        if arg == "-" {
+            break;
+        }
         if let Some(flags) = arg.strip_prefix('-') {
             enabled = true;
             for c in flags.chars() {
@@ -5574,6 +5585,7 @@ fn builtin_declare(args: &[String], vars: &mut ShellVars, funcs: &HashMap<String
             .vars
             .keys()
             .chain(vars.exported.keys())
+            .chain(vars.exported_unset.iter())
             .chain(vars.arrays.keys())
             .chain(vars.namerefs.keys())
             .cloned()
@@ -5649,7 +5661,9 @@ fn builtin_declare(args: &[String], vars: &mut ShellVars, funcs: &HashMap<String
                     }
                 }
             } else if !attrs.contains(&'n') {
-                if arg.contains('=') || vars.get(&name).is_none() {
+                // An attribute-only declaration does not create a value; bash
+                // leaves the scalar unset while recording its attributes.
+                if arg.contains('=') {
                     vars.set(&name, &value, attrs.contains(&'x'));
                 }
                 if attrs.contains(&'x') {
@@ -5662,6 +5676,12 @@ fn builtin_declare(args: &[String], vars: &mut ShellVars, funcs: &HashMap<String
         }
 
         if print {
+            // `-` is a special parameter for `$flags`, but `declare -p -`
+            // reports it as an unknown declaration name in bash.
+            if name == "-" {
+                eprintln!("declare: {}: not found", name);
+                return 1;
+            }
             if vars.get(&name).is_none()
                 && !vars.namerefs.contains_key(&name)
                 && !vars.arrays.contains_key(&name)

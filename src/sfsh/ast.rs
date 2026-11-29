@@ -29,6 +29,8 @@ pub enum ParamOp {
     IndirectOp(Box<ParamOp>),
     /// An invalid braced parameter expansion; carries the original expression.
     BadSubstitution(String),
+    /// An unsupported `${parameter@X}` transform; bash exits with 127.
+    BadTransform(String),
     /// `${!name[@]}`: array keys as separate words.
     Indices,
     /// `${!name[*]}`: array keys joined with the first IFS character.
@@ -240,12 +242,12 @@ fn param_op_source(op: &ParamOp) -> String {
         ParamOp::Transform(c) => format!("@{}", c),
         ParamOp::Indirect => "!".to_string(),
         ParamOp::IndirectOp(op) => format!("!{}", param_op_source(op)),
-        ParamOp::BadSubstitution(expr) => expr.clone(),
+        ParamOp::BadSubstitution(expr) | ParamOp::BadTransform(expr) => expr.clone(),
     }
 }
 
 fn param_source(name: &str, op: &Option<ParamOp>) -> String {
-    if let Some(ParamOp::BadSubstitution(expr)) = op {
+    if let Some(ParamOp::BadSubstitution(expr) | ParamOp::BadTransform(expr)) = op {
         return expr.clone();
     }
     if op.is_none() {
