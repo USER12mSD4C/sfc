@@ -3263,13 +3263,14 @@ fn lookup_user_home(user: &str) -> Option<String> {
     None
 }
 
-fn parse_arith_number(s: &str) -> Result<i64, ()> {
+fn parse_arith_number(s: &str, vars: &mut ShellVars) -> Result<i64, ()> {
     if let Some(hash_pos) = s.find('#') {
         let base_str = &s[..hash_pos];
         let num_str = &s[hash_pos + 1..];
         let base = base_str.parse::<u32>().map_err(|_| ())?;
 
         if base < 2 || base > 64 {
+            vars.arith_base_error = Some(s.to_string());
             return Err(());
         }
 
@@ -3286,6 +3287,7 @@ fn parse_arith_number(s: &str) -> Result<i64, ()> {
             };
 
             if digit >= base {
+                vars.arith_base_error = Some(s.to_string());
                 return Err(());
             }
 
@@ -3302,16 +3304,17 @@ fn parse_arith_number(s: &str) -> Result<i64, ()> {
         return i64::from_str_radix(&s[2..], 16).map_err(|_| ());
     }
 
-    if s.starts_with("0o") || s.starts_with("0O") {
-        return i64::from_str_radix(&s[2..], 8).map_err(|_| ());
-    }
-
-    if s.starts_with("0b") || s.starts_with("0B") {
-        return i64::from_str_radix(&s[2..], 2).map_err(|_| ());
+    if s.starts_with("0b") || s.starts_with("0B") || s.starts_with("0o") || s.starts_with("0O") {
+        // Bash only accepts base prefixes of the form `2#101`; `0b`/`0o` are
+        // parsed as invalid octal constants.
+        vars.arith_base_error = Some(s.to_string());
+        return Err(());
     }
 
     if s.starts_with('0') && s.len() > 1 {
-        return i64::from_str_radix(s, 8).map_err(|_| ());
+        return i64::from_str_radix(s, 8).map_err(|_| {
+            vars.arith_base_error = Some(s.to_string());
+        });
     }
 
     s.parse().map_err(|_| ())
@@ -3373,7 +3376,7 @@ fn arith_token_source(token: &ArithToken) -> String {
     }
 }
 
-fn tokenize_arith(s: &str) -> Result<Vec<ArithToken>, ()> {
+fn tokenize_arith(s: &str, vars: &mut ShellVars) -> Result<Vec<ArithToken>, ()> {
     let mut tokens = Vec::new();
     let mut chars = s.chars().peekable();
 
@@ -3395,7 +3398,7 @@ fn tokenize_arith(s: &str) -> Result<Vec<ArithToken>, ()> {
                 }
             }
 
-            let val = parse_arith_number(&num_str)?;
+            let val = parse_arith_number(&num_str, vars)?;
             tokens.push(ArithToken::Num(val));
             continue;
         }
@@ -4217,7 +4220,7 @@ fn eval_arith_depth(expr: &str, vars: &mut ShellVars, depth: usize) -> String {
         return "0".to_string();
     }
 
-    let tokens = match tokenize_arith(expr) {
+    let tokens = match tokenize_arith(expr, vars) {
         Ok(tokens) => tokens,
         Err(_) => return arith_syntax_error(expr, vars),
     };
@@ -4253,6 +4256,11 @@ fn arith_syntax_error(expr: &str, vars: &mut ShellVars) -> String {
         } else if let Some(token) = vars.arith_exponent_error.take() {
             eprintln!(
                 "sfsh: line {}: {}: exponent less than 0 (error token is \"{}\")",
+                line, expr, token
+            );
+        } else if let Some(token) = vars.arith_base_error.take() {
+            eprintln!(
+                "sfsh: line {}: {}: value too great for base (error token is \"{}\")",
                 line, expr, token
             );
         } else {
