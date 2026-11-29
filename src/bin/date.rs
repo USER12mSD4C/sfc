@@ -365,6 +365,26 @@ fn parse_relative(s: &str, base: DateTime, utc: bool) -> Option<DateTime> {
     })
 }
 
+/// Handle strings such as "2020-03-01 yesterday" or "2020-03-01 2 days ago":
+/// find the longest absolute-date prefix and apply the remaining relative
+/// words to that instant instead of to the current time.
+fn parse_absolute_with_relative(s: &str, utc: bool) -> Option<DateTime> {
+    let tokens: Vec<&str> = s.split_whitespace().collect();
+    if tokens.len() < 2 {
+        return None;
+    }
+    for split in (1..tokens.len()).rev() {
+        let prefix = tokens[..split].join(" ");
+        let suffix = tokens[split..].join(" ");
+        if let Some(base) = parse_absolute(&prefix, utc) {
+            if let Some(dt) = parse_relative(&suffix, base, utc) {
+                return Some(dt);
+            }
+        }
+    }
+    None
+}
+
 fn parse_date(s: &str, utc: bool) -> Option<DateTime> {
     let s = s.trim();
     if let Some(epoch) = s.strip_prefix('@') {
@@ -380,6 +400,9 @@ fn parse_date(s: &str, utc: bool) -> Option<DateTime> {
     }
     let base = now();
     if let Some(dt) = parse_absolute(s, utc) {
+        return Some(dt);
+    }
+    if let Some(dt) = parse_absolute_with_relative(s, utc) {
         return Some(dt);
     }
     parse_relative(s, base, utc)
