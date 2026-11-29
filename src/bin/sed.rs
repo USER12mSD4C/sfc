@@ -157,11 +157,11 @@ fn parse_args() -> Options {
             break;
         }
         if a == "--help" {
-            println!("{HELP}");
+            writeln!(io::stdout().lock(), "{HELP}").ok();
             std::process::exit(0);
         }
         if a == "--version" {
-            println!("{VERSION}");
+            writeln!(io::stdout().lock(), "{VERSION}").ok();
             std::process::exit(0);
         }
         match a.as_str() {
@@ -1100,7 +1100,84 @@ struct SedState {
     write_files: HashMap<String, File>,
 }
 
-fn flush_reads(out: &mut impl Write, state: &mut SedState, delim: u8) -> io::Result<()> {
+/// Output sink shared by the script engine.  When stdout is the target it
+/// wraps a buffered writer and flushes after every emitted record, so a
+/// reader on a pipe sees output immediately (including scripts that loop
+/// forever, such as `sed -n ':a;p;ba'`).  For `-i` the sink wraps the Vec that
+/// becomes the edited file.  A write error latches the sink: callers stop
+/// processing on error, which makes a closed pipe terminate quietly instead
+/// of spinning on writes that can never succeed.
+struct OutputSink<W: Write> {
+    inner: W,
+    /// With `-z` a missing final NUL in the input must not gain one on output.
+    /// Hold each NUL delimiter until the next write; the last one is dropped
+    /// by `finish`.
+    hold_nul: bool,
+    pending_nul: bool,
+    broken: bool,
+}
+
+impl<W: Write> OutputSink<W> {
+    fn new(inner: W, hold_nul: bool) -> Self {
+        Self { inner, hold_nul, pending_nul: false, broken: false }
+    }
+
+    fn line(&mut self, text: &str, delim: u8) -> io::Result<()> {
+        self.write_pending()?;
+        self.write_bytes(text.as_bytes())?;
+        if delim == 0 && self.hold_nul {
+            self.pending_nul = true;
+        } else {
+            self.write_bytes(&[delim])?;
+        }
+        self.inner.flush()
+    }
+
+    fn raw(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.write_pending()?;
+        // Match the old whole-output buffer: a trailing NUL is dropped when
+        // the input has no final NUL, no matter which command produced it.
+        let (body, trailing_nul) = if self.hold_nul && bytes.last() == Some(&0) {
+            (&bytes[..bytes.len() - 1], true)
+        } else {
+            (bytes, false)
+        };
+        self.write_bytes(body)?;
+        if trailing_nul {
+            self.pending_nul = true;
+        }
+        self.inner.flush()
+    }
+
+    fn write_pending(&mut self) -> io::Result<()> {
+        if self.pending_nul {
+            self.pending_nul = false;
+            self.write_bytes(&[0])?;
+        }
+        Ok(())
+    }
+
+    fn write_bytes(&mut self, bytes: &[u8]) -> io::Result<()> {
+        if self.broken {
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "broken pipe"));
+        }
+        if let Err(e) = self.inner.write_all(bytes) {
+            self.broken = true;
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self) -> io::Result<()> {
+        self.pending_nul = false;
+        if self.broken {
+            return Ok(());
+        }
+        self.inner.flush()
+    }
+}
+
+fn flush_reads<W: Write>(out: &mut OutputSink<W>, state: &mut SedState, delim: u8) -> io::Result<()> {
     for path in state.read_files.drain(..) {
         if let Ok(content) = std::fs::read_to_string(&path) {
             let mut lines = split_lines(&content, delim);
@@ -1115,7 +1192,7 @@ fn flush_reads(out: &mut impl Write, state: &mut SedState, delim: u8) -> io::Res
     Ok(())
 }
 
-fn flush_cycle_end(out: &mut impl Write, state: &mut SedState, delim: u8) -> io::Result<()> {
+fn flush_cycle_end<W: Write>(out: &mut OutputSink<W>, state: &mut SedState, delim: u8) -> io::Result<()> {
     for line in state.appended.drain(..) {
         write_line(out, &line, delim)?;
     }
@@ -1130,7 +1207,7 @@ fn open_write_file<'a>(state: &'a mut SedState, path: &str) -> io::Result<&'a mu
     Ok(state.write_files.get_mut(path).unwrap())
 }
 
-fn run_script(
+fn run_script<W: Write>(
     instructions: &mut [Instruction],
     lines: &[String],
     last: usize,
@@ -1138,7 +1215,7 @@ fn run_script(
     delim: u8,
     quiet: bool,
     filename: Option<&str>,
-    out: &mut impl Write,
+    out: &mut OutputSink<W>,
     state: &mut SedState,
 ) -> io::Result<()> {
     let mut pc = 0usize;
@@ -1398,7 +1475,7 @@ fn run_script(
                             } else {
                                 // `e COMMAND` prints the output where it is
                                 // issued; normal processing then continues.
-                                out.write_all(&output.stdout)?;
+                                out.raw(&output.stdout)?;
                             }
                         }
                         Err(e) => {
@@ -1533,7 +1610,7 @@ fn run_script(
 /// Print the pattern space in the form used by GNU sed's `l` command:
 /// control and non-printable characters are escaped and each resulting line
 /// ends with `$`.  Lines are wrapped at 70 columns with a `\` continuation.
-fn write_listing(out: &mut impl Write, text: &str, delim: u8) -> io::Result<()> {
+fn write_listing<W: Write>(out: &mut OutputSink<W>, text: &str, delim: u8) -> io::Result<()> {
     const WIDTH: usize = 70;
     let mut chunk = String::new();
     let mut column = 0usize;
@@ -1564,10 +1641,8 @@ fn write_listing(out: &mut impl Write, text: &str, delim: u8) -> io::Result<()> 
     write_line(out, &chunk, delim)
 }
 
-fn write_line(out: &mut impl Write, text: &str, delim: u8) -> io::Result<()> {
-    out.write_all(text.as_bytes())?;
-    out.write_all(&[delim])?;
-    Ok(())
+fn write_line<W: Write>(out: &mut OutputSink<W>, text: &str, delim: u8) -> io::Result<()> {
+    out.line(text, delim)
 }
 
 fn split_lines(input: &str, delim: u8) -> Vec<String> {
@@ -1598,7 +1673,7 @@ fn new_state() -> SedState {
     }
 }
 
-fn process(
+fn process<W: Write>(
     instructions: &mut [Instruction],
     lines: &[String],
     last: usize,
@@ -1606,7 +1681,7 @@ fn process(
     delim: u8,
     quiet: bool,
     filename: Option<&str>,
-    out: &mut impl Write,
+    out: &mut OutputSink<W>,
     state: &mut SedState,
 ) -> io::Result<()> {
     let mut idx = 0usize;
@@ -1686,7 +1761,12 @@ fn main() {
         .collect();
     let total_lines: usize = file_lines.iter().map(Vec::len).sum();
 
-    let mut out: Vec<u8> = Vec::new();
+    // Stream stdout a record at a time.  `-i` keeps its own Vec so the
+    // edited contents can be written back to the file as before.
+    let hold_nul = delim == 0
+        && !inputs.last().is_some_and(|(_, input)| input.ends_with('\0'));
+    let stdout = io::stdout();
+    let mut out = OutputSink::new(io::BufWriter::new(stdout.lock()), hold_nul);
     let mut state = new_state();
     let mut base = 0usize;
     for ((name, input), lines) in inputs.iter().zip(file_lines.iter()) {
@@ -1701,18 +1781,21 @@ fn main() {
         let stream_base = if separate { 0 } else { base };
         if let Some(suffix) = &opts.inplace {
             let mut edited = Vec::new();
-            process(
-                &mut instructions,
-                lines,
-                last,
-                stream_base,
-                delim,
-                opts.quiet,
-                name.as_deref(),
-                &mut edited,
-                &mut state,
-            )
-            .ok();
+            {
+                let mut sink = OutputSink::new(&mut edited, false);
+                process(
+                    &mut instructions,
+                    lines,
+                    last,
+                    stream_base,
+                    delim,
+                    opts.quiet,
+                    name.as_deref(),
+                    &mut sink,
+                    &mut state,
+                )
+                .ok();
+            }
             if delim == 0 && !input.ends_with('\0') && edited.last() == Some(&0) {
                 edited.pop();
             }
@@ -1735,7 +1818,9 @@ fn main() {
                 eprintln!("sed: couldn't write {}: {}", original.display(), e);
             }
         } else {
-            process(
+            // A write error (notably a closed pipe) latches the sink; stop
+            // processing further input instead of spinning on failed writes.
+            if process(
                 &mut instructions,
                 lines,
                 last,
@@ -1746,17 +1831,14 @@ fn main() {
                 &mut out,
                 &mut state,
             )
-            .ok();
+            .is_err()
+            {
+                break;
+            }
         }
         base += lines.len();
     }
-    if delim == 0
-        && !inputs.last().is_some_and(|(_, input)| input.ends_with('\0'))
-        && out.last() == Some(&0)
-    {
-        out.pop();
-    }
-    io::stdout().write_all(&out).ok();
+    let _ = out.finish();
     if state.exit_code != 0 {
         std::process::exit(state.exit_code as i32);
     }
