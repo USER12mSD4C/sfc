@@ -275,6 +275,8 @@ fn builtin_export(args: &[String], vars: &mut ShellVars) -> i32 {
             if let Some(v) = vars.exported.get(k) {
                 if args.len() == 1 {
                     println!("export {}={}", k, shell_quote(v));
+                } else if vars.arrays.contains_key(k) || vars.assoc.contains_key(k) {
+                    println!("{}", declare_repr(k, vars));
                 } else {
                     println!("declare -x {}={}", k, declare_quote(v));
                 }
@@ -283,14 +285,25 @@ fn builtin_export(args: &[String], vars: &mut ShellVars) -> i32 {
         return 0;
     }
     let mut unexport = false;
-    for arg in &args[1..] {
-        if arg == "-n" {
-            unexport = true;
-            continue;
+    let mut array_attr: Option<char> = None;
+    let mut i = 1usize;
+
+    while i < args.len() {
+        let arg = &args[i];
+        match arg.as_str() {
+            "-n" => unexport = true,
+            "-a" | "-A" => array_attr = arg.chars().nth(1),
+            "-x" | "-f" | "-g" => {}
+            "--" => {
+                i += 1;
+                break;
+            }
+            _ => break,
         }
-        if arg == "--" {
-            continue;
-        }
+        i += 1;
+    }
+
+    for arg in &args[i..] {
         if unexport {
             if let Some(v) = vars.exported.remove(arg) {
                 vars.vars.insert(arg.clone(), v);
@@ -299,13 +312,61 @@ fn builtin_export(args: &[String], vars: &mut ShellVars) -> i32 {
             vars.var_attrs.entry(arg.clone()).or_default().retain(|c| c != 'x');
             continue;
         }
+
         if let Some((k, v)) = arg.split_once('=') {
-            vars.set(k, v, true);
+            if v.starts_with('(') && v.ends_with(')') {
+                export_array_value(k, v, array_attr == Some('A'), vars);
+            } else if let Some(attr) = array_attr {
+                export_array_value(k, &format!("({})", v), attr == 'A', vars);
+            } else {
+                vars.set(k, v, true);
+                vars.add_attr(k, 'x');
+            }
+        } else if let Some(attr) = array_attr {
+            if attr == 'A' {
+                vars.assoc.entry(arg.clone()).or_default();
+                vars.add_attr(arg, 'A');
+            } else if !vars.arrays.contains_key(arg) {
+                vars.set_array(arg, Vec::new());
+                vars.add_attr(arg, 'a');
+            }
+            mark_exported(vars, arg);
         } else {
             vars.export(arg);
         }
     }
     0
+}
+
+/// Mark a variable exported without replacing an array value with a scalar.
+fn mark_exported(vars: &mut ShellVars, name: &str) {
+    vars.exported.insert(name.to_string(), String::new());
+    vars.add_attr(name, 'x');
+}
+
+/// Create/export an array from the `(elem ...)` spelling used by
+/// `export -a name=(...)` and `export name=(...)`.
+fn export_array_value(name: &str, value: &str, assoc: bool, vars: &mut ShellVars) {
+    let inner = &value[1..value.len() - 1];
+
+    if assoc {
+        vars.assoc.entry(name.to_string()).or_default();
+        vars.add_attr(name, 'A');
+        for elem in inner.split_whitespace() {
+            if let Some(rest) = elem.strip_prefix('[') {
+                if let Some((key, val)) = rest.split_once("]=") {
+                    let val = val.trim_end_matches(')').trim_matches('"');
+                    vars.set_assoc_elem(name, key, val);
+                }
+            }
+        }
+    } else {
+        let vals: Vec<String> = inner.split_whitespace().map(str::to_string).collect();
+        vars.set_array(name, vals);
+        vars.add_attr(name, 'a');
+    }
+
+    mark_exported(vars, name);
 }
 
 fn builtin_unset(
@@ -366,29 +427,31 @@ fn builtin_unset(
         }
 
         if unset_vars {
-            let base = t
-                .strip_suffix(']')
-                .and_then(|rest| rest.rfind('[').map(|start| &rest[..start]))
-                .unwrap_or(t);
+            let subscript = t.strip_suffix(']').and_then(|rest| {
+                rest.rfind('[')
+                    .map(|start| (&rest[..start], &rest[start + 1..]))
+            });
+            let base = subscript.map(|(base, _)| base).unwrap_or(t);
             if vars.is_readonly(base) {
                 eprintln!("sfsh: unset: {}: cannot unset: readonly variable", base);
                 return 1;
             }
-            if let Some(base) = t
-                .strip_suffix(']')
-                .and_then(|rest| rest.rfind('[').map(|start| &rest[..start]))
-            {
-                if let Some(index) = t.rfind('[').and_then(|start| {
-                    t[start + 1..t.len() - 1]
-                        .parse::<usize>()
-                        .ok()
-                }) {
-                    vars.remove_array_elem(base, index);
-                } else {
-                    vars.unset(base);
+            match subscript {
+                Some((base, key)) => {
+                    if vars.assoc.contains_key(base) {
+                        if let Some(map) = vars.assoc.get_mut(base) {
+                            map.remove(key);
+                        }
+                    } else {
+                        let index_text = crate::sfsh::expand::eval_arith(key, vars);
+                        if let Ok(index) = index_text.trim().parse::<usize>() {
+                            vars.remove_array_elem(base, index);
+                        } else {
+                            vars.unset(base);
+                        }
+                    }
                 }
-            } else {
-                vars.unset(t);
+                None => vars.unset(t),
             }
         }
 
@@ -4592,14 +4655,8 @@ fn declare_repr(name: &str, vars: &ShellVars) -> String {
         let parts: Vec<String> = values
             .iter()
             .enumerate()
-            .map(|(i, v)| {
-                let shown = if v == crate::sfsh::vars::ARRAY_UNSET {
-                    String::new()
-                } else {
-                    declare_quote(v)
-                };
-                format!("[{}]={}", i, shown)
-            })
+            .filter(|(_, v)| v.as_str() != crate::sfsh::vars::ARRAY_UNSET)
+            .map(|(i, v)| format!("[{}]={}", i, declare_quote(v)))
             .collect();
         format!("({})", parts.join(" "))
     } else {

@@ -1235,6 +1235,20 @@ fn expand_arith_command_subs(
     out
 }
 
+/// Expand a single word part to plain text without field splitting. Used by
+/// `[[ ... =~ ... ]]` where each part of the pattern must be expanded but
+/// quoted parts must be matched literally.
+pub fn expand_part_text(
+    p: &WordPart,
+    vars: &mut ShellVars,
+    aliases: &HashMap<String, String>,
+    funcs: &HashMap<String, Command>,
+) -> String {
+    let mut out = String::new();
+    expand_part(p, vars, &mut out, aliases, funcs);
+    out
+}
+
 fn expand_part(
     p: &WordPart,
     vars: &mut ShellVars,
