@@ -685,12 +685,17 @@ impl ExprParser {
             "-prune" => Pred::Prune,
             "-print" => Pred::Print(false),
             "-print0" => Pred::Print(true),
-            "-printf" => Pred::Printf(self.need_arg(&flag)),
+            "-printf" => {
+                let fmt = self.need_arg(&flag);
+                warn_printf_format(&fmt);
+                Pred::Printf(fmt)
+            }
             "-fprint" => Pred::Fprint(self.output_file(&flag), false),
             "-fprint0" => Pred::Fprint(self.output_file(&flag), true),
             "-fprintf" => {
                 let file = self.output_file(&flag);
                 let fmt = self.need_arg(&flag);
+                warn_printf_format(&fmt);
                 Pred::Fprintf(file, fmt)
             }
             "-exec" | "-execdir" => {
@@ -1753,6 +1758,269 @@ fn passwd_id(file: &str, name: &str) -> Option<u32> {
     None
 }
 
+#[derive(Clone, Copy, Default)]
+struct PrintfFlags {
+    left: bool,
+    plus: bool,
+    space: bool,
+    alt: bool,
+    zero: bool,
+}
+
+/// A parsed piece of a `-printf` format string.  Warnings are emitted once
+/// when the format argument is parsed; evaluation only renders the tokens.
+enum PrintfToken {
+    Text(String),
+    Field {
+        flags: PrintfFlags,
+        width: Option<usize>,
+        precision: Option<usize>,
+        conv: char,
+        field: Option<char>,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum PrintfKind {
+    Str,
+    Depth,
+    Inode,
+    Mode,
+    PlainNum,
+}
+
+fn printf_known_conv(c: char) -> bool {
+    // 'a', 'c', 'H' and 'Z' are GNU directives we do not render yet; they are
+    // still recognized so that parsing them does not produce a warning.
+    matches!(
+        c,
+        'p' | 'P'
+            | 'f'
+            | 'h'
+            | 'y'
+            | 'Y'
+            | 's'
+            | 'n'
+            | 'm'
+            | 'u'
+            | 'g'
+            | 'k'
+            | 'b'
+            | 'l'
+            | 'D'
+            | 'i'
+            | 'd'
+            | 'T'
+            | 'A'
+            | 'C'
+            | 'a'
+            | 'c'
+            | 'H'
+            | 'Z'
+    )
+}
+
+/// Parse a `-printf` format into literal text and conversion fields.  GNU
+/// accepts flags in a fixed order (`-`, `+`/space, `#`, `0`), then a width,
+/// then `.precision`; anything else at a flag position is an unknown
+/// conversion and the whole consumed prefix is printed literally.
+fn printf_tokens(fmt: &str, warn: bool) -> Vec<PrintfToken> {
+    let mut toks = Vec::new();
+    let mut text = String::new();
+    let mut it = fmt.chars().peekable();
+    while let Some(c) = it.next() {
+        if c == '\\' {
+            let Some(e) = it.next() else {
+                if warn {
+                    eprintln!("find: warning: escape `\\' followed by nothing at all");
+                }
+                text.push('\\');
+                break;
+            };
+            match e {
+                'n' => text.push('\n'),
+                't' => text.push('\t'),
+                'r' => text.push('\r'),
+                'a' => text.push('\u{7}'),
+                'b' => text.push('\u{8}'),
+                'f' => text.push('\u{c}'),
+                'v' => text.push('\u{b}'),
+                '\\' => text.push('\\'),
+                // Stop processing this format (and do not warn about the
+                // remainder, which GNU never parses).
+                'c' => break,
+                '0'..='7' => {
+                    let mut val = e.to_digit(8).unwrap();
+                    for _ in 0..2 {
+                        let Some(d) = it.peek().and_then(|d| d.to_digit(8)) else { break };
+                        val = val * 8 + d;
+                        it.next();
+                    }
+                    text.push(char::from_u32(val & 0xff).unwrap_or('\u{fffd}'));
+                }
+                other => {
+                    if warn {
+                        eprintln!("find: warning: unrecognized escape `\\{other}'");
+                    }
+                    text.push('\\');
+                    text.push(other);
+                }
+            }
+            continue;
+        }
+        if c != '%' {
+            text.push(c);
+            continue;
+        }
+        if !text.is_empty() {
+            toks.push(PrintfToken::Text(std::mem::take(&mut text)));
+        }
+        if matches!(it.peek(), Some('%')) {
+            it.next();
+            text.push('%');
+            continue;
+        }
+        let mut flags = PrintfFlags::default();
+        let mut raw = String::from("%");
+        if matches!(it.peek(), Some('-')) {
+            flags.left = true;
+            raw.push(it.next().unwrap());
+        }
+        if matches!(it.peek(), Some('+') | Some(' ')) {
+            let f = it.next().unwrap();
+            flags.plus = f == '+';
+            flags.space = f == ' ';
+            raw.push(f);
+        }
+        if matches!(it.peek(), Some('#')) {
+            flags.alt = true;
+            raw.push(it.next().unwrap());
+        }
+        if matches!(it.peek(), Some('0')) {
+            flags.zero = true;
+            raw.push(it.next().unwrap());
+        }
+        let mut width = None;
+        let mut digits = String::new();
+        while it.peek().is_some_and(|d| d.is_ascii_digit()) {
+            digits.push(it.next().unwrap());
+        }
+        if !digits.is_empty() {
+            width = digits.parse().ok();
+            raw.push_str(&digits);
+        }
+        let mut precision = None;
+        if matches!(it.peek(), Some('.')) {
+            raw.push(it.next().unwrap());
+            let mut p = String::new();
+            while it.peek().is_some_and(|d| d.is_ascii_digit()) {
+                p.push(it.next().unwrap());
+            }
+            precision = Some(if p.is_empty() { 0 } else { p.parse().unwrap_or(usize::MAX) });
+            raw.push_str(&p);
+        }
+        let Some(conv) = it.next() else {
+            text.push_str(&raw);
+            break;
+        };
+        raw.push(conv);
+        if !printf_known_conv(conv) {
+            if warn {
+                eprintln!("find: warning: unrecognized format directive `%{}'", conv);
+            }
+            text.push_str(&raw);
+            continue;
+        }
+        let field = if matches!(conv, 'T' | 'A' | 'C') {
+            match it.next() {
+                Some(f) => Some(f),
+                None => {
+                    if warn {
+                        eprintln!("find: warning: format directive `%{}' should be followed by another character", conv);
+                    }
+                    text.push_str(&raw);
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
+        toks.push(PrintfToken::Field {
+            flags,
+            width,
+            precision,
+            conv,
+            field,
+        });
+    }
+    if !text.is_empty() {
+        toks.push(PrintfToken::Text(text));
+    }
+    toks
+}
+
+/// GNU prints warnings for malformed escapes/conversions when the format
+/// argument is parsed, i.e. once per `-printf`/`-fprintf`, not once per file.
+fn warn_printf_format(fmt: &str) {
+    let _ = printf_tokens(fmt, true);
+}
+
+fn pad_spaces(mut val: String, width: Option<usize>, left: bool) -> String {
+    let Some(width) = width else { return val };
+    let len = val.chars().count();
+    if len >= width {
+        return val;
+    }
+    let pad = " ".repeat(width - len);
+    if left {
+        val.push_str(&pad);
+        val
+    } else {
+        format!("{pad}{val}")
+    }
+}
+
+fn printf_pad(
+    mut val: String,
+    kind: PrintfKind,
+    flags: PrintfFlags,
+    width: Option<usize>,
+    precision: Option<usize>,
+) -> String {
+    match kind {
+        PrintfKind::Str => {
+            if let Some(p) = precision {
+                val = val.chars().take(p).collect();
+            }
+            pad_spaces(val, width, flags.left)
+        }
+        PrintfKind::PlainNum => pad_spaces(val, width, flags.left),
+        PrintfKind::Depth | PrintfKind::Inode | PrintfKind::Mode => {
+            let mut prefix = String::new();
+            match kind {
+                PrintfKind::Depth if flags.plus => prefix.push('+'),
+                PrintfKind::Depth if flags.space => prefix.push(' '),
+                PrintfKind::Mode if flags.alt => prefix.push('0'),
+                _ => {}
+            }
+            if let Some(p) = precision {
+                if val.len() < p {
+                    val = format!("{}{}", "0".repeat(p - val.len()), val);
+                }
+            } else if flags.zero && !flags.left {
+                if let Some(w) = width {
+                    let need = w.saturating_sub(prefix.len() + val.len());
+                    if need > 0 {
+                        val = format!("{}{}", "0".repeat(need), val);
+                    }
+                }
+            }
+            prefix.push_str(&val);
+            pad_spaces(prefix, width, flags.left)
+        }
+    }
+}
+
 fn format_printf(fmt: &str, path: &Path, root: &Path, depth: i32, meta: Option<&fs::Metadata>) -> String {
     let text = path.to_string_lossy();
     let rel = path
@@ -1772,92 +2040,110 @@ fn format_printf(fmt: &str, path: &Path, root: &Path, depth: i32, meta: Option<&
     let ty = file_type(path).to_string();
     let target_ty = target_type(path).to_string();
     let mut out = String::new();
-    let mut chars = fmt.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            match chars.next() {
-                Some('n') => out.push('\n'),
-                Some('t') => out.push('\t'),
-                Some('r') => out.push('\r'),
-                Some('0') => out.push('\0'),
-                Some(other) => out.push(other),
-                None => out.push('\\'),
+    for tok in printf_tokens(fmt, false) {
+        let PrintfToken::Field {
+            flags,
+            width,
+            precision,
+            conv,
+            field,
+        } = tok
+        else {
+            if let PrintfToken::Text(s) = tok {
+                out.push_str(&s);
             }
             continue;
-        }
-        if c != '%' {
-            out.push(c);
-            continue;
-        }
-        if chars.peek() == Some(&'%') {
-            chars.next();
-            out.push('%');
-            continue;
-        }
-        let Some(spec) = chars.next() else { break };
-        let val = match spec {
-            'P' => rel.clone(),
-            'p' => text.to_string(),
-            'f' => name.clone(),
-            'h' => parent.clone(),
-            'y' => ty.clone(),
-            'Y' => target_ty.clone(),
-            's' => meta.map(|m| m.len().to_string()).unwrap_or_default(),
-            'n' => meta.map(|m| m.nlink().to_string()).unwrap_or_default(),
-            'm' => meta.map(|m| format!("{:o}", m.permissions().mode() & 0o7777)).unwrap_or_default(),
-            'u' => meta
-                .map(|m| passwd_name("/etc/passwd", m.uid()).unwrap_or_else(|| m.uid().to_string()))
-                .unwrap_or_default(),
-            'g' => meta
-                .map(|m| passwd_name("/etc/group", m.gid()).unwrap_or_else(|| m.gid().to_string()))
-                .unwrap_or_default(),
-            'k' => meta.map(|m| (m.blocks() / 2).to_string()).unwrap_or_default(),
-            'b' => meta.map(|m| m.blocks().to_string()).unwrap_or_default(),
-            'l' => fs::read_link(path)
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_default(),
-            'D' => meta.map(|m| m.dev().to_string()).unwrap_or_default(),
-            'i' => meta.map(|m| m.ino().to_string()).unwrap_or_default(),
+        };
+        let (val, kind): (String, PrintfKind) = match conv {
+            'P' => (rel.clone(), PrintfKind::Str),
+            'p' => (text.to_string(), PrintfKind::Str),
+            'f' => (name.clone(), PrintfKind::Str),
+            'h' => (parent.clone(), PrintfKind::Str),
+            'y' => (ty.clone(), PrintfKind::Str),
+            'Y' => (target_ty.clone(), PrintfKind::Str),
+            's' => (
+                meta.map(|m| m.len().to_string()).unwrap_or_default(),
+                PrintfKind::PlainNum,
+            ),
+            'n' => (
+                meta.map(|m| m.nlink().to_string()).unwrap_or_default(),
+                PrintfKind::PlainNum,
+            ),
+            'm' => (
+                meta.map(|m| format!("{:o}", m.permissions().mode() & 0o7777))
+                    .unwrap_or_default(),
+                PrintfKind::Mode,
+            ),
+            'u' => (
+                meta.map(|m| passwd_name("/etc/passwd", m.uid()).unwrap_or_else(|| m.uid().to_string()))
+                    .unwrap_or_default(),
+                PrintfKind::Str,
+            ),
+            'g' => (
+                meta.map(|m| passwd_name("/etc/group", m.gid()).unwrap_or_else(|| m.gid().to_string()))
+                    .unwrap_or_default(),
+                PrintfKind::Str,
+            ),
+            'k' => (
+                meta.map(|m| (m.blocks() / 2).to_string()).unwrap_or_default(),
+                PrintfKind::PlainNum,
+            ),
+            'b' => (
+                meta.map(|m| m.blocks().to_string()).unwrap_or_default(),
+                PrintfKind::PlainNum,
+            ),
+            'l' => (
+                fs::read_link(path).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
+                PrintfKind::Str,
+            ),
+            'D' => (
+                meta.map(|m| m.dev().to_string()).unwrap_or_default(),
+                PrintfKind::PlainNum,
+            ),
+            'i' => (
+                meta.map(|m| m.ino().to_string()).unwrap_or_default(),
+                PrintfKind::Inode,
+            ),
             'T' | 'A' | 'C' => {
-                let Some(field) = chars.next() else {
-                    out.push('%');
-                    out.push(spec);
-                    break;
-                };
-                let stamp = meta.and_then(|m| stat_time(m, spec));
-                match field {
-                    '@' => stamp
-                        .map(|(secs, nanos)| format!("{secs}.{:010}", nanos as u64 * 10))
-                        .unwrap_or_default(),
-                    '+' => match stamp {
-                        Some((secs, nanos)) => format!(
-                            "{}+{}.{:010}",
-                            strftime_field(secs, 'F'),
-                            strftime_field(secs, 'T').split('.').next().unwrap_or(""),
-                            nanos as u64 * 10
-                        ),
-                        None => String::new(),
-                    },
-                    c if c.is_ascii() => match stamp {
-                        Some((secs, nanos)) => {
-                            let base = strftime_field(secs, c);
-                            match c {
-                                'S' | 'T' => format!("{base}.{:010}", nanos as u64 * 10),
-                                _ => base,
+                let f = field.unwrap_or('\0');
+                if f.is_ascii_alphabetic() || matches!(f, '@' | '+' | '%') {
+                    let stamp = meta.and_then(|m| stat_time(m, conv));
+                    let val = match f {
+                        '@' => stamp
+                            .map(|(secs, nanos)| format!("{secs}.{:010}", nanos as u64 * 10))
+                            .unwrap_or_default(),
+                        '+' => match stamp {
+                            Some((secs, nanos)) => format!(
+                                "{}+{}.{:010}",
+                                strftime_field(secs, 'F'),
+                                strftime_field(secs, 'T').split('.').next().unwrap_or(""),
+                                nanos as u64 * 10
+                            ),
+                            None => String::new(),
+                        },
+                        c => match stamp {
+                            Some((secs, nanos)) => {
+                                let base = strftime_field(secs, c);
+                                match c {
+                                    'S' | 'T' => format!("{base}.{:010}", nanos as u64 * 10),
+                                    _ => base,
+                                }
                             }
-                        }
-                        None => String::new(),
-                    },
-                    c => format!("%{spec}{c}"),
+                            None => String::new(),
+                        },
+                    };
+                    (val, PrintfKind::Str)
+                } else {
+                    (format!("%{f}"), PrintfKind::Str)
                 }
             }
-            'd' => depth.to_string(),
-            '\n' => "\n".to_string(),
-            '\t' => "\t".to_string(),
-            '\\' => "\\".to_string(),
-            other => format!("%{other}"),
+            'd' => (depth.to_string(), PrintfKind::Depth),
+            // Recognized GNU directives that this implementation does not
+            // render yet; keep the historical literal output.
+            'a' | 'c' | 'H' | 'Z' => (format!("%{conv}"), PrintfKind::Str),
+            _ => (format!("%{conv}"), PrintfKind::Str),
         };
-        out.push_str(&val);
+        out.push_str(&printf_pad(val, kind, flags, width, precision));
     }
     out
 }
