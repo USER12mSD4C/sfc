@@ -521,6 +521,48 @@ fn has_extglob_pattern(line: &str) -> bool {
     false
 }
 
+fn escape_disabled_extglob_in_params(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'$' && bytes.get(i + 1) == Some(&b'{') {
+            let start = i;
+            let mut depth = 0usize;
+            let mut end = bytes.len();
+            let mut j = i + 1;
+            while j < bytes.len() {
+                match bytes[j] {
+                    b'{' => depth += 1,
+                    b'}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            end = j + 1;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
+            let body = &input[start..end];
+            let escaped = body
+                .replace("+(", "\\+(")
+                .replace("@(", "\\@(")
+                .replace("!(", "\\!(")
+                .replace("?(", "\\?(")
+                .replace("*(", "\\*(");
+            out.push_str(&escaped);
+            i = end;
+            continue;
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 fn extglob_for_parse(input: &str, vars: &ShellVars) -> bool {
     let mut enabled = vars.shopt_opts.get("extglob").copied().unwrap_or(false);
     for line in input.lines() {
@@ -548,7 +590,12 @@ pub fn execute_script(
 ) -> i32 {
     let extglob = extglob_for_parse(input, vars);
     let protected = protect_param_replacement_amps(input);
-    let tokens = crate::sfsh::lexer::lex_with_extglob(&protected, extglob);
+    let source = if extglob {
+        protected
+    } else {
+        escape_disabled_extglob_in_params(&protected)
+    };
+    let tokens = crate::sfsh::lexer::lex_with_extglob(&source, extglob);
     let mut parser = crate::sfsh::parser::Parser::new(tokens);
     let ast = parser.parse();
 
