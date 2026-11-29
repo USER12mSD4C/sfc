@@ -470,6 +470,74 @@ fn protect_param_replacement_amps(input: &str) -> String {
     out
 }
 
+fn has_extglob_pattern(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    let mut quote = None;
+    let mut escaped = false;
+    let mut cond_depth = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if c == b'\\' {
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if c == b'\'' || c == b'"' {
+            quote = Some(c);
+            i += 1;
+            continue;
+        }
+        if c == b'[' && bytes.get(i + 1) == Some(&b'[') {
+            cond_depth += 1;
+            i += 2;
+            continue;
+        }
+        if c == b']' && bytes.get(i + 1) == Some(&b']') && cond_depth > 0 {
+            cond_depth -= 1;
+            i += 2;
+            continue;
+        }
+        if cond_depth == 0
+            && matches!(c, b'@' | b'!' | b'+' | b'?' | b'*')
+            && bytes.get(i + 1) == Some(&b'(')
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn extglob_for_parse(input: &str, vars: &ShellVars) -> bool {
+    let mut enabled = vars.shopt_opts.get("extglob").copied().unwrap_or(false);
+    for line in input.lines() {
+        if has_extglob_pattern(line) {
+            return enabled;
+        }
+        let trimmed = line.trim();
+        if trimmed.contains("shopt -s extglob") || trimmed.contains("shopt --set extglob") {
+            enabled = true;
+        } else if trimmed.contains("shopt -u extglob") || trimmed.contains("shopt --unset extglob")
+        {
+            enabled = false;
+        }
+    }
+    enabled
+}
+
 pub fn execute_script(
     input: &str,
     vars: &mut ShellVars,
@@ -478,8 +546,9 @@ pub fn execute_script(
     jobs: &mut JobTable,
     shell_pgid: i32,
 ) -> i32 {
+    let extglob = extglob_for_parse(input, vars);
     let protected = protect_param_replacement_amps(input);
-    let tokens = crate::sfsh::lexer::lex(&protected);
+    let tokens = crate::sfsh::lexer::lex_with_extglob(&protected, extglob);
     let mut parser = crate::sfsh::parser::Parser::new(tokens);
     let ast = parser.parse();
 

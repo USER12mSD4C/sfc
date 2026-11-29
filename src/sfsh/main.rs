@@ -1214,6 +1214,7 @@ struct ShellCli {
     argv0: String,
     positional: Vec<String>,
     opts: Vec<(char, bool)>,
+    shopts: Vec<(String, bool)>,
     rcfile: Option<String>,
     norc: bool,
     login: bool,
@@ -1227,6 +1228,7 @@ fn parse_shell_cli(args: &[String]) -> ShellCli {
         argv0: args.first().cloned().unwrap_or_else(|| "sfsh".to_string()),
         positional: Vec::new(),
         opts: Vec::new(),
+        shopts: Vec::new(),
         rcfile: None,
         norc: false,
         login: args
@@ -1351,6 +1353,22 @@ fn parse_shell_cli(args: &[String]) -> ShellCli {
                         }
 
                         return cli;
+                    }
+                    'O' => {
+                        let name: String = if j + 1 < chars.len() {
+                            chars[j + 1..].iter().collect()
+                        } else {
+                            i += 1;
+                            if i < args.len() {
+                                args[i].clone()
+                            } else {
+                                String::new()
+                            }
+                        };
+                        if !name.is_empty() {
+                            cli.shopts.push((name, true));
+                        }
+                        break;
                     }
                     'o' => {
                         let name: String = if j + 1 < chars.len() {
@@ -1506,6 +1524,9 @@ pub fn sfsh_main() -> Result<(), ReadlineError> {
 
     for (c, on) in cli.opts {
         vars.set_opt(c, on);
+    }
+    for (name, on) in cli.shopts {
+        vars.set_shopt(&name, on);
     }
     if vars.opts.get(&'n').copied().unwrap_or(false) {
         // `sfsh -n ...` parses the input but executes none of it.
