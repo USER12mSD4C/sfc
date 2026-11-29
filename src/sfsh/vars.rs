@@ -102,6 +102,8 @@ pub struct ShellVars {
     pub arith_div_zero: Option<String>,
     /// Error token for a negative exponent in `**`.
     pub arith_exponent_error: Option<String>,
+    /// Error token for an unsupported prefixed base such as `0b101`.
+    pub arith_base_error: Option<String>,
     /// Set when an invalid braced parameter expansion is encountered.
     pub bad_subst_error: bool,
     /// Exit status of the most recent command substitution, recorded by the
@@ -216,6 +218,7 @@ impl ShellVars {
             arith_error: false,
             arith_div_zero: None,
             arith_exponent_error: None,
+            arith_base_error: None,
             bad_subst_error: false,
             last_cmdsub_status: None,
             last_bg_pid: 0,

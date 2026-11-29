@@ -636,6 +636,7 @@ pub fn execute_script(
         vars.arith_error = false;
         vars.arith_div_zero = None;
         vars.arith_exponent_error = None;
+        vars.arith_base_error = None;
         run_exit_trap_once(vars, aliases, funcs, jobs, shell_pgid);
         shell_exit(1);
     }
@@ -1648,6 +1649,7 @@ fn execute_simple_inner(
             vars.arith_error = false;
         vars.arith_div_zero = None;
         vars.arith_exponent_error = None;
+        vars.arith_base_error = None;
             return ExecResult::Value(1);
         }
         let n: i64 = val.parse().unwrap_or(0);
