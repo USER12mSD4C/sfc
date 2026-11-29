@@ -42,8 +42,6 @@ fn decode_map() -> [u8; 256] {
     let mut map = [0xffu8; 256];
     for (idx, &b) in CHARS.iter().enumerate() {
         map[b as usize] = idx as u8;
-        let lower = (b as char).to_ascii_lowercase() as u8;
-        map[lower as usize] = idx as u8;
     }
     map
 }
@@ -181,12 +179,12 @@ fn main() -> io::Result<()> {
     let mut stdout = io::stdout().lock();
     if decode_mode {
         let (decoded, valid) = decode(&buffer, ignore_garbage);
-        stdout.write_all(&decoded)?;
-        stdout.flush()?;
         if !valid {
             eprintln!("base32: invalid input");
             std::process::exit(1);
         }
+        stdout.write_all(&decoded)?;
+        stdout.flush()?;
     } else {
         let encoded = encode(&buffer);
         if wrap == 0 { stdout.write_all(&encoded)?; }

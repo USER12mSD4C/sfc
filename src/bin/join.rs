@@ -188,10 +188,14 @@ fn write_pair<W: Write>(
     };
     if opts.output_fields.is_empty() {
         emit(out, key, &mut first)?;
-        let rest1 = if opts.field1 <= f1.len() { opts.field1 } else { 0 };
-        let rest2 = if opts.field2 <= f2.len() { opts.field2 } else { 0 };
-        for &f in f1.iter().skip(rest1) { emit(out, f, &mut first)?; }
-        for &f in f2.iter().skip(rest2) { emit(out, f, &mut first)?; }
+        for (idx, &f) in f1.iter().enumerate() {
+            if idx + 1 == opts.field1 { continue; }
+            emit(out, f, &mut first)?;
+        }
+        for (idx, &f) in f2.iter().enumerate() {
+            if idx + 1 == opts.field2 { continue; }
+            emit(out, f, &mut first)?;
+        }
     } else {
         for spec in &opts.output_fields {
             let val = match spec {

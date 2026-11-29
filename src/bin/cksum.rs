@@ -32,6 +32,21 @@ fn crc32_posix(data: &[u8]) -> u32 {
     !crc
 }
 
+fn crc32b(data: &[u8]) -> u32 {
+    let mut crc: u32 = 0xFFFFFFFF;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            if crc & 1 != 0 {
+                crc = (crc >> 1) ^ 0xEDB88320;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    !crc
+}
+
 const SHA256_K: [u32; 64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
     0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
@@ -330,6 +345,7 @@ fn sha1(data: &[u8]) -> Vec<u8> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Algorithm {
     Crc,
+    Crc32b,
     Md5,
     Sha1,
     Sha224,
@@ -342,6 +358,7 @@ impl Algorithm {
     fn parse(s: &str) -> Option<Self> {
         match s.to_ascii_lowercase().as_str() {
             "crc" | "posix" | "crc32" => Some(Algorithm::Crc),
+            "crc32b" => Some(Algorithm::Crc32b),
             "md5" => Some(Algorithm::Md5),
             "sha1" => Some(Algorithm::Sha1),
             "sha224" => Some(Algorithm::Sha224),
@@ -355,6 +372,7 @@ impl Algorithm {
     fn tag(self) -> &'static str {
         match self {
             Algorithm::Crc => "CRC",
+            Algorithm::Crc32b => "CRC32B",
             Algorithm::Md5 => "MD5",
             Algorithm::Sha1 => "SHA1",
             Algorithm::Sha224 => "SHA224",
@@ -364,9 +382,14 @@ impl Algorithm {
         }
     }
 
+    fn is_crc_like(self) -> bool {
+        matches!(self, Algorithm::Crc | Algorithm::Crc32b)
+    }
+
     fn digest(self, data: &[u8]) -> Vec<u8> {
         match self {
             Algorithm::Crc => crc32_posix(data).to_be_bytes().to_vec(),
+            Algorithm::Crc32b => crc32b(data).to_be_bytes().to_vec(),
             Algorithm::Md5 => md5(data),
             Algorithm::Sha1 => sha1(data),
             Algorithm::Sha224 => sha2_32(
@@ -416,6 +439,38 @@ fn hex_string(bytes: &[u8]) -> String {
     s
 }
 
+fn base64_string(bytes: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((bytes.len() / 3 + 1) * 4);
+    let mut i = 0;
+    while i + 3 <= bytes.len() {
+        let b0 = bytes[i] as usize;
+        let b1 = bytes[i + 1] as usize;
+        let b2 = bytes[i + 2] as usize;
+        out.push(T[b0 >> 2] as char);
+        out.push(T[((b0 & 0x03) << 4) | (b1 >> 4)] as char);
+        out.push(T[((b1 & 0x0f) << 2) | (b2 >> 6)] as char);
+        out.push(T[b2 & 0x3f] as char);
+        i += 3;
+    }
+    let rem = bytes.len() - i;
+    if rem == 1 {
+        let b0 = bytes[i] as usize;
+        out.push(T[b0 >> 2] as char);
+        out.push(T[(b0 & 0x03) << 4] as char);
+        out.push('=');
+        out.push('=');
+    } else if rem == 2 {
+        let b0 = bytes[i] as usize;
+        let b1 = bytes[i + 1] as usize;
+        out.push(T[b0 >> 2] as char);
+        out.push(T[((b0 & 0x03) << 4) | (b1 >> 4)] as char);
+        out.push(T[(b1 & 0x0f) << 2] as char);
+        out.push('=');
+    }
+    out
+}
+
 const VERSION: &str = "cksum (sfc coreutils) 1.6.0";
 const HELP: &str = "Usage: cksum [OPTION]... [FILE]...\n\
 Print CRC checksum and byte counts of each FILE.\n\
@@ -440,6 +495,7 @@ fn main() {
     let mut files: Vec<OsString> = Vec::new();
     let mut algorithm = Algorithm::Crc;
     let mut untagged = false;
+    let mut base64 = false;
     let mut end_options = false;
     let mut i = 0;
     while i < args.len() {
@@ -460,6 +516,7 @@ fn main() {
             }
             "--" => end_options = true,
             "--untagged" => untagged = true,
+            "--base64" => base64 = true,
             "-a" | "--algorithm" => {
                 i += 1;
                 if i >= args.len() {
@@ -527,7 +584,8 @@ fn main() {
                 }
             }
         };
-        if algorithm == Algorithm::Crc && !untagged {
+        let encoded = if base64 { base64_string(&digest) } else { hex_string(&digest) };
+        if algorithm.is_crc_like() {
             let mut crc = [0u8; 4];
             crc.copy_from_slice(&digest);
             if name == "-" {
@@ -536,9 +594,9 @@ fn main() {
                 println!("{} {} {}", u32::from_be_bytes(crc), len, name);
             }
         } else if untagged {
-            println!("{}  {}", hex_string(&digest), name);
+            println!("{}  {}", encoded, name);
         } else {
-            println!("{} ({}) = {}", algorithm.tag(), name, hex_string(&digest));
+            println!("{} ({}) = {}", algorithm.tag(), name, encoded);
         }
     }
     if failed {

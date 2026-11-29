@@ -319,7 +319,11 @@ fn all_ends(nodes: &[ReNode], s: &[char], pos: usize, caps: &Caps) -> Vec<(usize
                 current = next;
                 levels.push(current.clone());
             }
-            for (count, level) in levels.iter().enumerate() {
+            // GNU/POSIX regex matching is greedy: among matches that reach
+            // the same overall end, the earliest quantifier consumes as much
+            // as possible. Visit repeat counts from longest to shortest so
+            // captures follow that rule.
+            for (count, level) in levels.iter().enumerate().rev() {
                 if count >= *min {
                     for (p, c) in level { out.extend(all_ends(rest, s, *p, c)); }
                 }
@@ -354,7 +358,13 @@ fn regex_match_anchored(s: &str, re: &str) -> (usize, Option<String>) {
             return (end, cap);
         }
     }
-    (0, None)
+    // When the regex contains a parenthesized subexpression, GNU expr prints
+    // an empty string (not a numeric zero) when there is no match.
+    if groups > 0 {
+        (0, Some(String::new()))
+    } else {
+        (0, None)
+    }
 }
 
 fn main() {
