@@ -1062,6 +1062,61 @@ fn find_heredoc_in_line(line: &str) -> Option<(usize, bool, String, usize)> {
     None
 }
 
+fn handle_heredocs_basic<R: std::io::BufRead>(input: &str, reader: &mut R) -> String {
+    let lines: Vec<&str> = input.lines().collect();
+    let mut result = String::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
+        if let Some((pos, strip, delim, _)) = find_heredoc_in_line(line) {
+            i += 1;
+            let mut content = String::new();
+            let mut found = false;
+            while i < lines.len() {
+                let l = lines[i];
+                let trimmed = if strip { l.trim_start() } else { l };
+                if trimmed == delim { found = true; i += 1; break; }
+                content.push_str(l); content.push('\n');
+                i += 1;
+            }
+            if !found {
+                loop {
+                    eprint!("{}> ", delim);
+                    let mut l = String::new();
+                    if reader.read_line(&mut l).unwrap_or(0) == 0 { break; }
+                    let l = l.trim_end_matches(&['\n', '\r'][..]);
+                    let trimmed = if strip { l.trim_start() } else { l };
+                    if trimmed == delim { break; }
+                    content.push_str(l); content.push('\n');
+                }
+            }
+            let tmp = format!("/tmp/sfsh_heredoc_{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
+            let _ = std::fs::write(&tmp, &content);
+            let before = &line[..pos];
+            let after = &line[pos..];
+            let mut after_str = after.to_string();
+            if let Some(p) = after_str.find("<<") {
+                let mut end = p + 2;
+                if end < after_str.len() && after_str.as_bytes()[end] == b'-' { end += 1; }
+                while end < after_str.len() && after_str.as_bytes()[end].is_ascii_whitespace() { end += 1; }
+                // skip delimiter token
+                if end < after_str.len() {
+                    let b = after_str.as_bytes()[end];
+                    if b == b'"' || b == b'\'' { end += 1; while end < after_str.len() && after_str.as_bytes()[end] != b { end += 1; } if end < after_str.len() { end += 1; } }
+                    else { while end < after_str.len() && !after_str.as_bytes()[end].is_ascii_whitespace() { end += 1; } }
+                }
+                after_str = format!("{}{}", &after_str[..p], &after_str[end..]);
+            }
+            result.push_str(before); result.push_str("< "); result.push_str(&tmp); result.push_str(&after_str); result.push('\n');
+        } else {
+            result.push_str(line); result.push('\n');
+            i += 1;
+        }
+    }
+    while result.ends_with('\n') { result.pop(); }
+    result
+}
+
 fn handle_heredocs(
     input: &str,
     rl: &mut Editor<SFHelper, rustyline::history::DefaultHistory>,
@@ -1658,6 +1713,7 @@ pub fn sfsh_main() -> Result<(), ReadlineError> {
 
     let config = Config::builder()
         .completion_type(CompletionType::List)
+        .bracketed_paste(true)
         .build();
     let mut rl = Editor::with_config(config)?;
     let h = SFHelper {
@@ -1766,8 +1822,47 @@ pub fn sfsh_main() -> Result<(), ReadlineError> {
                 println!("exit");
                 break;
             }
+            Err(ReadlineError::Io(ref e)) if e.kind() == std::io::ErrorKind::InvalidData => {
+                eprintln!("sfsh: terminal input error (invalid data), falling back to basic input");
+                // Fall back to basic line reading for this and subsequent iterations.
+                use std::io::BufRead;
+                let stdin = std::io::stdin();
+                let mut stdin = stdin.lock();
+                loop {
+                    let prompt = if is_continuation {
+                        format!("{}>>{} ", blue_fg(), reset_code())
+                    } else {
+                        get_prompt(&vars, false)
+                    };
+                    eprint!("{}", prompt);
+                    let mut line = String::new();
+                    match stdin.read_line(&mut line) {
+                        Ok(0) => { println!("exit"); return Ok(()); }
+                        Ok(_) => {
+                            let trimmed = line.trim_end_matches(&['\n', '\r'][..]);
+                            if ends_with_continuation(trimmed) {
+                                accumulated_line.push_str(&trimmed[..trimmed.len() - 1]);
+                                accumulated_line.push(' ');
+                                is_continuation = true;
+                                continue;
+                            }
+                            if is_continuation { accumulated_line.push_str(trimmed); is_continuation = false; }
+                            else { accumulated_line = trimmed.to_string(); }
+                            let full_line = accumulated_line.trim();
+                            if full_line.is_empty() { accumulated_line.clear(); continue; }
+                            let processed = handle_heredocs_basic(full_line, &mut stdin);
+                            vars.noexec = false;
+                            vars.noexec_stop = false;
+                            let code = execute_script(&processed, &mut vars, &mut aliases, &mut funcs, &mut jobs, shell_pgid);
+                            vars.last_status = code;
+                            accumulated_line.clear();
+                        }
+                        Err(_) => { return Ok(()); }
+                    }
+                }
+            }
             Err(e) => {
-                eprintln!("Error: {:?}", e);
+                eprintln!("sfsh: readline error: {:?}", e);
                 break;
             }
         }
