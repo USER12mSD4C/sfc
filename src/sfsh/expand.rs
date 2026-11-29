@@ -1115,6 +1115,60 @@ fn expand_dquote_fields(
                         }
                     }
                 }
+                ParamOp::Replace(..)
+                | ParamOp::ReplacePrefix(..)
+                | ParamOp::ReplaceSuffix(..)
+                | ParamOp::RemSF(..)
+                | ParamOp::RemLF(..)
+                | ParamOp::RemSB(..)
+                | ParamOp::RemLB(..) => {
+                    if let Some((base, index)) = parse_array_subscript(name) {
+                        if index == "@" || index == "*" {
+                            let (pattern, replacement, prefix, suffix, all) = match op {
+                                ParamOp::Replace(p, r, all) => {
+                                    (p.as_str(), r.as_str(), false, false, *all)
+                                }
+                                ParamOp::ReplacePrefix(p, r) => {
+                                    (p.as_str(), r.as_str(), true, false, false)
+                                }
+                                ParamOp::ReplaceSuffix(p, r) => {
+                                    (p.as_str(), r.as_str(), false, true, false)
+                                }
+                                ParamOp::RemSF(p) => (p.as_str(), "", false, false, false),
+                                ParamOp::RemLF(p) => (p.as_str(), "", false, false, false),
+                                ParamOp::RemSB(p) => (p.as_str(), "", false, false, false),
+                                ParamOp::RemLB(p) => (p.as_str(), "", false, false, false),
+                                _ => unreachable!(),
+                            };
+                            let pattern =
+                                expand_param_word_ctx(pattern, vars, aliases, funcs, true);
+                            let replacement =
+                                expand_param_word_ctx(replacement, vars, aliases, funcs, true);
+                            let vals = vars.array_values(base);
+                            let mapped: Vec<String> = vals
+                                .iter()
+                                .map(|v| match op {
+                                    ParamOp::RemSF(_) => remove_prefix(v, &pattern, false),
+                                    ParamOp::RemLF(_) => remove_prefix(v, &pattern, true),
+                                    ParamOp::RemSB(_) => remove_suffix(v, &pattern, false),
+                                    ParamOp::RemLB(_) => remove_suffix(v, &pattern, true),
+                                    _ => replace_pattern(
+                                        v,
+                                        &pattern,
+                                        &replacement,
+                                        all,
+                                        prefix,
+                                        suffix,
+                                    ),
+                                })
+                                .collect();
+                            if index == "*" {
+                                return vec![mapped.join(&ifs_separator(vars))];
+                            }
+                            return mapped;
+                        }
+                    }
+                }
                 _ => {}
             }
         }

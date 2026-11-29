@@ -5649,9 +5649,25 @@ fn builtin_declare(args: &[String], vars: &mut ShellVars, funcs: &HashMap<String
                             }
                         }
                     } else {
-                        let elems: Vec<String> =
-                            inner.split_whitespace().map(|s| s.to_string()).collect();
-                        vars.set_array(&name, elems);
+                        vars.set_array(&name, Vec::new());
+                        let mut next_idx = 0usize;
+                        for elem in inner.split_whitespace() {
+                            if let Some(rest) = elem.strip_prefix('[') {
+                                if let Some((idx_text, val)) = rest.split_once("]=") {
+                                    let idx = crate::sfsh::expand::eval_arith(idx_text, vars)
+                                        .trim()
+                                        .parse::<usize>()
+                                        .unwrap_or(next_idx);
+                                    let val = val.trim_matches('"').trim_matches('\'');
+                                    vars.set_array_elem(&name, idx, val);
+                                    next_idx = idx + 1;
+                                    continue;
+                                }
+                            }
+                            let val = elem.trim_matches('"').trim_matches('\'');
+                            vars.set_array_elem(&name, next_idx, val);
+                            next_idx += 1;
+                        }
                     }
                 } else if !value.is_empty() {
                     if attrs.contains(&'A') {
