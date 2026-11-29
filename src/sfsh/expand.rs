@@ -327,7 +327,7 @@ fn prefix_names(prefix: &str, vars: &ShellVars) -> String {
         "BASH", "BASHOPTS", "BASHPID", "BASH_ALIASES", "BASH_ARGC", "BASH_ARGV",
         "BASH_ARGV0", "BASH_CMDS", "BASH_COMMAND", "BASH_EXECUTION_STRING", "BASH_LINENO",
         "BASH_LOADABLES_PATH", "BASH_MONOSECONDS", "BASH_SOURCE", "BASH_SUBSHELL",
-        "BASH_VERSINFO", "BASH_VERSION", "BASH_COMPAT",
+        "BASH_VERSINFO", "BASH_VERSION",
     ];
     let mut names: Vec<String> = vars
         .vars
