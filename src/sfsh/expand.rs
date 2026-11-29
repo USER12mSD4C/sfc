@@ -21,6 +21,37 @@ fn string_display_len(value: &str) -> usize {
 /// turns it back into a literal `&`.
 pub const ESCAPED_AMP: char = '\u{e000}';
 
+/// Private-use marker for an IFS character that came from a quoted portion of
+/// an unquoted `${var:-word}` expansion. It must survive field splitting.
+const PROTECTED_IFS_BASE: u32 = 0xF0100;
+
+fn protected_ifs_char(c: char) -> Option<char> {
+    if c.is_whitespace() {
+        char::from_u32(PROTECTED_IFS_BASE + c as u32)
+    } else {
+        None
+    }
+}
+
+fn protect_ifs_chars(s: &str) -> String {
+    s.chars()
+        .map(|c| protected_ifs_char(c).unwrap_or(c))
+        .collect()
+}
+
+fn unprotect_ifs_markers(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            let value = c as u32;
+            if (PROTECTED_IFS_BASE..PROTECTED_IFS_BASE + 0x100).contains(&value) {
+                char::from_u32(value - PROTECTED_IFS_BASE).unwrap_or(c)
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
 /// Evaluate the arithmetic expression stored in a `${var:offset:length}`
 /// operator. Offsets may contain parameter references such as `$n`.
 fn eval_num_expr(
@@ -882,6 +913,16 @@ fn split_into_fields_quoted(s: &str, ifs: &str, fields: &mut Vec<(String, bool)>
 
     while i < chars.len() {
         let c = chars[i];
+        let value = c as u32;
+        if (PROTECTED_IFS_BASE..PROTECTED_IFS_BASE + 0x100).contains(&value) {
+            fields
+                .last_mut()
+                .unwrap()
+                .0
+                .push(char::from_u32(value - PROTECTED_IFS_BASE).unwrap_or(c));
+            i += 1;
+            continue;
+        }
         if !ifs.contains(c) {
             fields.last_mut().unwrap().0.push(c);
             i += 1;
@@ -1126,7 +1167,7 @@ fn expand_dquote_fields(
             }
             _ => {
                 let mut s = String::new();
-                expand_part(p, vars, &mut s, aliases, funcs);
+                expand_part_quoted(p, vars, &mut s, aliases, funcs);
                 fields.last_mut().unwrap().push_str(&s);
             }
         }
@@ -1448,9 +1489,10 @@ fn match_char_class(class: &[char], c: char) -> bool {
     false
 }
 
-// The lexer stores the word after :- / := / :? / :+ as raw text. Expand it
-// when it is used, otherwise "${X:-$HOME/x}" keeps a literal "$HOME" when X
-// is unset.
+// The lexer stores the word after :- / := / :? / :+ as raw text. In an
+// unquoted expansion the text is a shell word: quotes are syntax and spaces
+// separate fields. In a quoted expansion the text is literal except for
+// parameter, command, and arithmetic expansions.
 fn expand_param_word(
     text: &str,
     vars: &mut ShellVars,
@@ -1474,6 +1516,190 @@ fn expand_param_word(
         }
     }
     out
+}
+
+fn expand_param_word_quoted(
+    text: &str,
+    vars: &mut ShellVars,
+    aliases: &HashMap<String, String>,
+    funcs: &HashMap<String, Command>,
+) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::new();
+    let mut i = 0usize;
+
+    while i < chars.len() {
+        let c = chars[i];
+        // Inside a double-quoted `${...}`, backslashes and quote characters
+        // are data, not shell syntax.
+        if c == '\\' && i + 1 < chars.len() {
+            out.push(c);
+            out.push(chars[i + 1]);
+            i += 2;
+            continue;
+        }
+        if c != '$' && c != '`' {
+            out.push(c);
+            i += 1;
+            continue;
+        }
+
+        if c == '`' {
+            let Some(end) = (i + 1..chars.len()).find(|&j| chars[j] == '`') else {
+                out.push(c);
+                i += 1;
+                continue;
+            };
+            let cmd: String = chars[i + 1..end].iter().collect();
+            expand_part_quoted(&WordPart::Cmd(cmd), vars, &mut out, aliases, funcs);
+            i = end + 1;
+            continue;
+        }
+
+        let Some(next) = chars.get(i + 1).copied() else {
+            out.push(c);
+            i += 1;
+            continue;
+        };
+
+        if next == '{' {
+            let mut depth = 1usize;
+            let mut j = i + 2;
+            while j < chars.len() && depth > 0 {
+                match chars[j] {
+                    '{' => depth += 1,
+                    '}' => depth -= 1,
+                    _ => {}
+                }
+                if depth > 0 {
+                    j += 1;
+                }
+            }
+            if depth == 0 {
+                let inner: String = chars[i + 2..j].iter().collect();
+                let (name, op) = crate::sfsh::lexer::parse_param_expansion(&inner);
+                expand_part_quoted(
+                    &WordPart::Param(name, op),
+                    vars,
+                    &mut out,
+                    aliases,
+                    funcs,
+                );
+                i = j + 1;
+                continue;
+            }
+        } else if next == '(' {
+            let is_arith = chars.get(i + 2) == Some(&'(');
+            let open = if is_arith { i + 3 } else { i + 2 };
+            let mut depth = 1usize;
+            let mut j = open;
+            while j < chars.len() && depth > 0 {
+                match chars[j] {
+                    '(' => depth += 1,
+                    ')' => depth -= 1,
+                    _ => {}
+                }
+                if depth > 0 {
+                    j += 1;
+                }
+            }
+            if depth == 0 {
+                let body: String = chars[open..j].iter().collect();
+                if is_arith && chars.get(j + 1) == Some(&')') {
+                    expand_part_quoted(
+                        &WordPart::Arith(body),
+                        vars,
+                        &mut out,
+                        aliases,
+                        funcs,
+                    );
+                    i = j + 2;
+                } else {
+                    expand_part_quoted(&WordPart::Cmd(body), vars, &mut out, aliases, funcs);
+                    i = j + 1;
+                }
+                continue;
+            }
+        } else if next.is_ascii_alphanumeric() || next == '_' {
+            let mut j = i + 1;
+            while j < chars.len()
+                && (chars[j].is_ascii_alphanumeric() || chars[j] == '_')
+            {
+                j += 1;
+            }
+            let name: String = chars[i + 1..j].iter().collect();
+            expand_part_quoted(
+                &WordPart::Param(name, None),
+                vars,
+                &mut out,
+                aliases,
+                funcs,
+            );
+            i = j;
+            continue;
+        }
+
+        out.push(c);
+        i += 1;
+    }
+    out
+}
+
+fn expand_param_word_ctx(
+    text: &str,
+    vars: &mut ShellVars,
+    aliases: &HashMap<String, String>,
+    funcs: &HashMap<String, Command>,
+    quoted: bool,
+) -> String {
+    if quoted {
+        expand_param_word_quoted(text, vars, aliases, funcs)
+    } else {
+        expand_param_word(text, vars, aliases, funcs)
+    }
+}
+
+/// Expand the `word` of `${var:-word}` and friends for use as the value of a
+/// parameter expansion. Quoted spans inside an unquoted word keep their IFS
+/// characters protected from the caller's field splitting.
+fn expand_param_word_param(
+    text: &str,
+    vars: &mut ShellVars,
+    aliases: &HashMap<String, String>,
+    funcs: &HashMap<String, Command>,
+    quoted: bool,
+) -> String {
+    if quoted {
+        return expand_param_word_quoted(text, vars, aliases, funcs);
+    }
+
+    use crate::sfsh::lexer::Token;
+    let mut fields = Vec::new();
+    for tok in crate::sfsh::lexer::lex(text) {
+        match tok {
+            Token::Word(w) => {
+                let mut field = String::new();
+                for part in &w.0 {
+                    match part {
+                        WordPart::SQuote(s) => field.push_str(&protect_ifs_chars(s)),
+                        WordPart::DQuote(inner) => {
+                            let joined = expand_dquote_fields(inner, vars, aliases, funcs)
+                                .join(" ");
+                            field.push_str(&protect_ifs_chars(&joined));
+                        }
+                        _ => expand_part(part, vars, &mut field, aliases, funcs),
+                    }
+                }
+                fields.push(field);
+            }
+            Token::Op(s) => fields.push(s),
+            Token::IoNumber(n) => fields.push(n.to_string()),
+            Token::HereBody(s) => fields.push(s),
+            Token::Newline => fields.push("\n".to_string()),
+            Token::Eof => {}
+        }
+    }
+    fields.join(" ")
 }
 
 /// Replace `$(cmd)` occurrences inside an arithmetic expression with the
@@ -1664,6 +1890,27 @@ fn expand_part(
     aliases: &HashMap<String, String>,
     funcs: &HashMap<String, Command>,
 ) {
+    expand_part_impl(p, vars, out, aliases, funcs, false);
+}
+
+fn expand_part_quoted(
+    p: &WordPart,
+    vars: &mut ShellVars,
+    out: &mut String,
+    aliases: &HashMap<String, String>,
+    funcs: &HashMap<String, Command>,
+) {
+    expand_part_impl(p, vars, out, aliases, funcs, true);
+}
+
+fn expand_part_impl(
+    p: &WordPart,
+    vars: &mut ShellVars,
+    out: &mut String,
+    aliases: &HashMap<String, String>,
+    funcs: &HashMap<String, Command>,
+    quoted: bool,
+) {
     match p {
         WordPart::Lit(s) | WordPart::SQuote(s) => out.push_str(s),
         WordPart::Tilde(ref s) => {
@@ -1757,18 +2004,18 @@ fn expand_part(
                                 .iter()
                                 .map(|v| match o {
                                     ParamOp::Replace(p, r, all) => {
-                                        let p = expand_param_word(p, vars, aliases, funcs);
-                                        let r = expand_param_word(r, vars, aliases, funcs);
+                                        let p = expand_param_word_ctx(p, vars, aliases, funcs, quoted);
+                                        let r = expand_param_word_ctx(r, vars, aliases, funcs, quoted);
                                         replace_pattern(v, &p, &r, *all, false, false)
                                     }
                                     ParamOp::ReplacePrefix(p, r) => {
-                                        let p = expand_param_word(p, vars, aliases, funcs);
-                                        let r = expand_param_word(r, vars, aliases, funcs);
+                                        let p = expand_param_word_ctx(p, vars, aliases, funcs, quoted);
+                                        let r = expand_param_word_ctx(r, vars, aliases, funcs, quoted);
                                         replace_pattern(v, &p, &r, false, true, false)
                                     }
                                     ParamOp::ReplaceSuffix(p, r) => {
-                                        let p = expand_param_word(p, vars, aliases, funcs);
-                                        let r = expand_param_word(r, vars, aliases, funcs);
+                                        let p = expand_param_word_ctx(p, vars, aliases, funcs, quoted);
+                                        let r = expand_param_word_ctx(r, vars, aliases, funcs, quoted);
                                         replace_pattern(v, &p, &r, false, false, true)
                                     }
                                     ParamOp::RemSF(p) => remove_prefix(v, p, false),
@@ -1804,7 +2051,7 @@ fn expand_part(
                         match op {
                             Some(ParamOp::Def(def, false))
                             | Some(ParamOp::Assign(def, false)) => {
-                                out.push_str(&expand_param_word(def, vars, aliases, funcs));
+                                out.push_str(&expand_param_word_param(def, vars, aliases, funcs, quoted));
                                 return;
                             }
                             _ => {}
@@ -1873,21 +2120,24 @@ fn expand_part(
                         ParamOp::Def(def, col) => {
                             if val.is_empty() {
                                 let _ = col;
-                                val = expand_param_word(def, vars, aliases, funcs);
+                                val = expand_param_word_param(def, vars, aliases, funcs, quoted);
                             }
                         }
                         ParamOp::Assign(def, col) => {
                             if val.is_empty() {
                                 let _ = col;
-                                val = expand_param_word(def, vars, aliases, funcs);
-                                vars.set_array_elem(base, idx, &val);
+                                val = expand_param_word_param(def, vars, aliases, funcs, quoted);
+                                vars.set_array_elem(base, idx, &unprotect_ifs_markers(&val));
                             }
                         }
                         ParamOp::Err(msg, col) => {
                             if val.is_empty() {
                                 let _ = col;
-                                let msg = expand_param_word(msg, vars, aliases, funcs);
-                                eprintln!("sfsh: {}[{}]: {}", base, idx, msg);
+                                let msg = expand_param_word_param(msg, vars, aliases, funcs, quoted);
+                                let line = vars
+                                    .get("LINENO")
+                                    .unwrap_or_else(|| "1".to_string());
+                                eprintln!("sfsh: line {}: {}[{}]: {}", line, base, idx, unprotect_ifs_markers(&msg));
                                 vars.nounset_error = true;
                                 val = String::new();
                             }
@@ -1895,12 +2145,12 @@ fn expand_part(
                         ParamOp::Alt(alt, col) => {
                             if *col {
                                 if !val.is_empty() {
-                                    val = expand_param_word(alt, vars, aliases, funcs);
+                                    val = expand_param_word_param(alt, vars, aliases, funcs, quoted);
                                 } else {
                                     val = String::new();
                                 }
                             } else if !val.is_empty() {
-                                val = expand_param_word(alt, vars, aliases, funcs);
+                                val = expand_param_word_param(alt, vars, aliases, funcs, quoted);
                             } else {
                                 val = String::new();
                             }
@@ -1936,18 +2186,18 @@ fn expand_part(
                             val = remove_suffix(&val, pat, true);
                         }
                         ParamOp::Replace(pat, rep, all) => {
-                            let pat = expand_param_word(pat, vars, aliases, funcs);
-                            let rep = expand_param_word(rep, vars, aliases, funcs);
+                            let pat = expand_param_word_ctx(pat, vars, aliases, funcs, quoted);
+                            let rep = expand_param_word_ctx(rep, vars, aliases, funcs, quoted);
                             val = replace_pattern(&val, &pat, &rep, *all, false, false);
                         }
                         ParamOp::ReplacePrefix(pat, rep) => {
-                            let pat = expand_param_word(pat, vars, aliases, funcs);
-                            let rep = expand_param_word(rep, vars, aliases, funcs);
+                            let pat = expand_param_word_ctx(pat, vars, aliases, funcs, quoted);
+                            let rep = expand_param_word_ctx(rep, vars, aliases, funcs, quoted);
                             val = replace_pattern(&val, &pat, &rep, false, true, false);
                         }
                         ParamOp::ReplaceSuffix(pat, rep) => {
-                            let pat = expand_param_word(pat, vars, aliases, funcs);
-                            let rep = expand_param_word(rep, vars, aliases, funcs);
+                            let pat = expand_param_word_ctx(pat, vars, aliases, funcs, quoted);
+                            let rep = expand_param_word_ctx(rep, vars, aliases, funcs, quoted);
                             val = replace_pattern(&val, &pat, &rep, false, false, true);
                         }
                         ParamOp::UpperFirst => {
@@ -2003,21 +2253,23 @@ fn expand_part(
                 if let Some(ref o) = op {
                     match o {
                         ParamOp::Def(def, _) | ParamOp::Assign(def, _) if vals.is_empty() => {
-                            let value = expand_param_word(def, vars, aliases, funcs);
+                            let value = expand_param_word_param(def, vars, aliases, funcs, quoted);
                             if matches!(o, ParamOp::Assign(..)) {
-                                vars.set_positional(vec![value.clone()]);
+                                vars.set_positional(vec![unprotect_ifs_markers(&value)]);
                             }
                             out.push_str(&value);
                             return;
                         }
                         ParamOp::Err(msg, _) if vals.is_empty() => {
-                            let msg = expand_param_word(msg, vars, aliases, funcs);
-                            eprintln!("sfsh: @: {}", msg);
+                            let msg = expand_param_word_param(msg, vars, aliases, funcs, quoted);
+                            let line =
+                                vars.get("LINENO").unwrap_or_else(|| "1".to_string());
+                            eprintln!("sfsh: line {}: @: {}", line, unprotect_ifs_markers(&msg));
                             vars.nounset_error = true;
                             return;
                         }
                         ParamOp::Alt(alt, _) if !vals.is_empty() => {
-                            out.push_str(&expand_param_word(alt, vars, aliases, funcs));
+                            out.push_str(&expand_param_word_param(alt, vars, aliases, funcs, quoted));
                             return;
                         }
                         ParamOp::Len => {
@@ -2072,7 +2324,8 @@ fn expand_part(
 
             if unset && vars.opts.get(&'u').copied().unwrap_or(false) && op.is_none() {
                 if !vars.nounset_error {
-                    eprintln!("sfsh: {}: unbound variable", clean_name);
+                    let line = vars.get("LINENO").unwrap_or_else(|| "1".to_string());
+                    eprintln!("sfsh: line {}: {}: unbound variable", line, clean_name);
                 }
                 vars.nounset_error = true;
             }
@@ -2087,21 +2340,23 @@ fn expand_part(
                     ParamOp::Def(def, col) => {
                         let col = *col;
                         if (col && val.is_empty()) || (!col && unset) {
-                            val = expand_param_word(def, vars, aliases, funcs);
+                            val = expand_param_word_param(def, vars, aliases, funcs, quoted);
                         }
                     }
                     ParamOp::Assign(def, col) => {
                         let col = *col;
                         if (col && val.is_empty()) || (!col && unset) {
-                            val = expand_param_word(def, vars, aliases, funcs);
-                            vars.set(name, &val, false);
+                            val = expand_param_word_param(def, vars, aliases, funcs, quoted);
+                            vars.set(name, &unprotect_ifs_markers(&val), false);
                         }
                     }
                     ParamOp::Err(msg, col) => {
                         let col = *col;
                         if (col && val.is_empty()) || (!col && unset) {
-                            let msg = expand_param_word(msg, vars, aliases, funcs);
-                            eprintln!("sfsh: {}: {}", name, msg);
+                            let msg = expand_param_word_param(msg, vars, aliases, funcs, quoted);
+                            let line =
+                                vars.get("LINENO").unwrap_or_else(|| "1".to_string());
+                            eprintln!("sfsh: line {}: {}: {}", line, name, unprotect_ifs_markers(&msg));
                             vars.nounset_error = true;
                             val = String::new();
                         }
@@ -2110,13 +2365,13 @@ fn expand_part(
                         let col = *col;
                         if col {
                             if !val.is_empty() {
-                                val = expand_param_word(alt, vars, aliases, funcs);
+                                val = expand_param_word_param(alt, vars, aliases, funcs, quoted);
                             } else {
                                 val = String::new();
                             }
                         } else {
                             if !unset {
-                                val = expand_param_word(alt, vars, aliases, funcs);
+                                val = expand_param_word_param(alt, vars, aliases, funcs, quoted);
                             } else {
                                 val = String::new();
                             }
@@ -2162,18 +2417,18 @@ fn expand_part(
                         val = remove_suffix(&v, pat, true);
                     }
                     ParamOp::Replace(pat, rep, all) => {
-                        let pat = expand_param_word(pat, vars, aliases, funcs);
-                        let rep = expand_param_word(rep, vars, aliases, funcs);
+                        let pat = expand_param_word_ctx(pat, vars, aliases, funcs, quoted);
+                        let rep = expand_param_word_ctx(rep, vars, aliases, funcs, quoted);
                         val = replace_pattern(&val, &pat, &rep, *all, false, false);
                     }
                     ParamOp::ReplacePrefix(pat, rep) => {
-                        let pat = expand_param_word(pat, vars, aliases, funcs);
-                        let rep = expand_param_word(rep, vars, aliases, funcs);
+                        let pat = expand_param_word_ctx(pat, vars, aliases, funcs, quoted);
+                        let rep = expand_param_word_ctx(rep, vars, aliases, funcs, quoted);
                         val = replace_pattern(&val, &pat, &rep, false, true, false);
                     }
                     ParamOp::ReplaceSuffix(pat, rep) => {
-                        let pat = expand_param_word(pat, vars, aliases, funcs);
-                        let rep = expand_param_word(rep, vars, aliases, funcs);
+                        let pat = expand_param_word_ctx(pat, vars, aliases, funcs, quoted);
+                        let rep = expand_param_word_ctx(rep, vars, aliases, funcs, quoted);
                         val = replace_pattern(&val, &pat, &rep, false, false, true);
                     }
                     ParamOp::UpperFirst => {
@@ -2245,7 +2500,7 @@ fn expand_part(
         }
         WordPart::DQuote(parts) => {
             for p in parts {
-                expand_part(p, vars, out, aliases, funcs);
+                expand_part_quoted(p, vars, out, aliases, funcs);
             }
         }
     }
