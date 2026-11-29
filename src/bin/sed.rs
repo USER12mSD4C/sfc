@@ -1,8 +1,8 @@
 use sfc::regex::{char_ranges_to_bytes, Mode, Regex};
 use std::collections::HashMap;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{self, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 const VERSION: &str = "sed (sfc coreutils) 1.6.0";
 /// Internal marker for script errors that GNU reports as
@@ -269,6 +269,85 @@ fn fs_read(path: &PathBuf) -> io::Result<String> {
     let mut s = String::new();
     File::open(path)?.read_to_string(&mut s)?;
     Ok(s)
+}
+
+fn io_err_msg(e: &io::Error) -> String {
+    match e.kind() {
+        io::ErrorKind::NotFound => "No such file or directory".to_string(),
+        io::ErrorKind::PermissionDenied => "Permission denied".to_string(),
+        _ => e.to_string(),
+    }
+}
+
+fn backup_path(original: &Path, suffix: &str) -> PathBuf {
+    if suffix.contains('*') {
+        PathBuf::from(suffix.replace('*', &original.to_string_lossy()))
+    } else {
+        let mut p = original.to_path_buf();
+        let mut file_name = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        file_name.push_str(suffix);
+        p.set_file_name(file_name);
+        p
+    }
+}
+
+fn write_in_place(original: &Path, edited: &[u8], suffix: Option<&String>) -> io::Result<()> {
+    let meta = fs::symlink_metadata(original)?;
+    let mode = {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            Some(meta.permissions().mode())
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = meta;
+            None::<u32>
+        }
+    };
+
+    if let Some(s) = suffix {
+        let backup = backup_path(original, s);
+        fs::rename(original, &backup)?;
+    }
+
+    let parent = original.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let base = original
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "sed".to_string());
+    let mut tmp = parent.join(format!(".{base}.sfc-tmp-{}", std::process::id()));
+    let mut n = 0u32;
+    while tmp.exists() {
+        n += 1;
+        tmp = parent.join(format!(".{base}.sfc-tmp-{}-{n}", std::process::id()));
+    }
+
+    {
+        let mut f = File::create(&tmp)?;
+        f.write_all(edited)?;
+        f.sync_all()?;
+    }
+    if let Some(mode) = mode {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))?;
+        }
+        #[cfg(not(unix))]
+        let _ = mode;
+    }
+
+    if let Err(e) = fs::rename(&tmp, original) {
+        if suffix.is_none() {
+            // Best effort cleanup; original still exists.
+            let _ = fs::remove_file(&tmp);
+        } else {
+            let _ = fs::remove_file(&tmp);
+        }
+        return Err(e);
+    }
+    Ok(())
 }
 
 /// Execute a command with the sibling `sfsh` binary. Never fall back to a
@@ -1151,9 +1230,9 @@ fn address_matches(
             if *step == 0 {
                 line == *first
             } else if *first == 0 {
-                line % step == 0
+                line.is_multiple_of(*step)
             } else {
-                line >= *first && (line - first) % step == 0
+                line >= *first && (line - first).is_multiple_of(*step)
             }
         }
         // Relative/step-to addresses are only meaningful as range ends.
@@ -1172,7 +1251,7 @@ fn range_end_matches(
     match addr {
         Address::Relative(n) => Ok(start_line.is_some_and(|start| line == start + n)),
         Address::StepTo(0) => Ok(start_line.is_some_and(|start| line == start)),
-        Address::StepTo(step) => Ok(start_line.is_some_and(|start| line > start && line % step == 0)),
+        Address::StepTo(step) => Ok(start_line.is_some_and(|start| line > start && line.is_multiple_of(*step))),
         _ => address_matches(addr, line, text, last, last_re),
     }
 }
@@ -1961,6 +2040,11 @@ fn main() {
     // implies -s.
     let separate = opts.separate || opts.inplace.is_some();
 
+    if opts.inplace.is_some() && opts.files.is_empty() {
+        eprintln!("sed: no input files");
+        std::process::exit(4);
+    }
+
     let mut inputs: Vec<(Option<String>, String)> = Vec::new();
     if opts.files.is_empty() {
         let mut input = String::new();
@@ -1971,6 +2055,10 @@ fn main() {
             let input = match fs_read(path) {
                 Ok(s) => s,
                 Err(e) => {
+                    if opts.inplace.is_some() {
+                        eprintln!("sed: can't read {}: {}", path.display(), io_err_msg(&e));
+                        std::process::exit(2);
+                    }
                     eprintln!("sed: couldn't read {}: {}", path.display(), e);
                     std::process::exit(1);
                 }
@@ -2030,22 +2118,8 @@ fn main() {
                 edited.pop();
             }
             let original = PathBuf::from(name.as_deref().unwrap_or("-"));
-            if let Some(s) = suffix {
-                let backup = if s.contains('*') {
-                    PathBuf::from(s.replace('*', &original.to_string_lossy()))
-                } else {
-                    let mut p = original.clone();
-                    let mut file_name = p.file_name().unwrap().to_string_lossy().into_owned();
-                    file_name.push_str(s);
-                    p.set_file_name(file_name);
-                    p
-                };
-                if let Err(e) = std::fs::write(&backup, input.as_bytes()) {
-                    eprintln!("sed: couldn't write {}: {}", backup.display(), e);
-                }
-            }
-            if let Err(e) = std::fs::write(&original, &edited) {
-                eprintln!("sed: couldn't write {}: {}", original.display(), e);
+            if let Err(e) = write_in_place(&original, &edited, suffix.as_ref()) {
+                eprintln!("sed: cannot rename {}: {}", original.display(), io_err_msg(&e));
             }
         } else {
             // A write error (notably a closed pipe) latches the sink; stop
