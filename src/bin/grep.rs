@@ -503,7 +503,19 @@ fn collect_files(opts: &Options) -> Vec<PathBuf> {
         for entry in rd.flatten() {
             let path = entry.path();
             let name = entry.file_name().to_string_lossy().into_owned();
-            if path.is_dir() {
+            // `-r` never descends into symlinks found during traversal;
+            // only `-R` follows them.
+            let is_dir = if opts.follow_links {
+                path.is_dir()
+            } else {
+                let ft = entry.file_type();
+                // GNU grep -r skips symlinks discovered during traversal.
+                if ft.as_ref().map(|t| t.is_symlink()).unwrap_or(false) {
+                    continue;
+                }
+                ft.map(|t| t.is_dir()).unwrap_or(false)
+            };
+            if is_dir {
                 if opts.exclude_dirs.iter().any(|g| glob_match(g, &name)) {
                     continue;
                 }

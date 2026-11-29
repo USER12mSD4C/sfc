@@ -109,6 +109,10 @@ enum Ast {
     /// current position without consuming any input.
     LookAhead(Regex),
     LookBehind(Regex),
+    NegLookAhead(Regex),
+    NegLookBehind(Regex),
+    /// PCRE `\K`: reset the start of the overall match to this position.
+    ResetStart,
 }
 
 #[derive(Clone)]
@@ -126,6 +130,9 @@ enum Inst {
     Backref(usize),
     LookAhead(Regex),
     LookBehind(Regex),
+    NegLookAhead(Regex),
+    NegLookBehind(Regex),
+    ResetStart,
     Match,
 }
 
@@ -299,28 +306,34 @@ impl Parser {
             '[' => Ast::Class(self.parse_class()?),
             '(' if self.mode == Mode::Perl
                 && self.peek() == Some('?')
-                && self.chars.get(self.pos + 1) == Some(&'=') =>
+                && (self.chars.get(self.pos + 1) == Some(&'=')
+                    || self.chars.get(self.pos + 1) == Some(&'!')) =>
             {
-                // (?=...) — positive lookahead.
+                // (?=...) / (?!...) — positive/negative lookahead.
+                let neg = self.chars.get(self.pos + 1) == Some(&'!');
                 self.pos += 2;
                 let inner = self.parse_alt()?;
                 if self.next() != Some(')') {
-                    return Err("unmatched '(?='".to_string());
+                    return Err("unmatched lookahead assertion".to_string());
                 }
-                Ast::LookAhead(Regex::compile_ast(&inner, 2 * (self.groups + 1)))
+                let sub = Regex::compile_ast(&inner, 2 * (self.groups + 1));
+                if neg { Ast::NegLookAhead(sub) } else { Ast::LookAhead(sub) }
             }
             '(' if self.mode == Mode::Perl
                 && self.peek() == Some('?')
                 && self.chars.get(self.pos + 1) == Some(&'<')
-                && self.chars.get(self.pos + 2) == Some(&'=') =>
+                && (self.chars.get(self.pos + 2) == Some(&'=')
+                    || self.chars.get(self.pos + 2) == Some(&'!')) =>
             {
-                // (?<=...) — positive lookbehind.
+                // (?<=...) / (?<!...) — positive/negative lookbehind.
+                let neg = self.chars.get(self.pos + 2) == Some(&'!');
                 self.pos += 3;
                 let inner = self.parse_alt()?;
                 if self.next() != Some(')') {
-                    return Err("unmatched '(?<='".to_string());
+                    return Err("unmatched lookbehind assertion".to_string());
                 }
-                Ast::LookBehind(Regex::compile_ast(&inner, 2 * (self.groups + 1)))
+                let sub = Regex::compile_ast(&inner, 2 * (self.groups + 1));
+                if neg { Ast::NegLookBehind(sub) } else { Ast::LookBehind(sub) }
             }
             '(' if matches!(self.mode, Mode::Ere | Mode::Perl) => {
                 self.groups += 1;
@@ -369,6 +382,7 @@ impl Parser {
             }),
             'b' => Ast::WordBoundary(false),
             'B' => Ast::WordBoundary(true),
+            'K' if self.mode == Mode::Perl => Ast::ResetStart,
             'n' => Ast::Lit('\n'),
             't' => Ast::Lit('\t'),
             'r' => Ast::Lit('\r'),
@@ -531,6 +545,21 @@ impl Compiler {
                 self.prog.push(Inst::LookBehind(sub.clone()));
                 p
             }
+            Ast::NegLookAhead(sub) => {
+                let p = self.prog.len();
+                self.prog.push(Inst::NegLookAhead(sub.clone()));
+                p
+            }
+            Ast::NegLookBehind(sub) => {
+                let p = self.prog.len();
+                self.prog.push(Inst::NegLookBehind(sub.clone()));
+                p
+            }
+            Ast::ResetStart => {
+                let p = self.prog.len();
+                self.prog.push(Inst::ResetStart);
+                p
+            }
             Ast::Concat(items) => {
                 let mut first = self.prog.len();
                 let mut started = false;
@@ -633,7 +662,8 @@ impl Compiler {
 fn ast_max_width(ast: &Ast) -> usize {
     match ast {
         Ast::Empty | Ast::Bol | Ast::Eol | Ast::WordBoundary(_)
-        | Ast::LookAhead(_) | Ast::LookBehind(_) => 0,
+        | Ast::LookAhead(_) | Ast::LookBehind(_)
+        | Ast::NegLookAhead(_) | Ast::NegLookBehind(_) | Ast::ResetStart => 0,
         Ast::Lit(_) | Ast::Any | Ast::Class(_) => 1,
         Ast::Backref(_) => usize::MAX,
         Ast::Concat(items) => items
@@ -812,6 +842,25 @@ impl Regex {
                     if holds {
                         stack.push((pc + 1, pos, c));
                     }
+                }
+                Inst::NegLookAhead(sub) => {
+                    if sub.run(chars, pos).is_none() {
+                        stack.push((pc + 1, pos, c));
+                    }
+                }
+                Inst::NegLookBehind(sub) => {
+                    let earliest = pos.saturating_sub(sub.max_width);
+                    let holds = (earliest..=pos)
+                        .any(|start| sub.run_to(chars, start, Some(pos)).is_some());
+                    if !holds {
+                        stack.push((pc + 1, pos, c));
+                    }
+                }
+                Inst::ResetStart => {
+                    if !c.is_empty() {
+                        c[0] = Some((pos, pos));
+                    }
+                    stack.push((pc + 1, pos, c));
                 }
                 Inst::Backref(n) => {
                     let (Some((a, _)), Some((b, _))) = (

@@ -103,6 +103,7 @@ struct Options {
     maxdepth: Option<i32>,
     mindepth: Option<i32>,
     depth_first: bool,
+    follow: bool,
     ignore_readdir_race: bool,
     output_files: Vec<PathBuf>,
 }
@@ -110,6 +111,7 @@ struct Options {
 struct Ctx<'a> {
     path: PathBuf,
     root: PathBuf,
+    follow: bool,
     depth: i32,
     prune: bool,
     quit: bool,
@@ -156,17 +158,39 @@ fn parse_args() -> Options {
         std::process::exit(0);
     }
     let mut rest = Vec::new();
+    let mut follow = false;
+    let mut files0_paths: Vec<PathBuf> = Vec::new();
     let mut i = 0;
     while i < args.len() {
         let a = &args[i];
-        if a == "-H" || a == "-L" || a == "-P" || (a.starts_with("-O") && a[2..].chars().all(|c| c.is_ascii_digit())) {
+        if a == "-H" || a == "-P" || a == "-L" || a == "-follow"
+            || (a.starts_with("-O") && a[2..].chars().all(|c| c.is_ascii_digit()))
+        {
+            follow = a == "-L" || a == "-follow";
+            i += 1;
+            continue;
+        }
+        if a == "-files0-from" || a == "--files0-from" {
+            i += 1;
+            let source = args.get(i).cloned().unwrap_or_default();
+            let data = if source == "-" {
+                let mut buf = Vec::new();
+                let _ = std::io::Read::read_to_end(&mut std::io::stdin().lock(), &mut buf);
+                buf
+            } else {
+                fs::read(&source).unwrap_or_default()
+            };
+            for part in data.split(|b| *b == 0).filter(|p| !p.is_empty()) {
+                use std::os::unix::ffi::OsStringExt;
+                files0_paths.push(PathBuf::from(std::ffi::OsString::from_vec(part.to_vec())));
+            }
             i += 1;
             continue;
         }
         rest.push(a.clone());
         i += 1;
     }
-    let mut paths = Vec::new();
+    let mut paths = files0_paths;
     let mut first_expr = rest.len();
     for (i, a) in rest.iter().enumerate() {
         if a.starts_with('-') || a == "!" || a == "(" || a == ")" {
@@ -201,6 +225,7 @@ fn parse_args() -> Options {
         maxdepth: parser.maxdepth,
         mindepth: parser.mindepth,
         depth_first: parser.depth_first,
+        follow,
         ignore_readdir_race: parser.ignore_readdir_race,
         output_files: parser.output_files,
     }
@@ -1263,7 +1288,11 @@ fn ls_line(path: &Path, meta: Option<&fs::Metadata>) -> Option<String> {
 }
 
 fn eval_pred(p: &Pred, ctx: &mut Ctx) -> bool {
-    let meta = fs::symlink_metadata(&ctx.path).ok();
+    let meta = if ctx.follow {
+        fs::metadata(&ctx.path).ok()
+    } else {
+        fs::symlink_metadata(&ctx.path).ok()
+    };
     match p {
         Pred::Name(pat, icase) => {
             let name = ctx.path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
@@ -1276,7 +1305,9 @@ fn eval_pred(p: &Pred, ctx: &mut Ctx) -> bool {
             let text = if *icase { text.to_lowercase() } else { text.into_owned() };
             Regex::new(&p, Mode::Ere).map(|r| r.is_match(&text)).unwrap_or(false)
         }
-        Pred::Type(c) => file_type(&ctx.path) == *c,
+        Pred::Type(c) => {
+            (if ctx.follow { target_type(&ctx.path) } else { file_type(&ctx.path) }) == *c
+        }
         Pred::XType(c) => target_type(&ctx.path) == *c,
         Pred::LName(pat, icase) => fs::read_link(&ctx.path)
             .map(|t| glob_match(pat, &t.to_string_lossy(), *icase))
@@ -1668,7 +1699,8 @@ fn visit(path: &Path, depth: i32, opts: &Options, ctx: &mut Ctx) {
     }
     if let Some(min) = opts.mindepth {
         if depth < min {
-            if file_type(path) == 'd' && !ctx.prune {
+            let is_dir = if ctx.follow { target_type(path) } else { file_type(path) } == 'd';
+            if is_dir && !ctx.prune {
                 walk_dir(path, depth, opts, ctx);
             }
             return;
@@ -1677,7 +1709,11 @@ fn visit(path: &Path, depth: i32, opts: &Options, ctx: &mut Ctx) {
     ctx.path = path.to_path_buf();
     ctx.depth = depth;
     ctx.prune = false;
-    let is_dir = file_type(path) == 'd';
+    let is_dir = if ctx.follow {
+        target_type(path) == 'd'
+    } else {
+        file_type(path) == 'd'
+    };
     if !opts.depth_first {
         let _ = eval(&opts.expr, ctx);
         if ctx.quit {
@@ -1732,6 +1768,7 @@ fn main() {
     let mut ctx = Ctx {
         path: PathBuf::new(),
         root: PathBuf::new(),
+        follow: opts.follow,
         depth: 0,
         prune: false,
         quit: false,
