@@ -424,11 +424,18 @@ impl ShellVars {
     }
 
     pub fn shopt(&self, name: &str) -> bool {
-        self.shopt_opts.get(name).copied().unwrap_or(false)
+        self.shopt_opts
+            .get(name)
+            .copied()
+            .unwrap_or_else(|| crate::sfsh::builtin::shopt_default(name).unwrap_or(false))
     }
 
     pub fn set_shopt(&mut self, name: &str, val: bool) {
         self.shopt_opts.insert(name.to_string(), val);
+    }
+
+    pub fn shopt_explicit(&self, name: &str) -> Option<bool> {
+        self.shopt_opts.get(name).copied()
     }
 
     pub fn shopt_option_string(&self) -> String {

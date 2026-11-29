@@ -261,18 +261,15 @@ fn transform_parameter(value: &str, kind: char, name: &str, vars: &ShellVars) ->
         }
         'k' => {
             let base = name.split('[').next().unwrap_or(name);
-            if name.contains('[') {
-                if vars.assoc.contains_key(base) {
-                    String::new()
-                } else {
-                    shell_quote_value(value)
-                }
-            } else if vars.assoc.contains_key(base) {
+            // bash quotes the value of any set scalar (attributes or not),
+            // but produces nothing for an unset scalar or an array value.
+            if vars.assoc.contains_key(base)
+                || vars.arrays.contains_key(base)
+                || vars.get(base).is_none()
+            {
                 String::new()
-            } else if vars.arrays.contains_key(base) {
-                shell_quote_value(value)
             } else {
-                String::new()
+                shell_quote_value(value)
             }
         }
         _ => value.to_string(),
