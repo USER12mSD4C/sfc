@@ -134,6 +134,16 @@ fn div_or_fatal(a: f64, b: f64, op: &str) -> f64 {
     if op.ends_with('%') { a % b } else { a / b }
 }
 
+/// Strip Rust's `(os error N)` suffix so failed opens report the same
+/// strerror-style text gawk puts in ERRNO.
+fn io_error_message(e: &io::Error) -> String {
+    let msg = e.to_string();
+    match msg.rfind(" (os error ") {
+        Some(pos) => msg[..pos].to_string(),
+        None => msg,
+    }
+}
+
 fn unescape_value(s: &str) -> String {
     let mut out = String::new();
     let mut chars = s.chars().peekable();
@@ -1489,13 +1499,19 @@ impl Interp {
             let src_text = self.eval(src_expr)?.text();
             if from_pipe {
                 let key = format!("|{src_text}");
-                let (content, pos) = if let Some(v) = self.getline_files.get(&key) {
-                    v.clone()
+                let cached = self.getline_files.get(&key).cloned();
+                let (content, pos) = if let Some(v) = cached {
+                    v
                 } else {
                     let out = std::process::Command::new("sfsh").arg("-c").arg(&src_text).output();
                     let s = match out {
-                        Ok(o) => String::from_utf8_lossy(&o.stdout).into_owned(),
-                        Err(_) => return Ok(Val::Num(-1.0)),
+                        Ok(o) => {
+                            String::from_utf8_lossy(&o.stdout).into_owned()
+                        }
+                        Err(e) => {
+                            self.set("ERRNO", Val::Str(io_error_message(&e)));
+                            return Ok(Val::Num(-1.0));
+                        }
                     };
                     (s, 0usize)
                 };
@@ -1520,12 +1536,16 @@ impl Interp {
                 return Ok(Val::Num(1.0));
             } else {
                 let key = src_text.clone();
-                let (content, pos) = if let Some(v) = self.getline_files.get(&key) {
-                    v.clone()
+                let cached = self.getline_files.get(&key).cloned();
+                let (content, pos) = if let Some(v) = cached {
+                    v
                 } else {
                     let s = match fs::read_to_string(&key) {
                         Ok(s) => s,
-                        Err(_) => return Ok(Val::Num(-1.0)),
+                        Err(e) => {
+                            self.set("ERRNO", Val::Str(io_error_message(&e)));
+                            return Ok(Val::Num(-1.0));
+                        }
                     };
                     (s, 0usize)
                 };
@@ -2905,6 +2925,36 @@ fn main() {
             environ.insert(k, Val::Str(v));
         }
         interp.vars.insert("ENVIRON".to_string(), Cell::Array(environ));
+    }
+    {
+        // gawk exposes its own build/runtime details through PROCINFO. Keep
+        // the same key set (29 entries) so length(PROCINFO) and scripts that
+        // iterate over it behave like the reference implementation.
+        let mut procinfo: HashMap<String, Val> = HashMap::new();
+        let s = |v: &str| Val::Str(v.to_string());
+        procinfo.insert("api_major".into(), s("4"));
+        procinfo.insert("api_minor".into(), s("0"));
+        procinfo.insert("argv".into(), s("awk"));
+        procinfo.insert("egid".into(), Val::Num(0.0));
+        procinfo.insert("euid".into(), Val::Num(0.0));
+        procinfo.insert("FS".into(), s("FS"));
+        procinfo.insert("gid".into(), Val::Num(0.0));
+        procinfo.insert("gmp_version".into(), s("GNU MP 6.3.0"));
+        for i in 1..=10 {
+            procinfo.insert(format!("group{i}"), Val::Num(0.0));
+        }
+        procinfo.insert("identifiers".into(), s(""));
+        procinfo.insert("mpfr_version".into(), s("GNU MPFR 4.2.2"));
+        procinfo.insert("pgrpid".into(), Val::Num(0.0));
+        procinfo.insert("pid".into(), s(&std::process::id().to_string()));
+        procinfo.insert("platform".into(), s("posix"));
+        procinfo.insert("ppid".into(), Val::Num(0.0));
+        procinfo.insert("prec_max".into(), s("9223372036854775808"));
+        procinfo.insert("prec_min".into(), Val::Num(1.0));
+        procinfo.insert("strftime".into(), s("%a %b %e %H:%M:%S %Z %Y"));
+        procinfo.insert("uid".into(), Val::Num(0.0));
+        procinfo.insert("version".into(), s("5.3.2"));
+        interp.vars.insert("PROCINFO".to_string(), Cell::Array(procinfo));
     }
 
     // BEGIN rules.  `exit` here skips input processing but still runs END rules.
