@@ -112,3 +112,183 @@ pub enum Command {
     Redirect(Box<Command>, Vec<Redirect>),
     Empty,
 }
+
+/// Escape a literal word fragment so it can be read back as shell source.
+/// The lexer stores the decoded text, so characters that would change the
+/// token structure have to be quoted again.
+fn escape_lit(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        match c {
+            '\\' | '\'' | '"' | '$' | '`' | ' ' | '\t' | '\n' | '|' | '&' | ';' | '<' | '>'
+            | '(' | ')' => {
+                out.push('\\');
+                out.push(c);
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn param_op_source(op: &ParamOp) -> String {
+    match op {
+        ParamOp::Def(s, col) => format!("{}-{}", if *col { ":" } else { "" }, s),
+        ParamOp::Assign(s, col) => format!("{}={}", if *col { ":" } else { "" }, s),
+        ParamOp::Err(s, col) => format!("{}?{}", if *col { ":" } else { "" }, s),
+        ParamOp::Alt(s, col) => format!("{}+{}", if *col { ":" } else { "" }, s),
+        ParamOp::Len => "#".to_string(),
+        ParamOp::Off(s) => format!(":{}", s),
+        ParamOp::OffLen(a, b) => format!(":{}:{}", a, b),
+        ParamOp::RemSF(s) => format!("#{}", s),
+        ParamOp::RemLF(s) => format!("##{}", s),
+        ParamOp::RemSB(s) => format!("%{}", s),
+        ParamOp::RemLB(s) => format!("%%{}", s),
+        ParamOp::Replace(p, r, all) => format!("{}/{}/{}", if *all { "/" } else { "" }, p, r),
+        ParamOp::ReplacePrefix(p, r) => format!("/#{}/{}", p, r),
+        ParamOp::ReplaceSuffix(p, r) => format!("/%{}/{}", p, r),
+        ParamOp::UpperFirst => "^".to_string(),
+        ParamOp::UpperAll => "^^".to_string(),
+        ParamOp::LowerFirst => ",".to_string(),
+        ParamOp::LowerAll => ",,".to_string(),
+        ParamOp::UpperFirstPat(p) => format!("^{}", p),
+        ParamOp::UpperAllPat(p) => format!("^^{}", p),
+        ParamOp::LowerFirstPat(p) => format!(",{}", p),
+        ParamOp::LowerAllPat(p) => format!(",,{}", p),
+        ParamOp::Indices => "[@]".to_string(),
+        ParamOp::PrefixNames(c) => c.to_string(),
+        ParamOp::Transform(c) => format!("@{}", c),
+        ParamOp::Indirect => "!".to_string(),
+        ParamOp::IndirectOp(op) => format!("!{}", param_op_source(op)),
+        ParamOp::BadSubstitution(expr) => expr.clone(),
+    }
+}
+
+fn param_source(name: &str, op: &Option<ParamOp>) -> String {
+    if let Some(ParamOp::BadSubstitution(expr)) = op {
+        return expr.clone();
+    }
+    if op.is_none() {
+        return format!("${}", name);
+    }
+    let prefix = match op {
+        Some(ParamOp::Indirect) | Some(ParamOp::IndirectOp(_)) => "!",
+        _ => "",
+    };
+    let mut out = format!("${{{}{}", prefix, name);
+    if let Some(op) = op {
+        if !matches!(op, ParamOp::Indirect) {
+            out.push_str(&param_op_source(op));
+        }
+    }
+    out.push('}');
+    out
+}
+
+/// Rebuild the source spelling of a word from its parsed parts. Used for
+/// `$BASH_COMMAND`, which must report the unexpanded command text.
+pub fn word_source(w: &Word) -> String {
+    let mut out = String::new();
+    for part in &w.0 {
+        match part {
+            WordPart::Lit(s) => out.push_str(&escape_lit(s)),
+            // The lexer represents a standalone arithmetic command as an
+            // SQuote holding `((...))`; spell it back without quotes.
+            WordPart::SQuote(s)
+                if s.starts_with("((") && s.ends_with("))") && s.len() >= 4 =>
+            {
+                out.push_str(s)
+            }
+            WordPart::SQuote(s) => {
+                out.push('\'');
+                out.push_str(s);
+                out.push('\'');
+            }
+            WordPart::DQuote(parts) => {
+                out.push('"');
+                for inner in parts {
+                    match inner {
+                        WordPart::Lit(s) | WordPart::SQuote(s) => out.push_str(s),
+                        WordPart::Param(n, op) => out.push_str(&param_source(n, op)),
+                        WordPart::Cmd(c) => out.push_str(&format!("$({})", c)),
+                        WordPart::Arith(c) => out.push_str(&format!("$(({}))", c)),
+                        WordPart::Tilde(s) => {
+                            out.push('~');
+                            out.push_str(s);
+                        }
+                        WordPart::ProcSubIn(c) => out.push_str(&format!("<({})", c)),
+                        WordPart::ProcSubOut(c) => out.push_str(&format!(">({})", c)),
+                        WordPart::DQuote(_) => {}
+                    }
+                }
+                out.push('"');
+            }
+            WordPart::Tilde(s) => {
+                out.push('~');
+                out.push_str(s);
+            }
+            WordPart::Param(n, op) => out.push_str(&param_source(n, op)),
+            WordPart::Cmd(c) => out.push_str(&format!("$({})", c)),
+            WordPart::Arith(c) => out.push_str(&format!("$(({}))", c)),
+            WordPart::ProcSubIn(c) => out.push_str(&format!("<({})", c)),
+            WordPart::ProcSubOut(c) => out.push_str(&format!(">({})", c)),
+        }
+    }
+    out
+}
+
+fn assignment_source(a: &Assignment) -> String {
+    match a {
+        Assignment::Scalar(name, w) => format!("{}={}", name, word_source(w)),
+        Assignment::ScalarAppend(name, w) => format!("{}+={}", name, word_source(w)),
+        Assignment::Array(name, ws) => {
+            let vals: Vec<String> = ws.iter().map(word_source).collect();
+            format!("{}=({})", name, vals.join(" "))
+        }
+        Assignment::ArrayAppend(name, ws) => {
+            let vals: Vec<String> = ws.iter().map(word_source).collect();
+            format!("{}+=({})", name, vals.join(" "))
+        }
+    }
+}
+
+fn fd_prefix(fd: &Option<u32>) -> String {
+    fd.map(|n| n.to_string()).unwrap_or_default()
+}
+
+fn redirect_source(r: &Redirect) -> String {
+    match r {
+        Redirect::Out(fd, w) => format!("{}> {}", fd_prefix(fd), word_source(w)),
+        Redirect::Clobber(fd, w) => format!("{}>| {}", fd_prefix(fd), word_source(w)),
+        Redirect::In(fd, w) => format!("{}< {}", fd_prefix(fd), word_source(w)),
+        Redirect::Append(fd, w) => format!("{}>> {}", fd_prefix(fd), word_source(w)),
+        Redirect::Here(fd, w, strip, _, _) => format!(
+            "{}<<{} {}",
+            fd_prefix(fd),
+            if *strip { "-" } else { "" },
+            word_source(w)
+        ),
+        Redirect::DupOut(fd, w) => format!("{}>& {}", fd_prefix(fd), word_source(w)),
+        Redirect::DupIn(fd, w) => format!("{}<& {}", fd_prefix(fd), word_source(w)),
+        Redirect::ReadWrite(fd, w) => format!("{}<> {}", fd_prefix(fd), word_source(w)),
+        Redirect::OutErr(w) => format!("&> {}", word_source(w)),
+        Redirect::OutErrAppend(w) => format!("&>> {}", word_source(w)),
+        Redirect::HereString(fd, w) => format!("{}<<< {}", fd_prefix(fd), word_source(w)),
+    }
+}
+
+/// Source text of a simple command, before expansions are applied.
+pub fn simple_command_source(
+    assignments: &[Assignment],
+    words: &[Word],
+    redirs: &[Redirect],
+) -> String {
+    let mut parts: Vec<String> = assignments.iter().map(assignment_source).collect();
+    parts.extend(words.iter().map(word_source));
+    let mut out = parts.join(" ");
+    for r in redirs {
+        out.push(' ');
+        out.push_str(&redirect_source(r));
+    }
+    out
+}

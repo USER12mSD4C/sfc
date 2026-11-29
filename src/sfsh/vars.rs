@@ -140,6 +140,11 @@ pub struct ShellVars {
     /// cannot escape a loop that encloses the call.
     pub func_loop_bases: Vec<usize>,
     pub argv0: String,
+    /// Source text of the command currently being executed (`$BASH_COMMAND`).
+    pub bash_command: String,
+    /// True while a DEBUG/ERR/EXIT trap body is running; trap bodies must see
+    /// the command that triggered them, not their own source text.
+    pub in_trap_body: bool,
     pub dir_stack: Vec<String>,
 }
 
@@ -210,6 +215,10 @@ impl ShellVars {
             argv0: std::env::args()
                 .next()
                 .unwrap_or_else(|| "sfsh".to_string()),
+            bash_command: std::env::args()
+                .next()
+                .unwrap_or_else(|| "sfsh".to_string()),
+            in_trap_body: false,
             dir_stack: Vec::new(),
         }
     }
@@ -366,9 +375,8 @@ impl ShellVars {
             | "BASH_LOADABLES_PATH" | "BASH_MONOSECONDS" => Some(String::new()),
             "BASH_LINENO" => self.special_array_elem("BASH_LINENO", 0),
             "BASH_ARGC" | "BASH_ARGV" => Some("0".to_string()),
-            "BASH_ARGV0" | "BASH_SOURCE" | "BASH_COMMAND" => {
-                Some(self.argv0.clone())
-            }
+            "BASH_COMMAND" => Some(self.bash_command.clone()),
+            "BASH_ARGV0" | "BASH_SOURCE" => Some(self.argv0.clone()),
             "BASH_SUBSHELL" => Some("0".to_string()),
             "BASH_VERSINFO" => Some("5".to_string()),
             "BASH_COMPAT" => Some("5.2".to_string()),
