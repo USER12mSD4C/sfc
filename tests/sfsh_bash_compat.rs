@@ -126,7 +126,9 @@ fn set_e_suppressed_in_function_in_condition() {
 fn substring_negative_length() {
     check("v=abcdef; echo ${v:2:-2}", "cd\n");
     check("v=abcdef; echo ${v: -3:-1}", "de\n");
-    check("a=(a b c d); echo ${a[@]:1:-1}", "b c\n");
+    let output = run("a=(a b c d); echo ${a[@]:1:-1}");
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("substring expression < 0"));
 }
 
 #[test]
