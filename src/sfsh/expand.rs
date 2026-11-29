@@ -507,7 +507,25 @@ fn at_a_repr(name: &str, vars: &mut ShellVars) -> String {
 
 fn transform_parameter(value: &str, kind: char, name: &str, vars: &mut ShellVars) -> String {
     match kind {
-        'Q' | 'K' => bash_quote_value(value),
+        'Q' | 'K' => {
+            let target = transform_base(name, vars);
+            if vars.assoc.contains_key(&target)
+                || (vars.get(&target).is_none() && !vars.arrays.contains_key(&target))
+            {
+                String::new()
+            } else {
+                let array_value = if name.contains('[') {
+                    None
+                } else {
+                    vars.get_array(&target).and_then(|a| {
+                        a.iter()
+                            .find(|v| v.as_str() != crate::sfsh::vars::ARRAY_UNSET)
+                            .cloned()
+                    })
+                };
+                bash_quote_value(array_value.as_deref().unwrap_or(value))
+            }
+        }
         'U' => value.to_uppercase(),
         'u' => {
             let mut chars = value.chars();
