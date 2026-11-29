@@ -7,6 +7,8 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
+use sfc::util_num::{self, NumSign};
+
 const VERSION: &str = "tail (sfc coreutils) 1.6.0";
 const HELP: &str = "Usage: tail [OPTION]... [FILE]...\n\
 Print the last 10 lines of each FILE to standard output.\n\
@@ -32,29 +34,48 @@ enum FollowMode {
     Name,
 }
 
+/// GNU treats the last of `-q`/`-v` as authoritative, so headers need a
+/// tri-state rather than two independent booleans.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HeaderMode {
+    Default,
+    Never,
+    Always,
+}
+
 struct Options {
     lines: bool,
     count: usize,
     from_start: bool,
-    quiet: bool,
-    verbose: bool,
+    headers: HeaderMode,
     zero: bool,
     follow: Option<FollowMode>,
     sleep_ms: u64,
     files: Vec<PathBuf>,
 }
 
-fn parse_count(s: &str) -> Result<(usize, bool), String> {
-    if s.starts_with('+') {
-        let v = s[1..].parse::<usize>().map_err(|_| "invalid number")?;
-        Ok((v, true))
-    } else if s.starts_with('-') {
-        let v = s[1..].parse::<usize>().map_err(|_| "invalid number")?;
-        Ok((v, false))
-    } else {
-        let v = s.parse::<usize>().map_err(|_| "invalid number")?;
-        Ok((v, false))
-    }
+fn set_count(opts: &mut Options, raw: &str, lines: bool) -> Result<(), String> {
+    let kind = if lines { "lines" } else { "bytes" };
+    let parsed = util_num::parse_gnu_num(raw)
+        .ok_or_else(|| format!("invalid number of {}: '{}'", kind, raw))?;
+    opts.count = parsed.magnitude;
+    opts.from_start = parsed.sign == NumSign::Plus;
+    opts.lines = lines;
+    Ok(())
+}
+
+fn missing_arg(short: char) -> String {
+    format!(
+        "option requires an argument -- '{}'\nTry 'tail --help' for more information.",
+        short
+    )
+}
+
+fn missing_long_arg(long: &str) -> String {
+    format!(
+        "option '--{}' requires an argument\nTry 'tail --help' for more information.",
+        long
+    )
 }
 
 fn parse_sleep(s: &str) -> Result<u64, String> {
@@ -72,8 +93,7 @@ fn parse_args() -> Result<Options, String> {
         lines: true,
         count: 10,
         from_start: false,
-        quiet: false,
-        verbose: false,
+        headers: HeaderMode::Default,
         zero: false,
         follow: None,
         sleep_ms: 50,
@@ -87,9 +107,7 @@ fn parse_args() -> Result<Options, String> {
             && arg.len() > 1
             && arg[1..].chars().all(|c| c.is_ascii_digit())
         {
-            opts.count = arg[1..].parse::<usize>().map_err(|_| "invalid number")?;
-            opts.lines = true;
-            opts.from_start = false;
+            set_count(&mut opts, &arg[1..], true)?;
             continue;
         }
         if !end_of_opts
@@ -97,8 +115,7 @@ fn parse_args() -> Result<Options, String> {
             && arg.len() > 1
             && arg[1..].chars().all(|c| c.is_ascii_digit())
         {
-            opts.count = arg[1..].parse::<usize>().map_err(|_| "invalid number")?;
-            opts.lines = true;
+            set_count(&mut opts, &arg[1..], true)?;
             opts.from_start = true;
             continue;
         }
@@ -117,11 +134,11 @@ fn parse_args() -> Result<Options, String> {
                 std::process::exit(0);
             }
             if arg == "-q" || arg == "--quiet" || arg == "--silent" {
-                opts.quiet = true;
+                opts.headers = HeaderMode::Never;
                 continue;
             }
             if arg == "-v" || arg == "--verbose" {
-                opts.verbose = true;
+                opts.headers = HeaderMode::Always;
                 continue;
             }
             if arg == "-z" || arg == "--zero-terminated" {
@@ -139,7 +156,14 @@ fn parse_args() -> Result<Options, String> {
                 match rest {
                     "descriptor" => opts.follow = Some(FollowMode::Descriptor),
                     "name" => opts.follow = Some(FollowMode::Name),
-                    _ => return Err(format!("invalid argument '{}' for '--follow'", rest)),
+                    _ => {
+                        return Err(format!(
+                            "invalid argument '{}' for '--follow'\n\
+                             Valid arguments are:\n  - 'descriptor'\n  - 'name'\n\
+                             Try 'tail --help' for more information.",
+                            rest
+                        ));
+                    }
                 }
                 continue;
             }
@@ -152,36 +176,50 @@ fn parse_args() -> Result<Options, String> {
                 opts.sleep_ms = parse_sleep(&val)?;
                 continue;
             }
-            if arg.starts_with("-n") {
-                let val = if arg.len() > 2 {
-                    arg[2..].to_string()
-                } else {
-                    args.next().ok_or("-n requires arg")?
-                };
-                let (c, f) = parse_count(&val)?;
-                opts.count = c;
-                opts.from_start = f;
-                opts.lines = true;
+
+            // Explicit long forms must be recognized before the short-option
+            // loop, otherwise `--bytes=3` is reported as `invalid option -- '-'`.
+            if arg == "--lines" || arg == "--bytes" {
+                let lines = arg == "--lines";
+                let val = args
+                    .next()
+                    .ok_or_else(|| missing_long_arg(if lines { "lines" } else { "bytes" }))?;
+                set_count(&mut opts, &val, lines)?;
                 continue;
             }
-            if arg.starts_with("-c") {
-                let val = if arg.len() > 2 {
-                    arg[2..].to_string()
+            if let Some(val) = arg.strip_prefix("--lines=") {
+                set_count(&mut opts, val, true)?;
+                continue;
+            }
+            if let Some(val) = arg.strip_prefix("--bytes=") {
+                set_count(&mut opts, val, false)?;
+                continue;
+            }
+
+            if let Some(attached) = arg.strip_prefix("-n") {
+                let val = if attached.is_empty() {
+                    args.next().ok_or_else(|| missing_arg('n'))?
                 } else {
-                    args.next().ok_or("-c requires arg")?
+                    attached.to_string()
                 };
-                let (c, f) = parse_count(&val)?;
-                opts.count = c;
-                opts.from_start = f;
-                opts.lines = false;
+                set_count(&mut opts, &val, true)?;
+                continue;
+            }
+            if let Some(attached) = arg.strip_prefix("-c") {
+                let val = if attached.is_empty() {
+                    args.next().ok_or_else(|| missing_arg('c'))?
+                } else {
+                    attached.to_string()
+                };
+                set_count(&mut opts, &val, false)?;
                 continue;
             }
             let chars: Vec<char> = arg.chars().skip(1).collect();
             let mut i = 0;
             while i < chars.len() {
                 match chars[i] {
-                    'q' => opts.quiet = true,
-                    'v' => opts.verbose = true,
+                    'q' => opts.headers = HeaderMode::Never,
+                    'v' => opts.headers = HeaderMode::Always,
                     'z' => opts.zero = true,
                     'f' => opts.follow = Some(FollowMode::Descriptor),
                     'F' => opts.follow = Some(FollowMode::Name),
@@ -228,7 +266,7 @@ fn tail_lines_stdin<R: Read, W: Write>(
     } else if count == 0 {
         return Ok(());
     } else {
-        let mut buf = VecDeque::with_capacity(count);
+        let mut buf = VecDeque::new();
         let mut r = BufReader::new(r);
         let mut line = Vec::new();
         loop {
@@ -273,7 +311,7 @@ fn tail_bytes_stdin<R: Read, W: Write>(
     } else if count == 0 {
         return Ok(());
     } else {
-        let mut buf = VecDeque::with_capacity(count);
+        let mut buf = VecDeque::new();
         let mut tmp = [0u8; 64 * 1024];
         loop {
             let n = r.read(&mut tmp)?;
@@ -499,7 +537,11 @@ fn main() -> ExitCode {
             any_opened = true;
         }
 
-        let print_header = (multiple && !opts.quiet) || opts.verbose;
+        let print_header = match opts.headers {
+            HeaderMode::Never => false,
+            HeaderMode::Always => true,
+            HeaderMode::Default => multiple,
+        };
         if print_header {
             if headers_printed > 0 {
                 writeln!(w).unwrap();
@@ -543,7 +585,10 @@ fn main() -> ExitCode {
         }
     }
 
-    if had_error && !any_opened {
+    // GNU only reports "no files remaining" when it was asked to follow the
+    // inputs; an ordinary invocation with only missing files just reports the
+    // per-file open errors.
+    if had_error && !any_opened && opts.follow.is_some() {
         eprintln!("tail: no files remaining");
     }
 
