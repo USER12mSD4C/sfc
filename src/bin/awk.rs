@@ -1327,8 +1327,6 @@ struct Interp {
     exit_code: i32,
     rng: u64,
     in_range: HashMap<usize, bool>,
-    nr: usize,
-    fnr: usize,
     input_text: String,
     input_pos: usize,
     input_name: String,
@@ -1446,8 +1444,6 @@ impl Interp {
             exit_code: 0,
             rng: 1,
             in_range: HashMap::new(),
-            nr: 0,
-            fnr: 0,
             input_text: String::new(),
             input_pos: 0,
             input_name: String::new(),
@@ -1493,6 +1489,16 @@ impl Interp {
         if name == "OFS" {
             self.field0_dirty = true;
         }
+    }
+
+    /// Advance the record counters from their current variable values.  awk
+    /// programs can assign to NR/FNR, so the variables themselves are the
+    /// source of truth rather than private shadow counters.
+    fn advance_record_counters(&mut self) {
+        let nr = self.get("NR").num() + 1.0;
+        let fnr = self.get("FNR").num() + 1.0;
+        self.set("NR", Val::Num(nr));
+        self.set("FNR", Val::Num(fnr));
     }
 
     fn rebuild_field0(&mut self) {
@@ -1654,10 +1660,8 @@ impl Interp {
                 if let Some(vexpr) = var {
                     self.assign(vexpr, Val::Str(rec))?;
                 } else {
-                    self.nr += 1;
-                    self.fnr += 1;
-                    self.vars.insert("NR".to_string(), Cell::Scalar(Val::Num(self.nr as f64)));
-                    self.vars.insert("FNR".to_string(), Cell::Scalar(Val::Num(self.fnr as f64)));
+                    // Redirected input is not part of the main record stream:
+                    // NR/FNR/FILENAME stay untouched.
                     self.set_record(&rec);
                 }
                 return Ok(Val::Num(1.0));
@@ -1688,10 +1692,8 @@ impl Interp {
                 if let Some(vexpr) = var {
                     self.assign(vexpr, Val::Str(rec))?;
                 } else {
-                    self.nr += 1;
-                    self.fnr += 1;
-                    self.vars.insert("NR".to_string(), Cell::Scalar(Val::Num(self.nr as f64)));
-                    self.vars.insert("FNR".to_string(), Cell::Scalar(Val::Num(self.fnr as f64)));
+                    // Redirected input is not part of the main record stream:
+                    // NR/FNR/FILENAME stay untouched.
                     self.set_record(&rec);
                 }
                 return Ok(Val::Num(1.0));
@@ -1706,13 +1708,13 @@ impl Interp {
             return Ok(Val::Num(0.0));
         };
         self.input_pos = next;
+        // Both `getline` and `getline var` consume a record from the current
+        // input and advance NR/FNR.  Only the no-var form replaces $0/NF and
+        // refreshes FILENAME.
+        self.advance_record_counters();
         if let Some(vexpr) = var {
             self.assign(vexpr, Val::Str(rec))?;
         } else {
-            self.nr += 1;
-            self.fnr += 1;
-            self.vars.insert("NR".to_string(), Cell::Scalar(Val::Num(self.nr as f64)));
-            self.vars.insert("FNR".to_string(), Cell::Scalar(Val::Num(self.fnr as f64)));
             self.vars.insert("FILENAME".to_string(), Cell::Scalar(Val::Str(self.input_name.clone())));
             self.set_record(&rec);
         }
@@ -3388,8 +3390,6 @@ fn main() {
         }
     }
 
-    let mut nr = 0usize;
-    interp.nr = 0;
     let argc = interp.get("ARGC").num() as isize;
     let mut argv_files = Vec::new();
     if !begin_exited {
@@ -3408,7 +3408,7 @@ fn main() {
             let mut input = String::new();
             io::stdin().read_to_string(&mut input).ok();
             interp.set("ARGIND", Val::Num(1.0));
-            let _ = process_input(&mut interp, &rules, &input, "", &mut nr);
+            let _ = process_input(&mut interp, &rules, &input, "");
         } else {
             for (argi, path) in argv_files.iter().enumerate() {
                 interp.set("ARGIND", Val::Num((argi + 1) as f64));
@@ -3426,8 +3426,7 @@ fn main() {
                         }
                     }
                 };
-                let flow = process_input(&mut interp, &rules, &input, &name, &mut nr);
-                nr = interp.nr;
+                let flow = process_input(&mut interp, &rules, &input, &name);
                 match flow {
                     Flow::Exit(_) => break,
                     Flow::Nextfile => continue,
@@ -3458,11 +3457,16 @@ fn main() {
     std::process::exit(interp.exit_code);
 }
 
-fn process_input(interp: &mut Interp, rules: &[Rule], input: &str, name: &str, nr: &mut usize) -> Flow {
+fn process_input(interp: &mut Interp, rules: &[Rule], input: &str, name: &str) -> Flow {
     interp.input_text = input.to_string();
     interp.input_pos = 0;
     interp.input_name = name.to_string();
-    interp.fnr = 0;
+    // FNR restarts for every named input file (BEGINFILE sees zero).  Implicit
+    // stdin is not a file argument in gawk: an FNR assigned in BEGIN carries
+    // through to its records.
+    if !name.is_empty() {
+        interp.set("FNR", Val::Num(0.0));
+    }
     // FILENAME is set before BEGINFILE so that the rule sees the current file.
     interp.vars.insert("FILENAME".to_string(), Cell::Scalar(Val::Str(name.to_string())));
 
@@ -3489,11 +3493,7 @@ fn process_input(interp: &mut Interp, rules: &[Rule], input: &str, name: &str, n
             let rs = interp.get("RS").text();
             let Some((line, next_pos)) = next_record(&interp.input_text, interp.input_pos, &rs, interp.ignorecase()) else { break };
             interp.input_pos = next_pos;
-            interp.nr += 1;
-            interp.fnr += 1;
-            *nr = interp.nr;
-            interp.vars.insert("NR".to_string(), Cell::Scalar(Val::Num(interp.nr as f64)));
-            interp.vars.insert("FNR".to_string(), Cell::Scalar(Val::Num(interp.fnr as f64)));
+            interp.advance_record_counters();
             interp.vars.insert("FILENAME".to_string(), Cell::Scalar(Val::Str(name.to_string())));
             interp.set_record(&line);
             for (idx, rule) in rules.iter().enumerate() {
