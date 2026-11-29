@@ -3680,7 +3680,7 @@ fn builtin_printf(args: &[String], vars: &mut ShellVars) -> i32 {
                 let mut width_buf = String::new();
                 if chars.peek() == Some(&'*') {
                     chars.next();
-                    let w = printf_int_arg(fmt_args.get(arg_idx).map(|s| s.as_str()), &mut status);
+                    let w = printf_int_arg(fmt_args.get(arg_idx).map(|s| s.as_str()), &mut status, vars);
                     // A negative star width means a positive width with left
                     // justification, matching bash's printf.
                     if w < 0 {
@@ -3711,7 +3711,7 @@ fn builtin_printf(args: &[String], vars: &mut ShellVars) -> i32 {
                     chars.next();
                     if chars.peek() == Some(&'*') {
                         chars.next();
-                        let p = printf_int_arg(fmt_args.get(arg_idx).map(|s| s.as_str()), &mut status);
+                        let p = printf_int_arg(fmt_args.get(arg_idx).map(|s| s.as_str()), &mut status, vars);
                         // A negative precision is omitted, not zero.
                         precision = if p < 0 { None } else { Some(p as usize) };
                         arg_idx += 1;
@@ -3748,7 +3748,7 @@ fn builtin_printf(args: &[String], vars: &mut ShellVars) -> i32 {
                         }
                         let arg = fmt_args.get(arg_idx).map(|s| s.as_str());
                         let mut epoch = match arg {
-                            Some(_) => printf_int_arg(arg, &mut status),
+                            Some(_) => printf_int_arg(arg, &mut status, vars),
                             None => (unsafe { libc::time(std::ptr::null_mut()) }) as i64,
                         };
                         // Only -1 and -2 denote the current time; other
@@ -3769,31 +3769,31 @@ fn builtin_printf(args: &[String], vars: &mut ShellVars) -> i32 {
                     }
                     Some('d') | Some('i') => {
                         let arg = fmt_args.get(arg_idx).map(|s| s.as_str());
-                        let val = printf_int_arg(arg, &mut status);
+                        let val = printf_int_arg(arg, &mut status, vars);
                         output.push_str(&format_printf_int(val, 10, false, &flags, width, precision));
                         arg_idx += 1;
                     }
                     Some('u') => {
                         let arg = fmt_args.get(arg_idx).map(|s| s.as_str());
-                        let val = printf_int_arg(arg, &mut status);
+                        let val = printf_int_arg(arg, &mut status, vars);
                         output.push_str(&format_printf_uint(val as u64, 10, false, &flags, width, precision));
                         arg_idx += 1;
                     }
                     Some('x') => {
                         let arg = fmt_args.get(arg_idx).map(|s| s.as_str());
-                        let val = printf_int_arg(arg, &mut status);
+                        let val = printf_int_arg(arg, &mut status, vars);
                         output.push_str(&format_printf_uint(val as u64, 16, false, &flags, width, precision));
                         arg_idx += 1;
                     }
                     Some('X') => {
                         let arg = fmt_args.get(arg_idx).map(|s| s.as_str());
-                        let val = printf_int_arg(arg, &mut status);
+                        let val = printf_int_arg(arg, &mut status, vars);
                         output.push_str(&format_printf_uint(val as u64, 16, true, &flags, width, precision));
                         arg_idx += 1;
                     }
                     Some('o') => {
                         let arg = fmt_args.get(arg_idx).map(|s| s.as_str());
-                        let val = printf_int_arg(arg, &mut status);
+                        let val = printf_int_arg(arg, &mut status, vars);
                         output.push_str(&format_printf_uint(val as u64, 8, false, &flags, width, precision));
                         arg_idx += 1;
                     }
@@ -3801,7 +3801,7 @@ fn builtin_printf(args: &[String], vars: &mut ShellVars) -> i32 {
                         let arg = fmt_args.get(arg_idx).map(|s| s.as_str());
                         let (val, ok) = printf_parse_float(arg);
                         if arg.is_some() && !ok {
-                            eprintln!("printf: {}: invalid number", arg.unwrap_or(""));
+                            eprintln!("{} {}: invalid number", printf_diag_prefix(vars), arg.unwrap_or(""));
                             status = 1;
                         }
                         let upper = matches!(spec, 'F' | 'E' | 'G');
@@ -3968,21 +3968,29 @@ fn printf_parse_int_detail(arg: Option<&str>) -> PrintfIntResult {
     PrintfIntResult { value, error }
 }
 
-fn printf_report_num(arg: &str, error: PrintfNumError) {
+fn printf_diag_prefix(vars: &ShellVars) -> String {
+    let line = vars.get("LINENO").unwrap_or_else(|| "1".to_string());
+    format!("sfsh: line {}: printf:", line)
+}
+
+fn printf_report_num(arg: &str, error: PrintfNumError, vars: &ShellVars) {
+    let prefix = printf_diag_prefix(vars);
     match error {
         PrintfNumError::None => {}
-        PrintfNumError::Invalid => eprintln!("printf: {}: invalid number", arg),
-        PrintfNumError::InvalidOctal => eprintln!("printf: {}: invalid octal number", arg),
-        PrintfNumError::InvalidHex => eprintln!("printf: {}: invalid hex number", arg),
-        PrintfNumError::Range => eprintln!("printf: {}: Numerical result out of range", arg),
+        PrintfNumError::Invalid => eprintln!("{} {}: invalid number", prefix, arg),
+        PrintfNumError::InvalidOctal => eprintln!("{} {}: invalid octal number", prefix, arg),
+        PrintfNumError::InvalidHex => eprintln!("{} {}: invalid hex number", prefix, arg),
+        PrintfNumError::Range => {
+            eprintln!("{} {}: Numerical result out of range", prefix, arg)
+        }
     }
 }
 
-fn printf_int_arg(arg: Option<&str>, status: &mut i32) -> i64 {
+fn printf_int_arg(arg: Option<&str>, status: &mut i32, vars: &ShellVars) -> i64 {
     let result = printf_parse_int_detail(arg);
     if let Some(s) = arg {
         if result.error != PrintfNumError::None {
-            printf_report_num(s, result.error);
+            printf_report_num(s, result.error, vars);
             *status = 1;
         }
     }
