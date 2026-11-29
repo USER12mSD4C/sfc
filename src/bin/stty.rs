@@ -75,8 +75,9 @@ const FLAGS: &[Flag] = &[
     Flag { name: "extproc", mask: libc::EXTPROC, group: 3, sane: false },
 ];
 
-fn baud(speed: libc::speed_t) -> String {
-    let table = [
+fn baud_from_termios(termios: &libc::termios) -> String {
+    let speed = termios.c_cflag & libc::CBAUD;
+    let table: &[(libc::tcflag_t, u32)] = &[
         (libc::B0, 0), (libc::B50, 50), (libc::B75, 75), (libc::B110, 110),
         (libc::B134, 134), (libc::B150, 150), (libc::B200, 200),
         (libc::B300, 300), (libc::B600, 600), (libc::B1200, 1200),
@@ -132,7 +133,7 @@ fn print_all(termios: &libc::termios, fd: i32) {
     }
     println!(
         "speed {} baud; rows {}; columns {}; line = {};",
-        baud(unsafe { libc::cfgetospeed(termios) }),
+        baud_from_termios(termios),
         rows,
         cols,
         line
@@ -212,7 +213,7 @@ fn print_default(termios: &libc::termios, fd: i32) {
     }
     println!(
         "speed {} baud; line = {};",
-        baud(unsafe { libc::cfgetospeed(termios) }),
+        baud_from_termios(termios),
         line
     );
     let deviations: Vec<String> = FLAGS
@@ -370,7 +371,7 @@ fn apply_settings(termios: &mut libc::termios, settings: &[String], fd: i32) {
                 return;
             }
             "speed" => {
-                println!("{}", baud(unsafe { libc::cfgetospeed(termios) }));
+                println!("{}", baud_from_termios(termios));
                 return;
             }
             _ => {

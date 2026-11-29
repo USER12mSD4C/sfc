@@ -11,6 +11,7 @@ const LOCK_PATH: &str = "/etc/shadow.lock";
 const TMP_PATH: &str = "/etc/shadow.tmp";
 const B64_ALPHABET: &[u8; 64] = b"./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 
+#[cfg(not(target_feature = "crt-static"))]
 #[cfg_attr(target_env = "gnu", link(name = "crypt"))]
 extern "C" {
     fn crypt(key: *const libc::c_char, salt: *const libc::c_char) -> *mut libc::c_char;
@@ -114,6 +115,7 @@ fn read_secret(in_fd: libc::c_int, out_fd: libc::c_int, prompt: &str) -> io::Res
     res
 }
 
+#[cfg(not(target_feature = "crt-static"))]
 fn crypt_hash(password: &str, salt: &str) -> Option<String> {
     let key = CString::new(password).ok()?;
     let salt_c = CString::new(salt).ok()?;
@@ -124,6 +126,26 @@ fn crypt_hash(password: &str, salt: &str) -> Option<String> {
         }
         Some(CStr::from_ptr(p).to_str().ok()?.to_string())
     }
+}
+
+#[cfg(target_feature = "crt-static")]
+fn crypt_hash(password: &str, salt: &str) -> Option<String> {
+    use std::process::{Command, Stdio};
+    // Static builds cannot link glibc libcrypt.a reliably; fall back to python3 crypt.
+    let script = "import crypt,sys; print(crypt.crypt(sys.argv[1], sys.argv[2]))";
+    let out = Command::new("python3")
+        .arg("-c")
+        .arg(script)
+        .arg(password)
+        .arg(salt)
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() { return None; }
+    let s = String::from_utf8(out.stdout).ok()?;
+    let s = s.trim_end_matches(&['\n', '\r'][..]).to_string();
+    if s.is_empty() || s == "*" { return None; }
+    Some(s)
 }
 
 fn generate_hash(password: &str) -> Option<String> {
