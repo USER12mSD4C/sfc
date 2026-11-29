@@ -2279,6 +2279,34 @@ fn test_expr(vars: &ShellVars, args: &[String], label: &str) -> i32 {
     1
 }
 
+/// Reserved words that bash's `type`/`command` report as a separate "keyword"
+/// command class, ahead of aliases, functions, builtins and PATH files.
+fn is_shell_keyword(name: &str) -> bool {
+    matches!(
+        name,
+        "if" | "then"
+            | "elif"
+            | "else"
+            | "fi"
+            | "for"
+            | "while"
+            | "until"
+            | "do"
+            | "done"
+            | "case"
+            | "esac"
+            | "function"
+            | "select"
+            | "time"
+            | "coproc"
+            | "!"
+            | "[["
+            | "]]"
+            | "{"
+            | "}"
+    )
+}
+
 fn builtin_type(
     args: &[String],
     vars: &ShellVars,
@@ -2288,21 +2316,39 @@ fn builtin_type(
     let mut rc = 0;
     let all = args[1..].iter().any(|a| a == "-a");
     let terse = args[1..].iter().any(|a| a == "-t");
-    // `-P` forces a PATH search, ignoring shell builtins and functions.
+    // `-P` forces a PATH search, ignoring every other command class. `-p`
+    // still resolves the class (so a builtin is a successful lookup) but prints
+    // only a disk-file path. Both suppress the "not found" diagnostic.
     let path_only = args[1..].iter().any(|a| a == "-P");
-    let show_aliases = vars.shopt("expand_aliases");
+    let path_print = args[1..].iter().any(|a| a == "-p");
+    let quiet_lookup = path_only || path_print;
+    let show_aliases = vars.shopt("expand_aliases") && !path_only;
 
     for arg in args[1..]
         .iter()
         .filter(|a| !matches!(a.as_str(), "-a" | "-t" | "-P" | "-p") && !a.starts_with('-'))
     {
         let mut found = false;
-        let alias = if path_only || !show_aliases { None } else { aliases.get(arg) };
+        if !path_only && is_shell_keyword(arg) {
+            if !path_print {
+                if terse {
+                    println!("keyword");
+                } else {
+                    println!("{} is a shell keyword", arg);
+                }
+            }
+            // A reserved word cannot also be executed as an alias, function,
+            // builtin or file, even under `-a`.
+            continue;
+        }
+        let alias = if !show_aliases { None } else { aliases.get(arg) };
         if let Some(alias) = alias {
-            if terse {
-                println!("alias");
-            } else {
-                println!("{} is an alias for {}", arg, alias);
+            if !path_print {
+                if terse {
+                    println!("alias");
+                } else {
+                    println!("{} is an alias for {}", arg, alias);
+                }
             }
             found = true;
             if !all {
@@ -2311,11 +2357,13 @@ fn builtin_type(
         }
         let func = if path_only { None } else { funcs.get(arg) };
         if let Some(body) = func {
-            if terse {
-                println!("function");
-            } else {
-                println!("{} is a function", arg);
-                println!("{}", format_function(arg, body));
+            if !path_print {
+                if terse {
+                    println!("function");
+                } else {
+                    println!("{} is a function", arg);
+                    println!("{}", format_function(arg, body));
+                }
             }
             found = true;
             if !all {
@@ -2323,10 +2371,12 @@ fn builtin_type(
             }
         }
         if !path_only && is_shell_builtin(arg) && is_builtin_enabled(arg) {
-            if terse {
-                println!("builtin");
-            } else {
-                println!("{} is a shell builtin", arg);
+            if !path_print {
+                if terse {
+                    println!("builtin");
+                } else {
+                    println!("{} is a shell builtin", arg);
+                }
             }
             found = true;
             if !all {
@@ -2334,10 +2384,14 @@ fn builtin_type(
             }
         }
         if let Some(path) = hashed_command(arg).or_else(|| which(arg).ok()) {
-            if terse {
+            if terse && !quiet_lookup {
                 println!("file");
-            } else if path_only {
-                println!("{}", path);
+            } else if quiet_lookup {
+                // `-p` reports success without a path when another class
+                // matched; `-P` always prints the PATH file.
+                if !found {
+                    println!("{}", path);
+                }
             } else if hashed_command(arg).is_some() {
                 println!("{} is hashed ({})", arg, path);
             } else {
@@ -2346,7 +2400,7 @@ fn builtin_type(
             found = true;
         }
         if !found {
-            if !terse {
+            if !terse && !quiet_lookup {
                 eprintln!("type: {}: not found", arg);
             }
             rc = 1;
@@ -4568,36 +4622,52 @@ fn builtin_command(
     }
 
     if verbose {
-        let mut rc = 0;
+        // bash reports status 0 if at least one name was found; a missing name
+        // still gets the `-V` diagnostic but does not alone fail the lookup.
+        let mut found_any = false;
 
         for name in &args[i..] {
+            if is_shell_keyword(name) {
+                if verbose_verbose {
+                    println!("{} is a shell keyword", name);
+                } else {
+                    println!("{}", name);
+                }
+                found_any = true;
+                continue;
+            }
             if verbose_verbose {
                 if let Some(alias) = aliases.get(name) {
                     println!("{} is aliased to {}", name, shell_quote(alias));
+                    found_any = true;
                 } else if let Some(body) = funcs.get(name) {
                     println!("{} is a function", name);
                     println!("{}", format_function(name, body));
+                    found_any = true;
                 } else if is_shell_builtin(name) && is_builtin_enabled(name) {
                     println!("{} is a shell builtin", name);
+                    found_any = true;
                 } else if let Some(path) = hashed_command(name).or_else(|| which(name).ok()) {
                     println!("{} is {}", name, path);
+                    found_any = true;
                 } else {
-                    rc = 1;
+                    eprintln!("command: {}: not found", name);
                 }
             } else if let Some(alias) = aliases.get(name) {
                 println!("alias {}={}", name, shell_quote(alias));
-            } else if funcs.contains_key(name) {
+                found_any = true;
+            } else if funcs.contains_key(name)
+                || (is_shell_builtin(name) && is_builtin_enabled(name))
+            {
                 println!("{}", name);
-            } else if is_shell_builtin(name) && is_builtin_enabled(name) {
-                println!("{}", name);
+                found_any = true;
             } else if let Some(path) = hashed_command(name).or_else(|| which(name).ok()) {
                 println!("{}", path);
-            } else {
-                rc = 1;
+                found_any = true;
             }
         }
 
-        return rc;
+        return if found_any { 0 } else { 1 };
     }
 
     let cmd_name = &args[i];
