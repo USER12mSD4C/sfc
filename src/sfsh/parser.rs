@@ -1071,25 +1071,36 @@ fn is_declaration_prefix(words: &[Word]) -> bool {
 }
 
 fn assignment_word(w: &Word) -> Option<Assignment> {
-    let first = match w.0.first() {
-        Some(WordPart::Lit(s)) => s,
-        _ => return None,
-    };
-    let eq = first.find('=')?;
-    let name_part = &first[..eq];
-    let (name, append) = match name_part.strip_suffix('+') {
+    // The name may contain a subscript whose text is an expansion, as in
+    // `a[$k]=v`. Rebuild source fragments per part so the `=` can be found
+    // even when it follows a dynamic subscript, while keeping the value's
+    // original expansion parts intact.
+    let mut name_source = String::new();
+    let mut eq_at = None;
+    for (idx, part) in w.0.iter().enumerate() {
+        let frag = word_source(&Word(vec![part.clone()]));
+        if let Some(pos) = frag.find('=') {
+            name_source.push_str(&frag[..pos]);
+            eq_at = Some((idx, pos + 1));
+            break;
+        }
+        name_source.push_str(&frag);
+    }
+    let (eq_part, eq_off) = eq_at?;
+    let (name, append) = match name_source.strip_suffix('+') {
         Some(base) => (base, true),
-        None => (name_part, false),
+        None => (name_source.as_str(), false),
     };
     if !is_valid_assign_name(name) {
         return None;
     }
-    let rest = &first[eq + 1..];
+    let eq_frag = word_source(&Word(vec![w.0[eq_part].clone()]));
+    let rest = &eq_frag[eq_off..];
     let mut parts = Vec::new();
     if !rest.is_empty() {
         parts.push(WordPart::Lit(rest.to_string()));
     }
-    parts.extend(w.0.iter().skip(1).cloned());
+    parts.extend(w.0.iter().skip(eq_part + 1).cloned());
     let value = Word(parts);
     Some(if append {
         Assignment::ScalarAppend(name.to_string(), value)
