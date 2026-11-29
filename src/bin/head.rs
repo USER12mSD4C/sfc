@@ -5,6 +5,8 @@ use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use sfc::util_num::{self, NumSign};
+
 const VERSION: &str = "head (sfc coreutils) 1.6.0";
 const HELP: &str = "Usage: head [OPTION]... [FILE]...\n\
 Print the first 10 lines of each FILE to standard output.\n\
@@ -17,26 +19,54 @@ Print the first 10 lines of each FILE to standard output.\n\
       --help     display this help and exit\n\
       --version  output version information and exit";
 
+/// GNU treats the last of `-q`/`-v` as authoritative, so headers need a
+/// tri-state rather than two independent booleans.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HeaderMode {
+    Default,
+    Never,
+    Always,
+}
+
 struct Options {
     lines: bool,
     count: usize,
     exclude_end: bool,
-    quiet: bool,
-    verbose: bool,
+    headers: HeaderMode,
     zero: bool,
     files: Vec<PathBuf>,
 }
 
-fn parse_count(s: &str) -> Result<(usize, bool), String> {
-    if s.starts_with('-') {
-        let v = s[1..].parse::<usize>().map_err(|_| "invalid number")?;
-        Ok((v, true))
-    } else if s.starts_with('+') {
-        let v = s[1..].parse::<usize>().map_err(|_| "invalid number")?;
-        Ok((v, false))
-    } else {
-        let v = s.parse::<usize>().map_err(|_| "invalid number")?;
-        Ok((v, false))
+fn set_count(opts: &mut Options, raw: &str, lines: bool) -> Result<(), String> {
+    let kind = if lines { "lines" } else { "bytes" };
+    let parsed = util_num::parse_gnu_num(raw)
+        .ok_or_else(|| format!("invalid number of {}: '{}'", kind, raw))?;
+    opts.count = parsed.magnitude;
+    opts.exclude_end = parsed.sign == NumSign::Minus;
+    opts.lines = lines;
+    Ok(())
+}
+
+fn missing_arg(short: char) -> String {
+    format!(
+        "option requires an argument -- '{}'\nTry 'head --help' for more information.",
+        short
+    )
+}
+
+fn missing_long_arg(long: &str) -> String {
+    format!(
+        "option '--{}' requires an argument\nTry 'head --help' for more information.",
+        long
+    )
+}
+
+/// Strip the Rust OS-error suffix that GNU diagnostics do not print.
+fn io_msg(e: &io::Error) -> String {
+    let msg = e.to_string();
+    match msg.rfind(" (os error ") {
+        Some(i) if msg.ends_with(')') => msg[..i].to_string(),
+        _ => msg,
     }
 }
 
@@ -45,8 +75,7 @@ fn parse_args() -> Result<Options, String> {
         lines: true,
         count: 10,
         exclude_end: false,
-        quiet: false,
-        verbose: false,
+        headers: HeaderMode::Default,
         zero: false,
         files: Vec::new(),
     };
@@ -58,8 +87,7 @@ fn parse_args() -> Result<Options, String> {
             && arg.len() > 1
             && arg[1..].chars().all(|c| c.is_ascii_digit())
         {
-            opts.count = arg[1..].parse::<usize>().map_err(|_| "invalid number")?;
-            opts.lines = true;
+            set_count(&mut opts, &arg[1..], true)?;
             continue;
         }
 
@@ -77,45 +105,59 @@ fn parse_args() -> Result<Options, String> {
                 std::process::exit(0);
             }
             if arg == "-q" || arg == "--quiet" || arg == "--silent" {
-                opts.quiet = true;
+                opts.headers = HeaderMode::Never;
                 continue;
             }
             if arg == "-v" || arg == "--verbose" {
-                opts.verbose = true;
+                opts.headers = HeaderMode::Always;
                 continue;
             }
             if arg == "-z" || arg == "--zero-terminated" {
                 opts.zero = true;
                 continue;
             }
-            if arg.starts_with("-n") {
-                let val = if arg.len() > 2 {
-                    arg[2..].to_string()
-                } else {
-                    args.next().ok_or("-n requires arg")?
-                };
-                let (c, e) = parse_count(&val)?;
-                opts.count = c;
-                opts.exclude_end = e;
-                opts.lines = true;
+
+            // Explicit long forms must be recognized before the short-option
+            // loop, otherwise `--bytes=3` is reported as `invalid option -- '-'`.
+            if arg == "--lines" || arg == "--bytes" {
+                let lines = arg == "--lines";
+                let val = args
+                    .next()
+                    .ok_or_else(|| missing_long_arg(if lines { "lines" } else { "bytes" }))?;
+                set_count(&mut opts, &val, lines)?;
                 continue;
             }
-            if arg.starts_with("-c") {
-                let val = if arg.len() > 2 {
-                    arg[2..].to_string()
+            if let Some(val) = arg.strip_prefix("--lines=") {
+                set_count(&mut opts, val, true)?;
+                continue;
+            }
+            if let Some(val) = arg.strip_prefix("--bytes=") {
+                set_count(&mut opts, val, false)?;
+                continue;
+            }
+
+            if let Some(attached) = arg.strip_prefix("-n") {
+                let val = if attached.is_empty() {
+                    args.next().ok_or_else(|| missing_arg('n'))?
                 } else {
-                    args.next().ok_or("-c requires arg")?
+                    attached.to_string()
                 };
-                let (c, e) = parse_count(&val)?;
-                opts.count = c;
-                opts.exclude_end = e;
-                opts.lines = false;
+                set_count(&mut opts, &val, true)?;
+                continue;
+            }
+            if let Some(attached) = arg.strip_prefix("-c") {
+                let val = if attached.is_empty() {
+                    args.next().ok_or_else(|| missing_arg('c'))?
+                } else {
+                    attached.to_string()
+                };
+                set_count(&mut opts, &val, false)?;
                 continue;
             }
             for c in arg.chars().skip(1) {
                 match c {
-                    'q' => opts.quiet = true,
-                    'v' => opts.verbose = true,
+                    'q' => opts.headers = HeaderMode::Never,
+                    'v' => opts.headers = HeaderMode::Always,
                     'z' => opts.zero = true,
                     _ => return Err(format!("invalid option -- '{}'", c)),
                 }
@@ -312,14 +354,22 @@ fn main() -> ExitCode {
             match File::open(path) {
                 Ok(f) => opened = Some(f),
                 Err(e) => {
-                    eprintln!("head: cannot open '{}' for reading: {}", name, e);
+                    eprintln!(
+                        "head: cannot open '{}' for reading: {}",
+                        name,
+                        io_msg(&e)
+                    );
                     had_error = true;
                     continue;
                 }
             }
         }
 
-        let print_header = (multiple && !opts.quiet) || opts.verbose;
+        let print_header = match opts.headers {
+            HeaderMode::Never => false,
+            HeaderMode::Always => true,
+            HeaderMode::Default => multiple,
+        };
         if print_header {
             if headers_printed > 0 {
                 writeln!(w).unwrap();
@@ -351,7 +401,7 @@ fn main() -> ExitCode {
             }
         };
         if let Err(e) = res {
-            eprintln!("head: error reading '{}': {}", name, e);
+            eprintln!("head: error reading '{}': {}", name, io_msg(&e));
             had_error = true;
         }
     }
