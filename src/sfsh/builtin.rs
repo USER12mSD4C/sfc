@@ -141,7 +141,7 @@ pub fn run_builtin(
         "builtin" => {
             if args.len() < 2 || args[1] == "builtin" {
                 Some(ExecResult::Value(0))
-            } else if !is_shell_builtin(&args[1]) {
+            } else if !is_shell_builtin(&args[1]) || !is_builtin_enabled(&args[1]) {
                 eprintln!("sfsh: builtin: {}: not a shell builtin", args[1]);
                 Some(ExecResult::Value(1))
             } else {
@@ -366,6 +366,14 @@ fn builtin_unset(
         }
 
         if unset_vars {
+            let base = t
+                .strip_suffix(']')
+                .and_then(|rest| rest.rfind('[').map(|start| &rest[..start]))
+                .unwrap_or(t);
+            if vars.is_readonly(base) {
+                eprintln!("sfsh: unset: {}: cannot unset: readonly variable", base);
+                return 1;
+            }
             if let Some(base) = t
                 .strip_suffix(']')
                 .and_then(|rest| rest.rfind('[').map(|start| &rest[..start]))
@@ -385,6 +393,10 @@ fn builtin_unset(
         }
 
         if unset_funcs {
+            if vars.readonly_funcs.contains(t) {
+                eprintln!("sfsh: unset: {}: cannot unset: readonly function", t);
+                return 1;
+            }
             funcs.remove(t);
         }
     }
@@ -1980,7 +1992,7 @@ fn builtin_type(
                 continue;
             }
         }
-        if !path_only && is_shell_builtin(arg) {
+        if !path_only && is_shell_builtin(arg) && is_builtin_enabled(arg) {
             if terse {
                 println!("builtin");
             } else {
@@ -1991,11 +2003,13 @@ fn builtin_type(
                 continue;
             }
         }
-        if let Ok(path) = which(arg) {
+        if let Some(path) = hashed_command(arg).or_else(|| which(arg).ok()) {
             if terse {
                 println!("file");
             } else if path_only {
                 println!("{}", path);
+            } else if hashed_command(arg).is_some() {
+                println!("{} is hashed ({})", arg, path);
             } else {
                 println!("{} is {}", arg, path);
             }
@@ -3948,9 +3962,9 @@ fn builtin_command(
                 } else if let Some(body) = funcs.get(name) {
                     println!("{} is a function", name);
                     println!("{}", format_function(name, body));
-                } else if is_shell_builtin(name) {
+                } else if is_shell_builtin(name) && is_builtin_enabled(name) {
                     println!("{} is a shell builtin", name);
-                } else if let Ok(path) = which(name) {
+                } else if let Some(path) = hashed_command(name).or_else(|| which(name).ok()) {
                     println!("{} is {}", name, path);
                 } else {
                     rc = 1;
@@ -3959,9 +3973,9 @@ fn builtin_command(
                 println!("alias {}={}", name, shell_quote(alias));
             } else if funcs.contains_key(name) {
                 println!("{}", name);
-            } else if is_shell_builtin(name) {
+            } else if is_shell_builtin(name) && is_builtin_enabled(name) {
                 println!("{}", name);
-            } else if let Ok(path) = which(name) {
+            } else if let Some(path) = hashed_command(name).or_else(|| which(name).ok()) {
                 println!("{}", path);
             } else {
                 rc = 1;
@@ -4122,6 +4136,17 @@ fn hash_table() -> &'static Mutex<HashMap<String, (String, u32)>> {
     HASH.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Resolve a command name through the hash table (used by command lookup).
+/// Entries installed with `hash -p` are honoured here; normal PATH lookups are
+/// filled in by `which`.
+pub(crate) fn hashed_command(name: &str) -> Option<String> {
+    hash_table()
+        .lock()
+        .unwrap()
+        .get(name)
+        .map(|(path, _)| path.clone())
+}
+
 fn builtin_hash(args: &[String]) -> i32 {
     let mut rc = 0;
     let mut i = 1;
@@ -4140,17 +4165,33 @@ fn builtin_hash(args: &[String]) -> i32 {
                         .unwrap()
                         .insert(name, (path, 0));
                 } else {
+                    eprintln!("hash: usage: hash [-lr] [-p pathname] [-dt] [name ...]");
+                    return 2;
+                }
+            }
+            "-d" => {
+                i += 1;
+                let name = args.get(i).cloned().unwrap_or_default();
+                if hash_table().lock().unwrap().remove(&name).is_none() {
+                    eprintln!("hash: {}: not found", name);
                     rc = 1;
                 }
             }
             "-t" => {
                 i += 1;
-                match args
-                    .get(i)
-                    .and_then(|name| hash_table().lock().unwrap().get(name).cloned())
-                {
-                    Some((path, _)) => println!("{}", path),
-                    None => rc = 1,
+                let name = args.get(i).cloned().unwrap_or_default();
+                match hash_table().lock().unwrap().get(&name).cloned() {
+                    Some((path, _)) => {
+                        if args.len() > i + 1 {
+                            println!("{}\t{}", name, path);
+                        } else {
+                            println!("{}", path);
+                        }
+                    }
+                    None => {
+                        eprintln!("hash: {}: not found", name);
+                        rc = 1;
+                    }
                 }
             }
             "-l" => {
