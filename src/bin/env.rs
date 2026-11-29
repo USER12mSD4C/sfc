@@ -133,17 +133,12 @@ fn main() -> ExitCode {
     let mut unset: Vec<OsString> = Vec::new();
     let mut split: Vec<OsString> = Vec::new();
     let mut chdir: Option<OsString> = None;
-    let mut end_options = false;
     let mut i = 0;
 
     while i < args.len() {
         let bytes = args[i].as_bytes();
-        if end_options {
-            break;
-        }
         match bytes {
             b"--" => {
-                end_options = true;
                 i += 1;
                 break;
             }
@@ -198,7 +193,6 @@ fn main() -> ExitCode {
 
     // Arguments from -S are treated exactly like command-line words: leading
     // NAME=VALUE words are assignments, the rest is the command and its args.
-    let split_count = split.len();
     let operands: Vec<OsString> = split
         .into_iter()
         .chain(args[i..].iter().cloned())
@@ -206,11 +200,15 @@ fn main() -> ExitCode {
     let mut assignments = Vec::new();
     let mut cmd_index = operands.len();
     for (j, arg) in operands.iter().enumerate() {
-        if end_options && j >= split_count {
-            cmd_index = j;
-            break;
-        }
         let bytes = arg.as_bytes();
+        // A lone '-' in the first operand position is a synonym for '-i'
+        // that is skipped rather than run.  It ends option parsing (the
+        // option loop stops at the first non-option) and may be followed by
+        // assignments and a command.  Later '-' words are ordinary operands.
+        if j == 0 && bytes == b"-" {
+            clear_env = true;
+            continue;
+        }
         if let Some(pos) = bytes.iter().position(|&c| c == b'=') {
             if pos == 0 {
                 cmd_index = j;
