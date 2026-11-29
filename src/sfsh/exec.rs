@@ -712,6 +712,13 @@ pub fn execute_script_capture(
             let mut output = String::new();
             let mut file = unsafe { File::from_raw_fd(fds[0]) };
             file.read_to_string(&mut output).ok();
+            if output.contains('\0') {
+                let line = vars.get("LINENO").unwrap_or_else(|| "1".to_string());
+                eprintln!(
+                    "sfsh: line {line}: warning: command substitution: ignored null byte in input"
+                );
+                output.retain(|c| c != '\0');
+            }
             let status = wait_nointr(child, None, || {})
                 .map(extract_status)
                 .unwrap_or(1);
