@@ -1,10 +1,45 @@
 use crate::sfsh::ast::*;
 use crate::sfsh::lexer::Token;
 
+/// Attach here-document bodies to unfilled `<<` redirections in a pipeline,
+/// walking nested compound commands as needed.
+fn fill_here_bodies(cmd: &mut Command, bodies: &mut std::vec::IntoIter<String>) {
+    match cmd {
+        Command::Simple(_, _, redirs) | Command::Redirect(_, redirs) => {
+            for r in redirs.iter_mut() {
+                if let Redirect::Here(_, _, _, _, body) = r {
+                    if body.is_none() {
+                        if let Some(b) = bodies.next() {
+                            *body = Some(b);
+                        }
+                    }
+                }
+            }
+        }
+        Command::Pipeline(cmds) => {
+            for c in cmds {
+                fill_here_bodies(c, bodies);
+            }
+        }
+        Command::Not(inner)
+        | Command::Subshell(inner)
+        | Command::Brace(inner)
+        | Command::If(inner, _, _)
+        | Command::While(inner, _)
+        | Command::Until(inner, _)
+        | Command::Function(_, inner)
+        | Command::Coproc(_, inner) => fill_here_bodies(inner, bodies),
+        _ => {}
+    }
+}
+
 pub struct Parser {
     toks: Vec<Token>,
     pos: usize,
     error: Option<String>,
+    /// Pipeline commands must leave here-bodies in the token stream so they
+    /// can be attached after the whole pipeline has been parsed.
+    defer_here_bodies: bool,
 }
 
 impl Parser {
@@ -13,6 +48,7 @@ impl Parser {
             toks,
             pos: 0,
             error: None,
+            defer_here_bodies: false,
         }
     }
 
@@ -128,10 +164,13 @@ impl Parser {
     fn parse_pipeline(&mut self) -> Command {
         let negated = self.consume_word_str("!");
 
+        let saved_defer = self.defer_here_bodies;
+        self.defer_here_bodies = true;
         let mut cmds = Vec::new();
         let c = self.parse_command();
 
         if let Command::Empty = c {
+            self.defer_here_bodies = saved_defer;
             if negated {
                 self.syntax_error("expected command after '!'".to_string());
             }
@@ -150,6 +189,32 @@ impl Parser {
 
             cmds.push(c);
         }
+
+        // The lexer emits here-document bodies at the end of the physical
+        // line, i.e. after every command of a pipeline. Collect them here and
+        // attach them to the pipeline's outstanding `<<` redirections in
+        // source order instead of letting the last simple command swallow
+        // them.
+        let mut bodies = Vec::new();
+        loop {
+            match self.peek() {
+                Token::HereBody(body) => {
+                    bodies.push(body.clone());
+                    self.next();
+                }
+                Token::Newline if !bodies.is_empty() => {
+                    self.next();
+                }
+                _ => break,
+            }
+        }
+        if !bodies.is_empty() {
+            let mut bodies = bodies.into_iter();
+            for cmd in &mut cmds {
+                fill_here_bodies(cmd, &mut bodies);
+            }
+        }
+        self.defer_here_bodies = saved_defer;
 
         let pipeline = if cmds.len() == 1 {
             cmds.into_iter().next().unwrap()
@@ -196,7 +261,7 @@ impl Parser {
                 Token::HereBody(body) => {
                     let body = body.clone();
                     self.next();
-                    for r in redirs.iter_mut().rev() {
+                    for r in redirs.iter_mut() {
                         if let Redirect::Here(_, _, _, _, ref mut b) = r {
                             if b.is_none() {
                                 *b = Some(body.clone());
@@ -593,9 +658,12 @@ impl Parser {
                     }
                 }
                 Token::HereBody(body) => {
+                    if self.defer_here_bodies {
+                        break;
+                    }
                     let body = body.clone();
                     self.next();
-                    for r in redirs.iter_mut().rev() {
+                    for r in redirs.iter_mut() {
                         if let Redirect::Here(_, _, _, _, ref mut b) = r {
                             if b.is_none() {
                                 *b = Some(body.clone());
