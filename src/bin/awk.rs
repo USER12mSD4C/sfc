@@ -179,13 +179,25 @@ fn push_string_escape(out: &mut String, ch: Option<char>, cmd_line: bool) {
         Some('v') => out.push('\x0b'),
         Some('\\') => out.push('\\'),
         Some('"') => out.push('"'),
-        Some('/') => out.push('/'),
         Some(other) => {
             warn_unknown_escape(other, cmd_line);
             out.push(other);
         }
         None => out.push('\\'),
     }
+}
+
+/// Append an octal escape (`\` followed by one to three octal digits).
+fn push_octal_escape<I: Iterator<Item = char>>(
+    out: &mut String,
+    chars: &mut std::iter::Peekable<I>,
+) {
+    let mut digits = String::new();
+    while digits.len() < 3 && chars.peek().is_some_and(|c| matches!(c, '0'..='7')) {
+        digits.push(chars.next().unwrap());
+    }
+    let val = u32::from_str_radix(&digits, 8).unwrap_or(0);
+    out.push(char::from_u32(val).unwrap_or('\0'));
 }
 
 fn unescape_value(s: &str) -> String {
@@ -196,7 +208,11 @@ fn unescape_value(s: &str) -> String {
             out.push(c);
             continue;
         }
-        push_string_escape(&mut out, chars.next(), false);
+        if chars.peek().is_some_and(|c| matches!(c, '0'..='7')) {
+            push_octal_escape(&mut out, &mut chars);
+        } else {
+            push_string_escape(&mut out, chars.next(), false);
+        }
     }
     out
 }
@@ -617,7 +633,18 @@ impl Lexer {
                         break;
                     }
                     if ch == '\\' {
-                        push_string_escape(&mut s, self.next(), true);
+                        if self.peek().is_some_and(|c| matches!(c, '0'..='7')) {
+                            let mut digits = String::new();
+                            while digits.len() < 3
+                                && self.peek().is_some_and(|c| matches!(c, '0'..='7'))
+                            {
+                                digits.push(self.next().unwrap());
+                            }
+                            let val = u32::from_str_radix(&digits, 8).unwrap_or(0);
+                            s.push(char::from_u32(val).unwrap_or('\0'));
+                        } else {
+                            push_string_escape(&mut s, self.next(), true);
+                        }
                     } else {
                         s.push(ch);
                     }

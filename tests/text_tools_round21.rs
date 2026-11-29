@@ -67,6 +67,25 @@ fn assignment_escape_warning_uses_plain_awk_prefix() {
 }
 
 #[test]
+fn octal_string_escapes_use_up_to_three_digits() {
+    let (out, err, rc) = run_awk(r#"BEGIN{printf "[%s][%s][%s]", "\1011", "\08", "\0"}"#, b"");
+    assert_eq!(rc, 0);
+    assert_eq!(out, "[A1][\u{0}8][\u{0}]");
+    assert!(err.is_empty(), "unexpected stderr: {err}");
+}
+
+#[test]
+fn slash_escape_warns_like_other_unknown_escapes() {
+    let (out, err, rc) = run_awk(r#"BEGIN{print "a\/b"}"#, b"");
+    assert_eq!(rc, 0);
+    assert_eq!(out, "a/b\n");
+    assert_eq!(
+        err,
+        "awk: cmd. line:1: warning: escape sequence `\\/' treated as plain `/'\n"
+    );
+}
+
+#[test]
 fn standard_string_escapes_are_preserved() {
     let (out, err, rc) = run_awk(r#"BEGIN{printf "%s", "a\tb\nc\\d\"e"}"#, b"");
     assert_eq!(rc, 0);
