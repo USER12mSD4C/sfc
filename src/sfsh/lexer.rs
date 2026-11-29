@@ -553,7 +553,7 @@ fn read_dollar_brace(cs: &mut Scanner<'_>) -> String {
     out
 }
 
-pub fn parse_word(s: &str) -> Word {
+fn parse_word_parts_inner(s: &str, tilde: bool, preserve_bs: bool) -> Vec<WordPart> {
     let mut parts = Vec::new();
     let mut cs = Scanner::new(s);
 
@@ -569,14 +569,14 @@ pub fn parse_word(s: &str) -> Word {
             parts.push(read_squote(&mut cs));
         } else if c == '"' {
             parts.push(read_dquote(&mut cs));
-        } else if c == '~' && parts.is_empty() {
+        } else if tilde && c == '~' && parts.is_empty() {
             parts.push(read_tilde(&mut cs));
         } else if c == '$' {
             parts.push(read_dollar(&mut cs));
         } else if is_procsub_at(&mut cs) {
             parts.push(read_procsub_part(&mut cs));
         } else {
-            let part = read_lit(&mut cs);
+            let part = read_lit(&mut cs, preserve_bs);
 
             if let WordPart::Lit(ref text) = part {
                 if text.is_empty() {
@@ -590,7 +590,23 @@ pub fn parse_word(s: &str) -> Word {
         }
     }
 
-    Word(parts)
+    parts
+}
+
+pub fn parse_word(s: &str) -> Word {
+    Word(parse_word_parts_inner(s, true, false))
+}
+
+pub fn parse_word_parts(s: &str) -> Vec<WordPart> {
+    parse_word_parts_inner(s, true, false)
+}
+
+pub fn parse_param_word_parts(s: &str) -> Vec<WordPart> {
+    parse_word_parts_inner(s, false, true)
+}
+
+fn parse_param_pattern(s: &str) -> Vec<WordPart> {
+    parse_param_word_parts(s)
 }
 
 pub fn parse_word_cond(s: &str) -> Word {
@@ -619,7 +635,7 @@ pub fn parse_word_cond(s: &str) -> Word {
     Word(parts)
 }
 
-fn read_lit(cs: &mut Scanner<'_>) -> WordPart {
+fn read_lit(cs: &mut Scanner<'_>, preserve_bs: bool) -> WordPart {
     let mut s = String::new();
 
     while let Some(c) = cs.peek() {
@@ -647,7 +663,12 @@ fn read_lit(cs: &mut Scanner<'_>) -> WordPart {
                 }
 
                 cs.next();
-                s.push(x);
+                if preserve_bs {
+                    s.push('\\');
+                    s.push(x);
+                } else {
+                    s.push(x);
+                }
             } else {
                 s.push('\\');
             }
@@ -1262,8 +1283,8 @@ fn parse_param_expansion(inner: &str) -> (String, Option<ParamOp>) {
             match (all, tail.is_empty()) {
                 (false, true) => Some(ParamOp::UpperFirst),
                 (true, true) => Some(ParamOp::UpperAll),
-                (false, false) => Some(ParamOp::UpperFirstPat(tail.to_string())),
-                (true, false) => Some(ParamOp::UpperAllPat(tail.to_string())),
+                (false, false) => Some(ParamOp::UpperFirstPat(parse_param_pattern(tail))),
+                (true, false) => Some(ParamOp::UpperAllPat(parse_param_pattern(tail))),
             }
         }
         ',' => {
@@ -1274,8 +1295,8 @@ fn parse_param_expansion(inner: &str) -> (String, Option<ParamOp>) {
             match (all, tail.is_empty()) {
                 (false, true) => Some(ParamOp::LowerFirst),
                 (true, true) => Some(ParamOp::LowerAll),
-                (false, false) => Some(ParamOp::LowerFirstPat(tail.to_string())),
-                (true, false) => Some(ParamOp::LowerAllPat(tail.to_string())),
+                (false, false) => Some(ParamOp::LowerFirstPat(parse_param_pattern(tail))),
+                (true, false) => Some(ParamOp::LowerAllPat(parse_param_pattern(tail))),
             }
         }
         '@' => Some(ParamOp::Transform(rest.chars().next().unwrap_or('Q'))),

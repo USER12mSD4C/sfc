@@ -19,10 +19,11 @@ pub enum ParamOp {
     LowerFirst,
     LowerAll,
     /// Case modifiers with a pattern, applied to each matching character.
-    UpperFirstPat(String),
-    UpperAllPat(String),
-    LowerFirstPat(String),
-    LowerAllPat(String),
+    /// Pattern parts preserve quoting so quoted glob metacharacters stay literal.
+    UpperFirstPat(Vec<WordPart>),
+    UpperAllPat(Vec<WordPart>),
+    LowerFirstPat(Vec<WordPart>),
+    LowerAllPat(Vec<WordPart>),
     Indirect,
     /// `${!name<op>}`: apply `<op>` to the value reached by indirect expansion.
     IndirectOp(Box<ParamOp>),
@@ -131,6 +132,81 @@ fn escape_lit(s: &str) -> String {
     out
 }
 
+fn word_parts_source(parts: &[WordPart]) -> String {
+    let mut out = String::new();
+    for part in parts {
+        match part {
+            WordPart::Lit(s) => out.push_str(&escape_lit(s)),
+            WordPart::SQuote(s) => {
+                out.push('\'');
+                out.push_str(s);
+                out.push('\'');
+            }
+            WordPart::DQuote(inner) => {
+                out.push('"');
+                for p in inner {
+                    match p {
+                        WordPart::Lit(s) | WordPart::SQuote(s) => out.push_str(s),
+                        WordPart::Param(n, op) => out.push_str(&param_source(n, op)),
+                        WordPart::Cmd(c) => {
+                            out.push_str("$(");
+                            out.push_str(c);
+                            out.push(')');
+                        }
+                        WordPart::Arith(c) => {
+                            out.push_str("$((");
+                            out.push_str(c);
+                            out.push_str("))");
+                        }
+                        WordPart::Tilde(s) => {
+                            out.push('~');
+                            out.push_str(s);
+                        }
+                        WordPart::ProcSubIn(c) => {
+                            out.push_str("<(");
+                            out.push_str(c);
+                            out.push(')');
+                        }
+                        WordPart::ProcSubOut(c) => {
+                            out.push_str(">(");
+                            out.push_str(c);
+                            out.push(')');
+                        }
+                        WordPart::DQuote(_) => {}
+                    }
+                }
+                out.push('"');
+            }
+            WordPart::Tilde(s) => {
+                out.push('~');
+                out.push_str(s);
+            }
+            WordPart::Param(n, op) => out.push_str(&param_source(n, op)),
+            WordPart::Cmd(c) => {
+                out.push_str("$(");
+                out.push_str(c);
+                out.push(')');
+            }
+            WordPart::Arith(c) => {
+                out.push_str("$((");
+                out.push_str(c);
+                out.push_str("))");
+            }
+            WordPart::ProcSubIn(c) => {
+                out.push_str("<(");
+                out.push_str(c);
+                out.push(')');
+            }
+            WordPart::ProcSubOut(c) => {
+                out.push_str(">(");
+                out.push_str(c);
+                out.push(')');
+            }
+        }
+    }
+    out
+}
+
 fn param_op_source(op: &ParamOp) -> String {
     match op {
         ParamOp::Def(s, col) => format!("{}-{}", if *col { ":" } else { "" }, s),
@@ -151,10 +227,10 @@ fn param_op_source(op: &ParamOp) -> String {
         ParamOp::UpperAll => "^^".to_string(),
         ParamOp::LowerFirst => ",".to_string(),
         ParamOp::LowerAll => ",,".to_string(),
-        ParamOp::UpperFirstPat(p) => format!("^{}", p),
-        ParamOp::UpperAllPat(p) => format!("^^{}", p),
-        ParamOp::LowerFirstPat(p) => format!(",{}", p),
-        ParamOp::LowerAllPat(p) => format!(",,{}", p),
+        ParamOp::UpperFirstPat(p) => format!("^{}", word_parts_source(p)),
+        ParamOp::UpperAllPat(p) => format!("^^{}", word_parts_source(p)),
+        ParamOp::LowerFirstPat(p) => format!(",{}", word_parts_source(p)),
+        ParamOp::LowerAllPat(p) => format!(",,{}", word_parts_source(p)),
         ParamOp::Indices => "[@]".to_string(),
         ParamOp::PrefixNames(c) => c.to_string(),
         ParamOp::Transform(c) => format!("@{}", c),
@@ -191,7 +267,6 @@ pub fn word_source(w: &Word) -> String {
     let mut out = String::new();
     for part in &w.0 {
         match part {
-            WordPart::Lit(s) => out.push_str(&escape_lit(s)),
             // The lexer represents a standalone arithmetic command as an
             // SQuote holding `((...))`; spell it back without quotes.
             WordPart::SQuote(s)
@@ -199,39 +274,7 @@ pub fn word_source(w: &Word) -> String {
             {
                 out.push_str(s)
             }
-            WordPart::SQuote(s) => {
-                out.push('\'');
-                out.push_str(s);
-                out.push('\'');
-            }
-            WordPart::DQuote(parts) => {
-                out.push('"');
-                for inner in parts {
-                    match inner {
-                        WordPart::Lit(s) | WordPart::SQuote(s) => out.push_str(s),
-                        WordPart::Param(n, op) => out.push_str(&param_source(n, op)),
-                        WordPart::Cmd(c) => out.push_str(&format!("$({})", c)),
-                        WordPart::Arith(c) => out.push_str(&format!("$(({}))", c)),
-                        WordPart::Tilde(s) => {
-                            out.push('~');
-                            out.push_str(s);
-                        }
-                        WordPart::ProcSubIn(c) => out.push_str(&format!("<({})", c)),
-                        WordPart::ProcSubOut(c) => out.push_str(&format!(">({})", c)),
-                        WordPart::DQuote(_) => {}
-                    }
-                }
-                out.push('"');
-            }
-            WordPart::Tilde(s) => {
-                out.push('~');
-                out.push_str(s);
-            }
-            WordPart::Param(n, op) => out.push_str(&param_source(n, op)),
-            WordPart::Cmd(c) => out.push_str(&format!("$({})", c)),
-            WordPart::Arith(c) => out.push_str(&format!("$(({}))", c)),
-            WordPart::ProcSubIn(c) => out.push_str(&format!("<({})", c)),
-            WordPart::ProcSubOut(c) => out.push_str(&format!(">({})", c)),
+            _ => out.push_str(&word_parts_source(std::slice::from_ref(part))),
         }
     }
     out

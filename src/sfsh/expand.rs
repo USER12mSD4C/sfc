@@ -882,11 +882,11 @@ fn expand_dquote_fields(
                 | ParamOp::LowerAllPat(_) => {
                     if let Some((base, index)) = parse_array_subscript(name) {
                         if index == "@" {
-                            let pat = case_op_pattern(op, vars, aliases, funcs);
+                            let pat = case_op_pattern(op);
                             let vals = vars.array_values(base);
                             return vals
                                 .iter()
-                                .map(|v| case_op_transform(v, op, &pat, vars, aliases, funcs))
+                                .map(|v| case_op_transform(v, op, pat, vars, aliases, funcs))
                                 .collect();
                         }
                     }
@@ -1493,7 +1493,7 @@ fn expand_part(
                                 | ParamOp::LowerAllPat(_)
                                 | ParamOp::Transform(_)
                         ) {
-                            let case_pat = case_op_pattern(o, vars, aliases, funcs);
+                            let case_pat = case_op_pattern(o);
                             let mapped: Vec<String> = vars
                                 .array_values(base)
                                 .iter()
@@ -1525,7 +1525,7 @@ fn expand_part(
                                     | ParamOp::UpperAllPat(_)
                                     | ParamOp::LowerFirstPat(_)
                                     | ParamOp::LowerAllPat(_) => {
-                                        case_op_transform(v, o, &case_pat, vars, aliases, funcs)
+                                        case_op_transform(v, o, case_pat, vars, aliases, funcs)
                                     }
                                     ParamOp::Transform(k) => {
                                         transform_parameter(v, *k, name, vars)
@@ -1703,20 +1703,16 @@ fn expand_part(
                             val = case_transform(&val, false, true);
                         }
                         ParamOp::UpperFirstPat(p) => {
-                            let pat = expand_param_word(p, vars, aliases, funcs);
-                            val = case_transform_pattern(&val, true, false, &pat, vars, aliases, funcs);
+                            val = case_transform_pattern(&val, true, false, p, vars, aliases, funcs);
                         }
                         ParamOp::UpperAllPat(p) => {
-                            let pat = expand_param_word(p, vars, aliases, funcs);
-                            val = case_transform_pattern(&val, true, true, &pat, vars, aliases, funcs);
+                            val = case_transform_pattern(&val, true, true, p, vars, aliases, funcs);
                         }
                         ParamOp::LowerFirstPat(p) => {
-                            let pat = expand_param_word(p, vars, aliases, funcs);
-                            val = case_transform_pattern(&val, false, false, &pat, vars, aliases, funcs);
+                            val = case_transform_pattern(&val, false, false, p, vars, aliases, funcs);
                         }
                         ParamOp::LowerAllPat(p) => {
-                            let pat = expand_param_word(p, vars, aliases, funcs);
-                            val = case_transform_pattern(&val, false, true, &pat, vars, aliases, funcs);
+                            val = case_transform_pattern(&val, false, true, p, vars, aliases, funcs);
                         }
                         ParamOp::Indirect => {
                             val = nameref_target_name(base, vars)
@@ -2000,20 +1996,16 @@ fn expand_part(
                         val = case_transform(&val, false, true);
                     }
                     ParamOp::UpperFirstPat(p) => {
-                        let pat = expand_param_word(p, vars, aliases, funcs);
-                        val = case_transform_pattern(&val, true, false, &pat, vars, aliases, funcs);
+                        val = case_transform_pattern(&val, true, false, p, vars, aliases, funcs);
                     }
                     ParamOp::UpperAllPat(p) => {
-                        let pat = expand_param_word(p, vars, aliases, funcs);
-                        val = case_transform_pattern(&val, true, true, &pat, vars, aliases, funcs);
+                        val = case_transform_pattern(&val, true, true, p, vars, aliases, funcs);
                     }
                     ParamOp::LowerFirstPat(p) => {
-                        let pat = expand_param_word(p, vars, aliases, funcs);
-                        val = case_transform_pattern(&val, false, false, &pat, vars, aliases, funcs);
+                        val = case_transform_pattern(&val, false, false, p, vars, aliases, funcs);
                     }
                     ParamOp::LowerAllPat(p) => {
-                        let pat = expand_param_word(p, vars, aliases, funcs);
-                        val = case_transform_pattern(&val, false, true, &pat, vars, aliases, funcs);
+                        val = case_transform_pattern(&val, false, true, p, vars, aliases, funcs);
                     }
                     ParamOp::Indirect => {
                         val = nameref_target_name(clean_name, vars)
@@ -2286,6 +2278,348 @@ fn case_transform(s: &str, upper: bool, all: bool) -> String {
     }
 }
 
+#[derive(Clone, Debug)]
+enum GlobAtom {
+    Lit(char),
+    Any,
+    Star,
+    Bracket { negate: bool, items: Vec<GlobBracketItem> },
+    Ext(char, Vec<Vec<GlobAtom>>),
+}
+
+#[derive(Clone, Debug)]
+enum GlobBracketItem {
+    Char(char),
+    Range(char, char),
+    Class(String),
+}
+
+fn push_case_pattern_atoms(
+    parts: &[WordPart],
+    vars: &mut ShellVars,
+    aliases: &HashMap<String, String>,
+    funcs: &HashMap<String, Command>,
+    quoted: bool,
+    out: &mut Vec<GlobAtom>,
+) {
+    for p in parts {
+        match p {
+            WordPart::Lit(s) => {
+                let chars: Vec<char> = s.chars().collect();
+                let mut i = 0;
+                while i < chars.len() {
+                    let c = chars[i];
+                    if quoted {
+                        out.push(GlobAtom::Lit(c));
+                        i += 1;
+                        continue;
+                    }
+                    if c == '\\' {
+                        i += 1;
+                        if i < chars.len() {
+                            out.push(GlobAtom::Lit(chars[i]));
+                            i += 1;
+                        } else {
+                            out.push(GlobAtom::Lit('\\'));
+                        }
+                        continue;
+                    }
+                    if matches!(c, '@' | '!' | '?' | '*' | '+') && chars.get(i + 1) == Some(&'(') {
+                        if let Some((alts, next)) = parse_case_ext_alts(&chars, i, vars, aliases, funcs) {
+                            out.push(GlobAtom::Ext(c, alts));
+                            i = next;
+                            continue;
+                        }
+                    }
+                    match c {
+                        '*' => out.push(GlobAtom::Star),
+                        '?' => out.push(GlobAtom::Any),
+                        '[' => {
+                            if let Some((atom, next)) = parse_case_bracket(&chars, i) {
+                                out.push(atom);
+                                i = next;
+                            } else {
+                                out.push(GlobAtom::Lit('['));
+                                i += 1;
+                            }
+                        }
+                        _ => out.push(GlobAtom::Lit(c)),
+                    }
+                    i += 1;
+                }
+            }
+            WordPart::SQuote(s) => {
+                for c in s.chars() {
+                    out.push(GlobAtom::Lit(c));
+                }
+            }
+            WordPart::DQuote(inner) => {
+                push_case_pattern_atoms(inner, vars, aliases, funcs, true, out);
+            }
+            WordPart::Tilde(s) => {
+                let mut t = String::from("~");
+                t.push_str(s);
+                for c in t.chars() {
+                    out.push(if quoted { GlobAtom::Lit(c) } else { GlobAtom::Lit(c) });
+                }
+            }
+            WordPart::Param(_, _)
+            | WordPart::Cmd(_)
+            | WordPart::Arith(_)
+            | WordPart::ProcSubIn(_)
+            | WordPart::ProcSubOut(_) => {
+                let mut expanded = String::new();
+                expand_part(p, vars, &mut expanded, aliases, funcs);
+                for c in expanded.chars() {
+                    if quoted {
+                        out.push(GlobAtom::Lit(c));
+                    } else {
+                        match c {
+                            '*' => out.push(GlobAtom::Star),
+                            '?' => out.push(GlobAtom::Any),
+                            '[' => out.push(GlobAtom::Lit('[')), // conservative; bracket parsing from expanded text is complex
+                            _ => out.push(GlobAtom::Lit(c)),
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn parse_case_bracket(chars: &[char], start: usize) -> Option<(GlobAtom, usize)> {
+    let mut end = start + 1;
+    let negate = end < chars.len() && (chars[end] == '!' || chars[end] == '^');
+    if negate {
+        end += 1;
+    }
+    if end < chars.len() && chars[end] == ']' {
+        end += 1;
+    }
+    while end < chars.len() && chars[end] != ']' {
+        if chars[end] == '[' && chars.get(end + 1) == Some(&':') {
+            end += 2;
+            while end + 1 < chars.len() && !(chars[end] == ':' && chars[end + 1] == ']') {
+                end += 1;
+            }
+            if end + 1 >= chars.len() {
+                return None;
+            }
+            end += 2;
+            continue;
+        }
+        end += 1;
+    }
+    if end >= chars.len() {
+        return None;
+    }
+    let class = &chars[if negate { start + 2 } else { start + 1 }..end];
+    let mut items = Vec::new();
+    let mut i = 0;
+    while i < class.len() {
+        if class[i] == '['
+            && class.get(i + 1) == Some(&':')
+            && class.len() >= i + 5
+        {
+            if let Some(pos) = class[i + 2..].windows(2).position(|w| w == [':', ']']) {
+                let name: String = class[i + 2..i + 2 + pos].iter().collect();
+                items.push(GlobBracketItem::Class(name));
+                i = i + 2 + pos + 2;
+                continue;
+            }
+        }
+        if i + 2 < class.len() && class[i + 1] == '-' {
+            items.push(GlobBracketItem::Range(class[i], class[i + 2]));
+            i += 3;
+        } else {
+            items.push(GlobBracketItem::Char(class[i]));
+            i += 1;
+        }
+    }
+    Some((GlobAtom::Bracket { negate, items }, end + 1))
+}
+
+fn parse_case_ext_alts(
+    pc: &[char],
+    start: usize,
+    vars: &mut ShellVars,
+    aliases: &HashMap<String, String>,
+    funcs: &HashMap<String, Command>,
+) -> Option<(Vec<Vec<GlobAtom>>, usize)> {
+    if pc.get(start + 1) != Some(&'(') {
+        return None;
+    }
+    let mut depth = 1usize;
+    let mut current: Vec<char> = Vec::new();
+    let mut alts = Vec::new();
+    let mut i = start + 2;
+    while i < pc.len() {
+        match pc[i] {
+            '(' => {
+                depth += 1;
+                current.push(pc[i]);
+            }
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    let s: String = current.iter().collect();
+                    alts.push(case_pattern_atoms_from_str(&s, vars, aliases, funcs));
+                    return Some((alts, i + 1));
+                }
+                current.push(pc[i]);
+            }
+            '|' if depth == 1 => {
+                let s: String = current.iter().collect();
+                alts.push(case_pattern_atoms_from_str(&s, vars, aliases, funcs));
+                current.clear();
+            }
+            c => current.push(c),
+        }
+        i += 1;
+    }
+    None
+}
+
+fn case_pattern_atoms_from_str(
+    s: &str,
+    vars: &mut ShellVars,
+    aliases: &HashMap<String, String>,
+    funcs: &HashMap<String, Command>,
+) -> Vec<GlobAtom> {
+    let parts = crate::sfsh::lexer::parse_param_word_parts(s);
+    let mut out = Vec::new();
+    push_case_pattern_atoms(&parts, vars, aliases, funcs, false, &mut out);
+    out
+}
+
+fn case_pattern_atoms(
+    parts: &[WordPart],
+    vars: &mut ShellVars,
+    aliases: &HashMap<String, String>,
+    funcs: &HashMap<String, Command>,
+) -> Vec<GlobAtom> {
+    let mut out = Vec::new();
+    push_case_pattern_atoms(parts, vars, aliases, funcs, false, &mut out);
+    out
+}
+
+fn match_glob_atoms(pa: &[GlobAtom], sc: &[char]) -> bool {
+    let mut pi = 0;
+    let mut si = 0;
+    while pi < pa.len() {
+        match &pa[pi] {
+            GlobAtom::Lit(c) => {
+                if si >= sc.len() || sc[si] != *c {
+                    return false;
+                }
+                pi += 1;
+                si += 1;
+            }
+            GlobAtom::Any => {
+                if si >= sc.len() {
+                    return false;
+                }
+                pi += 1;
+                si += 1;
+            }
+            GlobAtom::Star => {
+                pi += 1;
+                if pi == pa.len() {
+                    return true;
+                }
+                for i in si..=sc.len() {
+                    if match_glob_atoms(&pa[pi..], &sc[i..]) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            GlobAtom::Bracket { negate, items } => {
+                if si >= sc.len() {
+                    return false;
+                }
+                let matched = match_bracket_items(items, sc[si]);
+                if *negate == matched {
+                    return false;
+                }
+                pi += 1;
+                si += 1;
+            }
+            GlobAtom::Ext(op, alts) => {
+                let tail = &pa[pi + 1..];
+                return match *op {
+                    '@' => (si..=sc.len()).any(|end| {
+                        ext_alt_matches_atoms(alts, &sc[si..end]) && match_glob_atoms(tail, &sc[end..])
+                    }),
+                    '?' => {
+                        match_glob_atoms(tail, &sc[si..])
+                            || (si + 1..=sc.len()).any(|end| {
+                                ext_alt_matches_atoms(alts, &sc[si..end])
+                                    && match_glob_atoms(tail, &sc[end..])
+                            })
+                    }
+                    '*' => ext_star_matches_atoms(alts, sc, si, tail),
+                    '+' => (si + 1..=sc.len()).any(|end| {
+                        ext_alt_matches_atoms(alts, &sc[si..end])
+                            && ext_star_matches_atoms(alts, sc, end, tail)
+                    }),
+                    '!' => (si..=sc.len()).any(|end| {
+                        !ext_alt_matches_atoms(alts, &sc[si..end])
+                            && match_glob_atoms(tail, &sc[end..])
+                    }),
+                    _ => false,
+                };
+            }
+        }
+    }
+    si == sc.len()
+}
+
+fn match_bracket_items(items: &[GlobBracketItem], c: char) -> bool {
+    for item in items {
+        match item {
+            GlobBracketItem::Char(x) => if *x == c { return true; },
+            GlobBracketItem::Range(a, b) => if c >= *a && c <= *b { return true; },
+            GlobBracketItem::Class(name) => {
+                let ok = match name.as_str() {
+                    "digit" => c.is_ascii_digit(),
+                    "alpha" => c.is_ascii_alphabetic(),
+                    "alnum" => c.is_ascii_alphanumeric(),
+                    "lower" => c.is_ascii_lowercase(),
+                    "upper" => c.is_ascii_uppercase(),
+                    "space" => c.is_ascii_whitespace(),
+                    "blank" => c == ' ' || c == '\t',
+                    "punct" => c.is_ascii_punctuation(),
+                    "print" => c.is_ascii_graphic() || c == ' ',
+                    "graph" => c.is_ascii_graphic(),
+                    "cntrl" => c.is_ascii_control(),
+                    "xdigit" => c.is_ascii_hexdigit(),
+                    "word" => c.is_ascii_alphanumeric() || c == '_',
+                    _ => false,
+                };
+                if ok { return true; }
+            }
+        }
+    }
+    false
+}
+
+fn ext_alt_matches_atoms(alts: &[Vec<GlobAtom>], text: &[char]) -> bool {
+    alts.iter().any(|alt| match_glob_atoms(alt, text))
+}
+
+fn ext_star_matches_atoms(alts: &[Vec<GlobAtom>], sc: &[char], si: usize, tail: &[GlobAtom]) -> bool {
+    if match_glob_atoms(tail, &sc[si..]) {
+        return true;
+    }
+    for end in (si + 1)..=sc.len() {
+        if ext_alt_matches_atoms(alts, &sc[si..end]) && ext_star_matches_atoms(alts, sc, end, tail) {
+            return true;
+        }
+    }
+    false
+}
+
 /// `${var^^pattern}` / `${var,,pattern}`: bash matches the pattern against
 /// each character on its own, then changes the case of the matching ones.
 /// `${var^pattern}` / `${var,pattern}` change only the first match.
@@ -2293,18 +2627,17 @@ fn case_transform_pattern(
     s: &str,
     upper: bool,
     all: bool,
-    pat: &str,
+    parts: &[WordPart],
     vars: &mut ShellVars,
     aliases: &HashMap<String, String>,
     funcs: &HashMap<String, Command>,
 ) -> String {
-    let expanded = expand_param_word(pat, vars, aliases, funcs);
-    let pc: Vec<char> = expanded.chars().collect();
+    let pat = case_pattern_atoms(parts, vars, aliases, funcs);
     let mut out = String::new();
     let mut converted = false;
 
     for c in s.chars() {
-        let matches = match_glob_chars(&pc, &[c]);
+        let matches = match_glob_atoms(&pat, &[c]);
         if matches && (all || !converted) {
             if upper {
                 out.extend(c.to_uppercase());
@@ -2325,16 +2658,13 @@ fn case_transform_pattern(
 /// for the plain `${var^^}` / `${var,}` forms).
 fn case_op_pattern(
     op: &ParamOp,
-    vars: &mut ShellVars,
-    aliases: &HashMap<String, String>,
-    funcs: &HashMap<String, Command>,
-) -> String {
+) -> &[WordPart] {
     match op {
         ParamOp::UpperFirstPat(p)
         | ParamOp::UpperAllPat(p)
         | ParamOp::LowerFirstPat(p)
-        | ParamOp::LowerAllPat(p) => expand_param_word(p, vars, aliases, funcs),
-        _ => String::new(),
+        | ParamOp::LowerAllPat(p) => p,
+        _ => &[],
     }
 }
 
@@ -2342,7 +2672,7 @@ fn case_op_pattern(
 fn case_op_transform(
     value: &str,
     op: &ParamOp,
-    pat: &str,
+    pat: &[WordPart],
     vars: &mut ShellVars,
     aliases: &HashMap<String, String>,
     funcs: &HashMap<String, Command>,
