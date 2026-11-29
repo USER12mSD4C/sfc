@@ -145,6 +145,49 @@ fn io_error_message(e: &io::Error) -> String {
     }
 }
 
+/// GNU awk drops the backslash before an unrecognised string escape and warns
+/// once per distinct escape in an invocation.
+fn warn_unknown_escape(ch: char, cmd_line: bool) {
+    static WARNED: std::sync::OnceLock<std::sync::Mutex<HashSet<(bool, char)>>> =
+        std::sync::OnceLock::new();
+    let key = (cmd_line, ch);
+    let lock = WARNED.get_or_init(|| std::sync::Mutex::new(HashSet::new()));
+    let mut warned = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if warned.insert(key) {
+        if cmd_line {
+            eprintln!(
+                "awk: cmd. line:1: warning: escape sequence `\\{}' treated as plain `{}'",
+                ch, ch
+            );
+        } else {
+            eprintln!(
+                "awk: warning: escape sequence `\\{}' treated as plain `{}'",
+                ch, ch
+            );
+        }
+    }
+}
+
+fn push_string_escape(out: &mut String, ch: Option<char>, cmd_line: bool) {
+    match ch {
+        Some('n') => out.push('\n'),
+        Some('t') => out.push('\t'),
+        Some('r') => out.push('\r'),
+        Some('a') => out.push('\x07'),
+        Some('b') => out.push('\x08'),
+        Some('f') => out.push('\x0c'),
+        Some('v') => out.push('\x0b'),
+        Some('\\') => out.push('\\'),
+        Some('"') => out.push('"'),
+        Some('/') => out.push('/'),
+        Some(other) => {
+            warn_unknown_escape(other, cmd_line);
+            out.push(other);
+        }
+        None => out.push('\\'),
+    }
+}
+
 fn unescape_value(s: &str) -> String {
     let mut out = String::new();
     let mut chars = s.chars().peekable();
@@ -153,15 +196,7 @@ fn unescape_value(s: &str) -> String {
             out.push(c);
             continue;
         }
-        match chars.peek().copied() {
-            Some('n') => { chars.next(); out.push('\n'); }
-            Some('t') => { chars.next(); out.push('\t'); }
-            Some('r') => { chars.next(); out.push('\r'); }
-            Some('\\') => { chars.next(); out.push('\\'); }
-            Some('"') => { chars.next(); out.push('"'); }
-            Some(other) => { chars.next(); out.push(other); }
-            None => out.push('\\'),
-        }
+        push_string_escape(&mut out, chars.next(), false);
     }
     out
 }
@@ -582,18 +617,7 @@ impl Lexer {
                         break;
                     }
                     if ch == '\\' {
-                        match self.next() {
-                            Some('n') => s.push('\n'),
-                            Some('t') => s.push('\t'),
-                            Some('r') => s.push('\r'),
-                            Some('"') => s.push('"'),
-                            Some('\\') => s.push('\\'),
-                            Some(other) => {
-                                s.push('\\');
-                                s.push(other);
-                            }
-                            None => s.push('\\'),
-                        }
+                        push_string_escape(&mut s, self.next(), true);
                     } else {
                         s.push(ch);
                     }
