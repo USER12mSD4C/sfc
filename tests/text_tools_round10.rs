@@ -28,7 +28,7 @@ impl Fixture {
         Self { dir }
     }
 
-    fn run(exe: &str, args: &[&str], stdin: &[u8]) -> Output {
+    fn run(&self, exe: &str, args: &[&str], stdin: &[u8]) -> Output {
         let mut child = Command::new(exe)
             .args(args)
             .current_dir(&self.dir)
@@ -42,13 +42,13 @@ impl Fixture {
     }
 
     fn grep(&self, args: &[&str]) -> String {
-        let out = Self::run(env!("CARGO_BIN_EXE_grep"), args, b"");
+        let out = self.run(env!("CARGO_BIN_EXE_grep"), args, b"");
         assert!(out.status.success(), "grep failed");
         String::from_utf8_lossy(&out.stdout).into_owned()
     }
 
     fn find(&self, args: &[&str]) -> String {
-        let out = Self::run(env!("CARGO_BIN_EXE_find"), args, b"");
+        let out = self.run(env!("CARGO_BIN_EXE_find"), args, b"");
         assert!(out.status.success(), "find failed");
         String::from_utf8_lossy(&out.stdout).into_owned()
     }
