@@ -206,7 +206,7 @@ fn at_a_repr(name: &str, vars: &ShellVars) -> String {
 
 fn transform_parameter(value: &str, kind: char, name: &str, vars: &ShellVars) -> String {
     match kind {
-        'Q' => shell_quote_value(value),
+        'Q' | 'K' => shell_quote_value(value),
         'U' => value.to_uppercase(),
         'u' => {
             let mut chars = value.chars();
