@@ -1521,6 +1521,14 @@ fn test_expr(vars: &ShellVars, args: &[String]) -> i32 {
         match args[0].as_str() {
             "-z" => return if a.is_empty() { 0 } else { 1 },
             "-n" => return if a.is_empty() { 1 } else { 0 },
+            "-v" => {
+                let base = a.split('[').next().unwrap_or(a);
+                let set = vars.get(a).is_some()
+                    || vars.get(base).is_some()
+                    || vars.get_array(base).is_some()
+                    || vars.get_assoc(base).is_some();
+                return if set { 0 } else { 1 };
+            }
             "-o" => {
                 return match set_option_char(a) {
                     Some(c) if c == 'n' => {

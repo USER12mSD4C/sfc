@@ -1554,7 +1554,8 @@ fn expand_part(
                         }
                     }
                     ParamOp::Len => {
-                        val = vars.get(name).unwrap_or_default().len().to_string();
+                        // Bash counts characters, not bytes, for ${#var}.
+                        val = vars.get(name).unwrap_or_default().chars().count().to_string();
                     }
                     ParamOp::Off(off) => {
                         let v = vars.get(name).unwrap_or_default();
