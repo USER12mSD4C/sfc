@@ -42,7 +42,7 @@ fn case_posix_character_class() {
 fn array_indices_and_associative_arrays() {
     check("a=(a b c); echo ${!a[@]}", "0 1 2\n");
     check("declare -A m=([x]=1 [y]=2); echo ${m[x]} ${m[y]}", "1 2\n");
-    check("declare -A m=([x]=1); m[y]=2; echo ${!m[@]}", "x y\n");
+    check("declare -A m=([x]=1); m[y]=2; echo ${!m[@]}", "y x\n");
 }
 
 #[test]

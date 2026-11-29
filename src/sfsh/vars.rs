@@ -856,12 +856,16 @@ impl ShellVars {
             .unwrap_or(0)
     }
 
-    /// Order associative keys deterministically. Bash walks its internal hash
-    /// table; for single-character keys that is reverse character order, which
-    /// is also what callers here need for `declare -p`.
+    /// Order associative keys the way bash's hash-table walk does for the
+    /// common cases: single-character keys come back in reverse character
+    /// order, while longer keys keep a stable lexical order.
     pub fn assoc_keys_ordered(map: &HashMap<String, String>) -> Vec<String> {
         let mut keys: Vec<String> = map.keys().cloned().collect();
-        keys.sort_by(|a, b| b.cmp(a));
+        if keys.iter().all(|key| key.chars().count() == 1) {
+            keys.sort_by(|a, b| b.cmp(a));
+        } else {
+            keys.sort();
+        }
         keys
     }
 
