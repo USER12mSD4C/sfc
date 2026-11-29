@@ -1333,6 +1333,8 @@ struct Interp {
     getline_files: HashMap<String, (String, usize)>,
     redir_files: HashMap<String, fs::File>,
     redir_pipes: HashMap<String, (Child, ChildStdin)>,
+    fw_cleared_pending_fs: bool,
+    fs_mode: String,
 }
 
 #[derive(Clone)]
@@ -1450,6 +1452,8 @@ impl Interp {
             getline_files: HashMap::new(),
             redir_files: HashMap::new(),
             redir_pipes: HashMap::new(),
+            fw_cleared_pending_fs: false,
+            fs_mode: "FS".to_string(),
         }
     }
 
@@ -1488,6 +1492,27 @@ impl Interp {
         }
         if name == "OFS" {
             self.field0_dirty = true;
+        }
+        if name == "FIELDWIDTHS" {
+            let empty = v.text().is_empty();
+            self.fw_cleared_pending_fs = empty;
+            if !empty {
+                self.fs_mode = "FIELDWIDTHS".to_string();
+            } else if self.fs_mode == "FIELDWIDTHS" {
+                self.fs_mode = "FS".to_string();
+            }
+        } else if name == "FPAT" {
+            if !v.text().is_empty() {
+                self.fs_mode = "FPAT".to_string();
+                self.fw_cleared_pending_fs = false;
+            } else if self.fs_mode == "FPAT" {
+                self.fs_mode = "FS".to_string();
+            }
+        } else if name == "FS" {
+            self.fs_mode = "FS".to_string();
+            if self.fw_cleared_pending_fs && v.text() != " " {
+                self.fw_cleared_pending_fs = false;
+            }
         }
     }
 
@@ -2615,13 +2640,42 @@ impl Interp {
     fn set_record(&mut self, line: &str) {
         let fpat = self.get("FPAT").text();
         let fieldwidths = self.get("FIELDWIDTHS").text();
-        let parts = if !fpat.is_empty() {
-            split_fpat(line, &fpat, self.ignorecase())
-        } else if !fieldwidths.is_empty() {
-            split_fieldwidths(line, &fieldwidths)
-        } else {
+        let parts = if self.fs_mode == "FPAT" && !fpat.is_empty() {
+            Some(split_fpat(line, &fpat, self.ignorecase()))
+        } else if self.fs_mode == "FIELDWIDTHS" && !fieldwidths.is_empty() {
             let fs = self.get("FS").text();
-            split_text(line, &fs, self.ignorecase())
+            let parts = if fs != " " {
+                self.fs_mode = "FS".to_string();
+                split_text(line, &fs, self.ignorecase())
+            } else {
+                match split_fieldwidths(line, &fieldwidths) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        let _ = io::stdout().write_all(&self.output);
+                        let _ = io::stdout().flush();
+                        eprintln!("awk: cmd. line:1: {e}");
+                        std::process::exit(2);
+                    }
+                }
+            };
+            Some(parts)
+        } else {
+            if self.fw_cleared_pending_fs {
+                let fs = self.get("FS").text();
+                if fs == " " {
+                    self.fields.clear();
+                    self.fields.push(line.to_string());
+                    self.vars.insert("NF".to_string(), Cell::Scalar(Val::Num(0.0)));
+                    self.field0_dirty = false;
+                    return;
+                }
+                self.fw_cleared_pending_fs = false;
+            }
+            let fs = self.get("FS").text();
+            Some(split_text(line, &fs, self.ignorecase()))
+        };
+        let Some(parts) = parts else {
+            return;
         };
         self.fields = Vec::with_capacity(parts.len() + 1);
         self.fields.push(line.to_string());
@@ -2641,19 +2695,58 @@ impl Interp {
     }
 }
 
-fn split_fieldwidths(s: &str, spec: &str) -> Vec<String> {
+fn split_fieldwidths(s: &str, spec: &str) -> Result<Vec<String>, String> {
     let mut out = Vec::new();
     let mut idx = 0usize;
     let chars: Vec<char> = s.chars().collect();
-    for wtok in spec.split_whitespace() {
-        if let Ok(w) = wtok.parse::<usize>() {
-            if idx >= chars.len() { break; }
-            let end = (idx + w).min(chars.len());
-            out.push(chars[idx..end].iter().collect());
-            idx = end;
+    let toks: Vec<&str> = spec.split_whitespace().collect();
+    for (ti, wtok) in toks.iter().enumerate() {
+        if *wtok == "*" {
+            if ti + 1 != toks.len() {
+                return Err("fatal: `*' must be the last designator in FIELDWIDTHS".to_string());
+            }
+            if idx < chars.len() {
+                out.push(chars[idx..].iter().collect());
+            }
+            break;
         }
+        let (skip, width_str) = if let Some((a, b)) = wtok.split_once(':') {
+            (Some(a), b)
+        } else {
+            (None, *wtok)
+        };
+        let skip_n = if let Some(a) = skip {
+            let n: usize = a.parse().map_err(|_| {
+                format!(
+                    "fatal: invalid FIELDWIDTHS value, for field {}, near `{spec}'",
+                    ti + 1
+                )
+            })?;
+            n
+        } else {
+            0
+        };
+        let width: usize = width_str.parse().map_err(|_| {
+            format!(
+                "fatal: invalid FIELDWIDTHS value, for field {}, near `{spec}'",
+                ti + 1
+            )
+        })?;
+        if width == 0 {
+            return Err(format!(
+                "fatal: invalid FIELDWIDTHS value, for field {}, near `{spec}'",
+                ti + 1
+            ));
+        }
+        idx = idx.saturating_add(skip_n);
+        if idx >= chars.len() {
+            break;
+        }
+        let end = (idx + width).min(chars.len());
+        out.push(chars[idx..end].iter().collect());
+        idx = end;
     }
-    out
+    Ok(out)
 }
 
 fn split_fpat(s: &str, pat: &str, ignorecase: bool) -> Vec<String> {
@@ -3358,7 +3451,7 @@ fn main() {
         procinfo.insert("argv".into(), s("awk"));
         procinfo.insert("egid".into(), Val::Num(0.0));
         procinfo.insert("euid".into(), Val::Num(0.0));
-        procinfo.insert("FS".into(), s("FS"));
+        procinfo.insert("FS".into(), s(&interp.fs_mode));
         procinfo.insert("gid".into(), Val::Num(0.0));
         procinfo.insert("gmp_version".into(), s("GNU MP 6.3.0"));
         for i in 1..=10 {
