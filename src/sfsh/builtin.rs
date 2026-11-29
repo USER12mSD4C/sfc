@@ -3412,6 +3412,18 @@ fn builtin_printf(args: &[String], vars: &mut ShellVars) -> i32 {
             eprintln!("{}: readonly variable", base);
             return 1;
         }
+        // Array subscripts are arithmetic expressions.  bash rejects a
+        // negative result instead of silently wrapping it to zero.
+        if let Some(start) = resolved.find('[') {
+            if resolved.ends_with(']') && !vars.assoc.contains_key(base) {
+                let subscript = &resolved[start + 1..resolved.len() - 1];
+                let evaluated = crate::sfsh::expand::eval_arith(subscript, vars);
+                if evaluated.trim().parse::<usize>().is_err() {
+                    eprintln!("{}: bad array subscript", name);
+                    return 1;
+                }
+            }
+        }
     }
     if idx >= args.len() {
         eprintln!("printf: usage: printf [-v var] format [arguments...]");
@@ -3466,12 +3478,15 @@ fn builtin_printf(args: &[String], vars: &mut ShellVars) -> i32 {
                 let mut width_buf = String::new();
                 if chars.peek() == Some(&'*') {
                     chars.next();
-                    let (w, ok) = printf_parse_int(fmt_args.get(arg_idx).map(|s| s.as_str()));
-                    if !ok {
-                        eprintln!("printf: {}: invalid number", fmt_args.get(arg_idx).map(|s| s.as_str()).unwrap_or(""));
-                        status = 1;
+                    let w = printf_int_arg(fmt_args.get(arg_idx).map(|s| s.as_str()), &mut status);
+                    // A negative star width means a positive width with left
+                    // justification, matching bash's printf.
+                    if w < 0 {
+                        flags.left = true;
+                        width = Some(w.unsigned_abs() as usize);
+                    } else {
+                        width = Some(w as usize);
                     }
-                    width = Some(w.max(0) as usize);
                     arg_idx += 1;
                 } else {
                     while let Some(&next) = chars.peek() {
@@ -3494,12 +3509,9 @@ fn builtin_printf(args: &[String], vars: &mut ShellVars) -> i32 {
                     chars.next();
                     if chars.peek() == Some(&'*') {
                         chars.next();
-                        let (p, ok) = printf_parse_int(fmt_args.get(arg_idx).map(|s| s.as_str()));
-                        if !ok {
-                            eprintln!("printf: {}: invalid number", fmt_args.get(arg_idx).map(|s| s.as_str()).unwrap_or(""));
-                            status = 1;
-                        }
-                        precision = Some(p.max(0) as usize);
+                        let p = printf_int_arg(fmt_args.get(arg_idx).map(|s| s.as_str()), &mut status);
+                        // A negative precision is omitted, not zero.
+                        precision = if p < 0 { None } else { Some(p as usize) };
                         arg_idx += 1;
                     } else {
                         let mut prec_buf = String::new();
@@ -3533,15 +3545,13 @@ fn builtin_printf(args: &[String], vars: &mut ShellVars) -> i32 {
                             continue;
                         }
                         let arg = fmt_args.get(arg_idx).map(|s| s.as_str());
-                        let (mut epoch, ok) = match arg {
-                            Some(s) => printf_parse_int(Some(s)),
-                            None => (unsafe { libc::time(std::ptr::null_mut()) } as i64, true),
+                        let mut epoch = match arg {
+                            Some(_) => printf_int_arg(arg, &mut status),
+                            None => (unsafe { libc::time(std::ptr::null_mut()) }) as i64,
                         };
-                        if arg.is_some() && !ok {
-                            eprintln!("printf: {}: invalid number", arg.unwrap_or(""));
-                            status = 1;
-                        }
-                        if epoch == -1 {
+                        // Only -1 and -2 denote the current time; other
+                        // negative values are ordinary pre-epoch timestamps.
+                        if epoch == -1 || epoch == -2 {
                             epoch = unsafe { libc::time(std::ptr::null_mut()) } as i64;
                         }
                         let formatted = printf_format_time(&timefmt, epoch);
@@ -3557,51 +3567,31 @@ fn builtin_printf(args: &[String], vars: &mut ShellVars) -> i32 {
                     }
                     Some('d') | Some('i') => {
                         let arg = fmt_args.get(arg_idx).map(|s| s.as_str());
-                        let (val, ok) = printf_parse_int(arg);
-                        if arg.is_some() && !ok {
-                            eprintln!("printf: {}: invalid number", arg.unwrap_or(""));
-                            status = 1;
-                        }
+                        let val = printf_int_arg(arg, &mut status);
                         output.push_str(&format_printf_int(val, 10, false, &flags, width, precision));
                         arg_idx += 1;
                     }
                     Some('u') => {
                         let arg = fmt_args.get(arg_idx).map(|s| s.as_str());
-                        let (val, ok) = printf_parse_int(arg);
-                        if arg.is_some() && !ok {
-                            eprintln!("printf: {}: invalid number", arg.unwrap_or(""));
-                            status = 1;
-                        }
+                        let val = printf_int_arg(arg, &mut status);
                         output.push_str(&format_printf_uint(val as u64, 10, false, &flags, width, precision));
                         arg_idx += 1;
                     }
                     Some('x') => {
                         let arg = fmt_args.get(arg_idx).map(|s| s.as_str());
-                        let (val, ok) = printf_parse_int(arg);
-                        if arg.is_some() && !ok {
-                            eprintln!("printf: {}: invalid number", arg.unwrap_or(""));
-                            status = 1;
-                        }
+                        let val = printf_int_arg(arg, &mut status);
                         output.push_str(&format_printf_uint(val as u64, 16, false, &flags, width, precision));
                         arg_idx += 1;
                     }
                     Some('X') => {
                         let arg = fmt_args.get(arg_idx).map(|s| s.as_str());
-                        let (val, ok) = printf_parse_int(arg);
-                        if arg.is_some() && !ok {
-                            eprintln!("printf: {}: invalid number", arg.unwrap_or(""));
-                            status = 1;
-                        }
+                        let val = printf_int_arg(arg, &mut status);
                         output.push_str(&format_printf_uint(val as u64, 16, true, &flags, width, precision));
                         arg_idx += 1;
                     }
                     Some('o') => {
                         let arg = fmt_args.get(arg_idx).map(|s| s.as_str());
-                        let (val, ok) = printf_parse_int(arg);
-                        if arg.is_some() && !ok {
-                            eprintln!("printf: {}: invalid number", arg.unwrap_or(""));
-                            status = 1;
-                        }
+                        let val = printf_int_arg(arg, &mut status);
                         output.push_str(&format_printf_uint(val as u64, 8, false, &flags, width, precision));
                         arg_idx += 1;
                     }
@@ -3651,94 +3641,9 @@ fn builtin_printf(args: &[String], vars: &mut ShellVars) -> i32 {
                     None => output.push_str(&raw_spec),
                 }
             } else if c == '\\' {
-                match chars.next() {
-                    Some('n') => output.push('\n'),
-                    Some('t') => output.push('\t'),
-                    Some('r') => output.push('\r'),
-                    Some('\\') => output.push('\\'),
-                    Some('a') => output.push('\x07'),
-                    Some('b') => output.push('\x08'),
-                    Some('c') => {
-                        break 'format_loop;
-                    }
-                    Some('f') => output.push('\x0c'),
-                    Some('v') => output.push('\x0b'),
-                    Some('0') => {
-                        // \0NNN: up to 3 octal digits after \0
-                        let mut val: u16 = 0;
-                        let mut count = 0;
-                        while count < 3 {
-                            if let Some(&d) = chars.peek() {
-                                if ('0'..='7').contains(&d) {
-                                    val = val * 8 + (d as u16 - '0' as u16);
-                                    chars.next();
-                                    count += 1;
-                                } else {
-                                    break;
-                                }
-                            } else {
-                                break;
-                            }
-                        }
-                        if let Some(ch) = char::from_u32((val & 0xff) as u32) {
-                            output.push(ch);
-                        }
-                    }
-                    Some('x') => {
-                        let mut val: u8 = 0;
-                        let mut count = 0;
-                        while count < 2 {
-                            if let Some(&d) = chars.peek() {
-                                let digit = match d {
-                                    '0'..='9' => Some(d as u8 - b'0'),
-                                    'a'..='f' => Some(d as u8 - b'a' + 10),
-                                    'A'..='F' => Some(d as u8 - b'A' + 10),
-                                    _ => None,
-                                };
-                                if let Some(dv) = digit {
-                                    val = val * 16 + dv;
-                                    chars.next();
-                                    count += 1;
-                                } else {
-                                    break;
-                                }
-                            } else {
-                                break;
-                            }
-                        }
-                        if count > 0 {
-                            if let Some(ch) = char::from_u32(val as u32) {
-                                output.push(ch);
-                            }
-                        } else {
-                            output.push('\\');
-                            output.push('x');
-                        }
-                    }
-                    Some(x) if ('1'..='7').contains(&x) => {
-                        let mut val: u16 = x as u16 - '0' as u16;
-                        let mut count = 1;
-                        while count < 3 {
-                            if let Some(&d) = chars.peek() {
-                                if ('0'..='7').contains(&d) {
-                                    val = val * 8 + (d as u16 - '0' as u16);
-                                    chars.next();
-                                    count += 1;
-                                } else {
-                                    break;
-                                }
-                            } else {
-                                break;
-                            }
-                        }
-                        if let Some(ch) = char::from_u32((val & 0xff) as u32) {
-                            output.push(ch);
-                        }
-                    }
-                    Some(x) => {
-                        output.push('\\');
-                        output.push(x);
-                    }
+                match printf_decode_escape(&mut chars, PrintfEscapeMode::Format) {
+                    Some(PrintfEscape::Text(text)) => output.push_str(&text),
+                    Some(PrintfEscape::Stop) => break 'format_loop,
                     None => output.push('\\'),
                 }
             } else {
@@ -3767,45 +3672,125 @@ struct PrintfFlags {
     zero: bool,
 }
 
-fn printf_parse_int(arg: Option<&str>) -> (i64, bool) {
-    let Some(s) = arg else { return (0, true) };
-    let s = s.trim();
-    if s.is_empty() {
-        return (0, true);
-    }
-    // Bash printf numeric arguments: allow leading +/-, 0x/0X hex, 0NNN octal, decimal.
-    // Also accepts character constants like 'a or "a in bash; handle common case.
-    if let Some(rest) = s.strip_prefix('"').or_else(|| s.strip_prefix('\'')) {
-        return (rest.chars().next().map(|c| c as i64).unwrap_or(0), true);
-    }
-    let (sign, body) = if let Some(r) = s.strip_prefix('-') {
-        (-1i64, r)
-    } else if let Some(r) = s.strip_prefix('+') {
-        (1i64, r)
-    } else {
-        (1i64, s)
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PrintfNumError {
+    None,
+    Invalid,
+    InvalidOctal,
+    InvalidHex,
+    Range,
+}
+
+struct PrintfIntResult {
+    value: i64,
+    error: PrintfNumError,
+}
+
+/// Parse a printf numeric argument the way bash's `strtoimax` wrapper does:
+/// leading whitespace is skipped, a numeric prefix is consumed, and trailing
+/// junk is reported without discarding the value already parsed.
+fn printf_parse_int_detail(arg: Option<&str>) -> PrintfIntResult {
+    let Some(s) = arg else {
+        return PrintfIntResult { value: 0, error: PrintfNumError::None };
     };
-    let (mag, ok) = if let Some(hex) = body.strip_prefix("0x").or_else(|| body.strip_prefix("0X")) {
-        match u64::from_str_radix(hex, 16) {
-            Ok(v) => (v, true),
-            Err(_) => (0, false),
+    let bytes = s.as_bytes();
+    let mut pos = 0;
+    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+        pos += 1;
+    }
+    let rest = &s[pos..];
+    if rest.is_empty() {
+        return PrintfIntResult { value: 0, error: PrintfNumError::Invalid };
+    }
+    // Character constants such as 'A and "A denote their first character.
+    if let Some(chars) = rest.strip_prefix('"').or_else(|| rest.strip_prefix('\'')) {
+        let value = chars.chars().next().map(|c| c as i64).unwrap_or(0);
+        let error = if chars.is_empty() { PrintfNumError::Invalid } else { PrintfNumError::None };
+        return PrintfIntResult { value, error };
+    }
+    let (negative, body) = if let Some(r) = rest.strip_prefix('-') {
+        (true, r)
+    } else if let Some(r) = rest.strip_prefix('+') {
+        (false, r)
+    } else {
+        (false, rest)
+    };
+    if body.is_empty() {
+        return PrintfIntResult { value: 0, error: PrintfNumError::Invalid };
+    }
+    let (magnitude, error) = if let Some(hex) = body.strip_prefix("0x").or_else(|| body.strip_prefix("0X")) {
+        let mut end = 0;
+        while end < hex.len() && hex.as_bytes()[end].is_ascii_hexdigit() {
+            end += 1;
+        }
+        if end == 0 {
+            (0u128, PrintfNumError::InvalidHex)
+        } else {
+            let value = u128::from_str_radix(&hex[..end], 16).unwrap_or(u128::MAX);
+            let error = if end < hex.len() { PrintfNumError::InvalidHex } else { PrintfNumError::None };
+            (value, error)
         }
     } else if body.len() > 1 && body.starts_with('0') {
-        // octal
-        match u64::from_str_radix(&body[1..], 8) {
-            Ok(v) => (v, true),
-            Err(_) => match body.parse::<u64>() {
-                Ok(v) => (v, true),
-                Err(_) => (0, false),
-            },
+        let digits = &body[1..];
+        let mut end = 0;
+        while end < digits.len() && (b'0'..=b'7').contains(&digits.as_bytes()[end]) {
+            end += 1;
+        }
+        if end == 0 {
+            (0u128, PrintfNumError::InvalidOctal)
+        } else {
+            let value = u128::from_str_radix(&digits[..end], 8).unwrap_or(u128::MAX);
+            let error = if end < digits.len() { PrintfNumError::InvalidOctal } else { PrintfNumError::None };
+            (value, error)
         }
     } else {
-        match body.parse::<u64>() {
-            Ok(v) => (v, true),
-            Err(_) => (0, false),
+        let mut end = 0;
+        while end < body.len() && body.as_bytes()[end].is_ascii_digit() {
+            end += 1;
+        }
+        if end == 0 {
+            (0u128, PrintfNumError::Invalid)
+        } else {
+            let value = body[..end].parse::<u128>().unwrap_or(u128::MAX);
+            let error = if end < body.len() { PrintfNumError::Invalid } else { PrintfNumError::None };
+            (value, error)
         }
     };
-    ((mag as i64).wrapping_mul(sign), ok)
+    let limit = if negative { i64::MAX as u128 + 1 } else { i64::MAX as u128 };
+    if magnitude > limit {
+        return PrintfIntResult {
+            value: if negative { i64::MIN } else { i64::MAX },
+            error: PrintfNumError::Range,
+        };
+    }
+    let value = if negative { -(magnitude as i128) as i64 } else { magnitude as i64 };
+    PrintfIntResult { value, error }
+}
+
+fn printf_report_num(arg: &str, error: PrintfNumError) {
+    match error {
+        PrintfNumError::None => {}
+        PrintfNumError::Invalid => eprintln!("printf: {}: invalid number", arg),
+        PrintfNumError::InvalidOctal => eprintln!("printf: {}: invalid octal number", arg),
+        PrintfNumError::InvalidHex => eprintln!("printf: {}: invalid hex number", arg),
+        PrintfNumError::Range => eprintln!("printf: {}: Numerical result out of range", arg),
+    }
+}
+
+fn printf_int_arg(arg: Option<&str>, status: &mut i32) -> i64 {
+    let result = printf_parse_int_detail(arg);
+    if let Some(s) = arg {
+        if result.error != PrintfNumError::None {
+            printf_report_num(s, result.error);
+            *status = 1;
+        }
+    }
+    result.value
+}
+
+fn printf_parse_int(arg: Option<&str>) -> (i64, bool) {
+    let result = printf_parse_int_detail(arg);
+    (result.value, result.error == PrintfNumError::None)
 }
 
 fn printf_parse_float(arg: Option<&str>) -> (f64, bool) {
@@ -3824,10 +3809,126 @@ fn printf_parse_float(arg: Option<&str>) -> (f64, bool) {
     (i as f64, ok)
 }
 
-/// Interpret the backslash escapes accepted by printf's %b conversion.
-/// Returns (decoded, stopped) where `stopped` is true if `\c` was encountered,
-/// in which case output should cease immediately.
-pub(crate) fn printf_interpret_escapes_with_stop(s: &str) -> (String, bool) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PrintfEscapeMode {
+    /// Escapes in the format operand: `\0NNN` uses three octal digits total.
+    Format,
+    /// Escapes in a `%b` argument: `\0NNN` uses three digits after the zero.
+    PercentB,
+    /// Escapes in `$'...'` and `${parameter@P}`.
+    AnsiC,
+}
+
+enum PrintfEscape {
+    Text(String),
+    Stop,
+}
+
+/// Decode one backslash escape from `chars`.  `\c` requests that output stop;
+/// all other escapes yield the text to append.
+fn printf_decode_escape(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    mode: PrintfEscapeMode,
+) -> Option<PrintfEscape> {
+    let c = chars.next()?;
+    let text = match c {
+        'n' => "\n".to_string(),
+        't' => "\t".to_string(),
+        'r' => "\r".to_string(),
+        'a' => "\x07".to_string(),
+        'b' => "\x08".to_string(),
+        'e' | 'E' => "\x1b".to_string(),
+        'f' => "\x0c".to_string(),
+        'v' => "\x0b".to_string(),
+        '\\' => "\\".to_string(),
+        // Only ANSI-C quoting (and the format string) strips the backslash
+        // before a quote; `%b` leaves `\'`/`\"` intact.
+        '\'' if mode != PrintfEscapeMode::PercentB => "'".to_string(),
+        '"' if mode != PrintfEscapeMode::PercentB => "\"".to_string(),
+        // Only `%b` treats `\c` as an output-stopping escape; in the format
+        // string the two characters remain literal.
+        'c' if mode == PrintfEscapeMode::PercentB => return Some(PrintfEscape::Stop),
+        'c' => "\\c".to_string(),
+        '0' => {
+            let extra = if mode == PrintfEscapeMode::PercentB { 3 } else { 2 };
+            let mut value: u32 = 0;
+            let mut count = 0;
+            while count < extra {
+                match chars.peek() {
+                    Some(&d) if ('0'..='7').contains(&d) => {
+                        value = value * 8 + (d as u32 - '0' as u32);
+                        chars.next();
+                        count += 1;
+                    }
+                    _ => break,
+                }
+            }
+            ((value & 0xff) as u8 as char).to_string()
+        }
+        d @ '1'..='7' => {
+            let mut value: u32 = d as u32 - '0' as u32;
+            let mut count = 1;
+            while count < 3 {
+                match chars.peek() {
+                    Some(&next) if ('0'..='7').contains(&next) => {
+                        value = value * 8 + (next as u32 - '0' as u32);
+                        chars.next();
+                        count += 1;
+                    }
+                    _ => break,
+                }
+            }
+            ((value & 0xff) as u8 as char).to_string()
+        }
+        'x' => {
+            let mut value: u32 = 0;
+            let mut digits = 0;
+            while digits < 2 {
+                match chars.peek().and_then(|d| d.to_digit(16)) {
+                    Some(d) => {
+                        value = value * 16 + d;
+                        chars.next();
+                        digits += 1;
+                    }
+                    None => break,
+                }
+            }
+            if digits == 0 {
+                "\\x".to_string()
+            } else {
+                (value as u8 as char).to_string()
+            }
+        }
+        u @ ('u' | 'U') => {
+            let count = if u == 'u' { 4 } else { 8 };
+            let mut digits = String::new();
+            for _ in 0..count {
+                match chars.peek().and_then(|d| d.to_digit(16)) {
+                    Some(d) => {
+                        digits.push(char::from_digit(d, 16).unwrap());
+                        chars.next();
+                    }
+                    None => break,
+                }
+            }
+            let value = u32::from_str_radix(&digits, 16).unwrap_or(0);
+            // The C locale cannot represent code points above ASCII; bash
+            // then keeps the escape itself with uppercased hex digits.
+            if digits.is_empty() {
+                format!("\\{}", u)
+            } else if value <= 0x7f {
+                char::from_u32(value).unwrap().to_string()
+            } else {
+                format!("\\{}{}", u, digits.to_ascii_uppercase())
+            }
+        }
+        other => format!("\\{}", other),
+    };
+    Some(PrintfEscape::Text(text))
+}
+
+/// Decode all backslash escapes in `s`, stopping at `\c`.
+fn printf_decode_escapes(s: &str, mode: PrintfEscapeMode) -> (String, bool) {
     let mut out = String::new();
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
@@ -3835,62 +3936,25 @@ pub(crate) fn printf_interpret_escapes_with_stop(s: &str) -> (String, bool) {
             out.push(c);
             continue;
         }
-        match chars.next() {
-            Some('n') => out.push('\n'),
-            Some('t') => out.push('\t'),
-            Some('r') => out.push('\r'),
-            Some('\\') => out.push('\\'),
-            Some('a') => out.push('\x07'),
-            Some('b') => out.push('\x08'),
-            Some('c') => return (out, true),
-            Some('f') => out.push('\x0c'),
-            Some('v') => out.push('\x0b'),
-            Some(d @ '0'..='7') => {
-                // Bash printf %b accepts one to three octal digits, with or
-                // without a leading zero (`\101` -> `A`).
-                let mut val: u32 = d as u32 - '0' as u32;
-                let mut count = 1;
-                while count < 3 {
-                    if let Some(&next) = chars.peek() {
-                        if ('0'..='7').contains(&next) {
-                            val = val * 8 + (next as u32 - '0' as u32);
-                            chars.next();
-                            count += 1;
-                        } else { break; }
-                    } else { break; }
-                }
-                if let Some(ch) = char::from_u32(val & 0xff) { out.push(ch); }
-            }
-            Some('x') => {
-                let mut val: u32 = 0;
-                let mut count = 0;
-                while count < 2 {
-                    if let Some(&d) = chars.peek() {
-                        let digit = match d {
-                            '0'..='9' => Some(d as u32 - '0' as u32),
-                            'a'..='f' => Some(d as u32 - 'a' as u32 + 10),
-                            'A'..='F' => Some(d as u32 - 'A' as u32 + 10),
-                            _ => None,
-                        };
-                        if let Some(dv) = digit {
-                            val = val * 16 + dv;
-                            chars.next();
-                            count += 1;
-                        } else { break; }
-                    } else { break; }
-                }
-                if let Some(ch) = char::from_u32(val) { out.push(ch); }
-            }
-            Some(other) => { out.push('\\'); out.push(other); }
+        match printf_decode_escape(&mut chars, mode) {
+            Some(PrintfEscape::Text(text)) => out.push_str(&text),
+            Some(PrintfEscape::Stop) => return (out, true),
             None => out.push('\\'),
         }
     }
     (out, false)
 }
 
-/// Interpret the backslash escapes accepted by printf's %b conversion.
+/// Interpret the backslash escapes accepted by printf's `%b` conversion.
+/// Returns `(decoded, stopped)`; `stopped` means `\c` was encountered.
+pub(crate) fn printf_interpret_escapes_with_stop(s: &str) -> (String, bool) {
+    printf_decode_escapes(s, PrintfEscapeMode::PercentB)
+}
+
+/// Interpret the backslash escapes accepted by printf's `%b` conversion.
 pub(crate) fn printf_interpret_escapes(s: &str) -> String {
-    printf_interpret_escapes_with_stop(s).0
+    let (out, _) = printf_decode_escapes(s, PrintfEscapeMode::AnsiC);
+    out
 }
 
 /// Interpret the ANSI-C escapes used by `${parameter@P}`, in the same way as
@@ -3976,17 +4040,41 @@ fn printf_shell_quote(s: &str) -> String {
     if s.is_empty() {
         return "''".to_string();
     }
+    let bytes = s.as_bytes();
+    // bash switches to $'...' when a byte cannot be represented directly in
+    // the current (C/POSIX) locale: control bytes and high bytes.
+    let needs_ansi = bytes.iter().any(|&b| !(0x20..0x7f).contains(&b));
     let mut out = String::new();
-    for c in s.chars() {
-        match c {
-            'a'..='z' | 'A'..='Z' | '0'..='9' | '_' | '-' | '.' | '/' | ':' | ',' | '@' | '%' | '+' | '=' => out.push(c),
-            '\n' => out.push_str("\\n"),
-            '\t' => out.push_str("\\t"),
-            '\r' => out.push_str("\\r"),
-            _ => {
-                out.push('\\');
-                out.push(c);
+    if needs_ansi {
+        out.push_str("$'");
+        for &b in bytes {
+            match b {
+                b'\n' => out.push_str("\\n"),
+                b'\t' => out.push_str("\\t"),
+                b'\r' => out.push_str("\\r"),
+                0x07 => out.push_str("\\a"),
+                0x08 => out.push_str("\\b"),
+                0x0c => out.push_str("\\f"),
+                0x0b => out.push_str("\\v"),
+                0x1b => out.push_str("\\E"),
+                b'\\' => out.push_str("\\\\"),
+                b'\'' => out.push_str("\\'"),
+                0x20..=0x7e => out.push(b as char),
+                _ => out.push_str(&format!("\\{:03o}", b)),
             }
+        }
+        out.push('\'');
+        return out;
+    }
+    for &b in bytes {
+        let c = b as char;
+        if c.is_ascii_alphanumeric()
+            || matches!(c, '_' | '-' | '.' | '/' | ':' | '@' | '%' | '+' | '=' | '#' | '~')
+        {
+            out.push(c);
+        } else {
+            out.push('\\');
+            out.push(c);
         }
     }
     out
