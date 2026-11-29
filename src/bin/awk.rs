@@ -1,5 +1,5 @@
 use sfc::regex::{char_ranges_to_bytes, Mode, Regex};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 use std::fs;
 use std::io::{self, Read, Write};
@@ -193,6 +193,36 @@ fn parse_num(s: &str) -> f64 {
     t.parse::<f64>().unwrap_or(0.0)
 }
 
+/// GNU awk's truth test for special variables such as IGNORECASE: numeric
+/// values and numeric strings (from `-v`) are tested by value, while ordinary
+/// strings are simply true.
+fn awk_bool(v: &Val, strnum: bool) -> bool {
+    match v {
+        Val::Num(n) => *n != 0.0,
+        Val::Str(s) => {
+            let t = s.trim();
+            if strnum {
+                parse_num(t) != 0.0
+            } else {
+                !t.is_empty()
+            }
+        }
+    }
+}
+
+/// Compile an ERE, applying IGNORECASE by enabling the engine's ASCII
+/// case-insensitive mode.  An explicit `(?-i)` in the pattern still wins,
+/// just as it does in GNU awk.
+fn awk_regex(pat: &str, ignorecase: bool) -> Result<Regex, String> {
+    if ignorecase {
+        // Inline case-insensitive flags are only recognised by the Perl-mode
+        // parser; it otherwise has the same ERE syntax we use above.
+        Regex::new(&format!("(?i){pat}"), Mode::Perl)
+    } else {
+        Regex::new(pat, Mode::Ere)
+    }
+}
+
 fn strtonum_gnu(s: &str) -> f64 {
     let t = s.trim();
     if t.is_empty() { return 0.0; }
@@ -224,6 +254,33 @@ fn strtonum_gnu(s: &str) -> f64 {
     body.parse::<f64>().map(|n| sign*n).unwrap_or(0.0)
 }
 
+/// Identify the conversion at the end of an awk printf-style format.  CONVFMT
+/// and OFMT use the same syntax; a non-%g conversion (usually %.2f) needs the
+/// ordinary printf formatter so that its precision and flags are honoured.
+fn format_specifier(fmt: &str) -> Option<char> {
+    let start = fmt.rfind('%')?;
+    let bytes = fmt.as_bytes();
+    let mut i = start + 1;
+    while i < bytes.len() && matches!(bytes[i], b'-' | b'+' | b' ' | b'#' | b'0') {
+        i += 1;
+    }
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        if i < bytes.len() && bytes[i] == b'*' {
+            i += 1;
+        } else {
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+        }
+    }
+    let c = *bytes.get(i)? as char;
+    matches!(c, 'f' | 'F' | 'e' | 'E' | 'g' | 'G' | 's' | 'c' | 'd' | 'i' | 'o' | 'x' | 'X').then_some(c)
+}
+
 fn format_num_fmt(n: f64, fmt: &str) -> String {
     if n.is_nan() {
         return "nan".to_string();
@@ -237,7 +294,15 @@ fn format_num_fmt(n: f64, fmt: &str) -> String {
     if n == n.trunc() {
         return format!("{:.0}", n);
     }
-    format_with_g_fmt(n, fmt)
+    match format_specifier(fmt) {
+        // Keep the existing %g path (including the default OFMT/CONVFMT).
+        Some('g' | 'G') => format_with_g_fmt(n, fmt),
+        Some(_) => format_printf(fmt, &[Val::Num(n)]),
+        // Degenerate formats such as `%%` still go through printf; GNU awk
+        // prints bare format text verbatim when it has no conversion at all.
+        None if fmt.contains('%') => format_printf(fmt, &[Val::Num(n)]),
+        None => fmt.to_string(),
+    }
 }
 
 fn format_with_g_fmt(n: f64, fmt: &str) -> String {
@@ -1115,6 +1180,9 @@ enum Cell {
 
 struct Interp {
     vars: HashMap<String, Cell>,
+    /// Names assigned on the command line with numeric-looking values; awk
+    /// gives these both string and numeric attributes (`strnum`).
+    strnum_vars: HashSet<String>,
     fields: Vec<String>,
     field0_dirty: bool,
     funcs: HashMap<String, (Vec<String>, Vec<Stmt>)>,
@@ -1233,6 +1301,7 @@ impl Interp {
         vars.insert("RLENGTH".into(), Cell::Scalar(Val::Num(0.0)));
         Self {
             vars,
+            strnum_vars: HashSet::new(),
             fields: Vec::new(),
             field0_dirty: false,
             funcs: HashMap::new(),
@@ -1263,6 +1332,14 @@ impl Interp {
         self.get("CONVFMT").text()
     }
 
+    fn ignorecase(&self) -> bool {
+        awk_bool(&self.get("IGNORECASE"), self.strnum_vars.contains("IGNORECASE"))
+    }
+
+    fn make_regex(&self, pat: &str) -> Result<Regex, String> {
+        awk_regex(pat, self.ignorecase()).map_err(|e| format!("invalid regex: {e}"))
+    }
+
     fn val_to_str(&self, v: &Val) -> String {
         match v {
             Val::Num(n) => format_num_fmt(*n, &self.convfmt()),
@@ -1272,6 +1349,7 @@ impl Interp {
 
     fn set(&mut self, name: &str, v: Val) {
         self.vars.insert(name.to_string(), Cell::Scalar(v.clone()));
+        self.strnum_vars.remove(name);
         if name == "NF" {
             self.sync_nf();
         }
@@ -1425,7 +1503,7 @@ impl Interp {
                     self.getline_files.insert(key, (content, pos));
                     return Ok(Val::Num(0.0));
                 }
-                let Some((rec, next)) = next_record(&content, pos, &rs) else {
+                let Some((rec, next)) = next_record(&content, pos, &rs, self.ignorecase()) else {
                     self.getline_files.insert(key, (content, pos));
                     return Ok(Val::Num(0.0));
                 };
@@ -1455,7 +1533,7 @@ impl Interp {
                     self.getline_files.insert(key, (content, pos));
                     return Ok(Val::Num(0.0));
                 }
-                let Some((rec, next)) = next_record(&content, pos, &rs) else {
+                let Some((rec, next)) = next_record(&content, pos, &rs, self.ignorecase()) else {
                     self.getline_files.insert(key, (content, pos));
                     return Ok(Val::Num(0.0));
                 };
@@ -1477,7 +1555,7 @@ impl Interp {
         if self.input_pos >= self.input_text.len() {
             return Ok(Val::Num(0.0));
         }
-        let Some((rec, next)) = next_record(&self.input_text, self.input_pos, &rs) else {
+        let Some((rec, next)) = next_record(&self.input_text, self.input_pos, &rs, self.ignorecase()) else {
             return Ok(Val::Num(0.0));
         };
         self.input_pos = next;
@@ -1527,7 +1605,7 @@ impl Interp {
             }
             Expr::Regex(r) => {
                 let text = self.field(0).text();
-                let re = Regex::new(r, Mode::Ere).map_err(|e| format!("invalid regex: {e}"))?;
+                let re = self.make_regex(r)?;
                 Ok(Val::Num(if re.is_match(&text) { 1.0 } else { 0.0 }))
             }
             Expr::Unary(op, x) => {
@@ -1556,7 +1634,7 @@ impl Interp {
                         Expr::Regex(r) => r.clone(),
                         _ => self.eval(b)?.text(),
                     };
-                    let re = Regex::new(&pat, Mode::Ere).map_err(|e| format!("invalid regex: {e}"))?;
+                    let re = self.make_regex(&pat)?;
                     let hit = re.is_match(&text);
                     return Ok(Val::Num(((*op == '~') == hit) as i32 as f64));
                 }
@@ -1801,7 +1879,11 @@ impl Interp {
                 };
                 // GNU awk returns zero fields (and clears the array) for an
                 // empty input string.
-                let parts = if s.is_empty() { Vec::new() } else { split_text(&s, &sep) };
+                let parts = if s.is_empty() {
+                    Vec::new()
+                } else {
+                    split_text(&s, &sep, self.ignorecase())
+                };
                 let arr = match args.get(1) {
                     Some(Expr::Var(n)) => n.clone(),
                     Some(e) => self.eval(e)?.text(),
@@ -1828,7 +1910,7 @@ impl Interp {
                 let mut seps: Vec<String> = Vec::new();
                 if pat.is_empty() {
                     // undefined
-                } else if let Ok(re) = Regex::new(&pat, Mode::Ere) {
+                } else if let Ok(re) = self.make_regex(&pat) {
                     let mut from = 0usize;
                     let mut last_end = 0usize;
                     while from <= s.len() {
@@ -1862,7 +1944,7 @@ impl Interp {
                 } else {
                     self.field(0).text()
                 };
-                let re = Regex::new(&pattern, Mode::Ere).map_err(|e| format!("invalid regex: {e}"))?;
+                let re = self.make_regex(&pattern)?;
                 let (new, count) = substitute_all(&re, &text, &repl, name == "gsub");
                 match args.get(2) {
                     Some(Expr::Var(n)) => self.set(n, Val::Str(new.clone())),
@@ -1879,7 +1961,7 @@ impl Interp {
                 let repl = vals.get(1).map(|v| v.text()).unwrap_or_default();
                 let how = vals.get(2).map(|v| v.text()).unwrap_or_else(|| "G".into());
                 let target = if args.len() > 3 { vals[3].text() } else { self.field(0).text() };
-                let re = Regex::new(&pattern, Mode::Ere).map_err(|e| format!("invalid regex: {e}"))?;
+                let re = self.make_regex(&pattern)?;
                 let (new, _count) = gensub_all(&re, &target, &repl, &how);
                 if args.len() > 3 {
                     // gensub with target returns result, does not modify target unless assigned by caller
@@ -1894,7 +1976,7 @@ impl Interp {
                     Some(Expr::Regex(r)) => r.clone(),
                     _ => vals.get(1).map(|v| v.text()).unwrap_or_default(),
                 };
-                let re = Regex::new(&pat, Mode::Ere).map_err(|e| format!("invalid regex: {e}"))?;
+                let re = self.make_regex(&pat)?;
                 match re.find(&s) {
                     Some(caps) => {
                         let byte = char_ranges_to_bytes(&s, &caps);
@@ -2244,12 +2326,12 @@ impl Interp {
         let fpat = self.get("FPAT").text();
         let fieldwidths = self.get("FIELDWIDTHS").text();
         let parts = if !fpat.is_empty() {
-            split_fpat(line, &fpat)
+            split_fpat(line, &fpat, self.ignorecase())
         } else if !fieldwidths.is_empty() {
             split_fieldwidths(line, &fieldwidths)
         } else {
             let fs = self.get("FS").text();
-            split_text(line, &fs)
+            split_text(line, &fs, self.ignorecase())
         };
         self.fields = Vec::with_capacity(parts.len() + 1);
         self.fields.push(line.to_string());
@@ -2284,9 +2366,9 @@ fn split_fieldwidths(s: &str, spec: &str) -> Vec<String> {
     out
 }
 
-fn split_fpat(s: &str, pat: &str) -> Vec<String> {
+fn split_fpat(s: &str, pat: &str, ignorecase: bool) -> Vec<String> {
     let mut out = Vec::new();
-    if let Ok(re) = Regex::new(pat, Mode::Ere) {
+    if let Ok(re) = awk_regex(pat, ignorecase) {
         let mut from = 0usize;
         while from <= s.len() {
             let Some(caps) = re.find_at(s, from) else { break };
@@ -2303,7 +2385,7 @@ fn split_fpat(s: &str, pat: &str) -> Vec<String> {
     out
 }
 
-fn split_text(s: &str, sep: &str) -> Vec<String> {
+fn split_text(s: &str, sep: &str, ignorecase: bool) -> Vec<String> {
     if sep == " " {
         s.split_whitespace().map(|x| x.to_string()).collect()
     } else if sep.chars().count() == 1 {
@@ -2311,7 +2393,7 @@ fn split_text(s: &str, sep: &str) -> Vec<String> {
         s.split(c).map(|x| x.to_string()).collect()
     } else if sep.is_empty() {
         s.chars().map(|c| c.to_string()).collect()
-    } else if let Ok(re) = Regex::new(sep, Mode::Ere) {
+    } else if let Ok(re) = awk_regex(sep, ignorecase) {
         let mut out = Vec::new();
         let mut from = 0usize;
         while from <= s.len() {
@@ -2346,7 +2428,7 @@ fn split_text(s: &str, sep: &str) -> Vec<String> {
     }
 }
 
-fn next_record(text: &str, pos: usize, rs: &str) -> Option<(String, usize)> {
+fn next_record(text: &str, pos: usize, rs: &str, ignorecase: bool) -> Option<(String, usize)> {
     if pos >= text.len() {
         return None;
     }
@@ -2401,7 +2483,7 @@ fn next_record(text: &str, pos: usize, rs: &str) -> Option<(String, usize)> {
         }
         return Some((text[pos..].to_string(), text.len()));
     }
-    if let Ok(re) = Regex::new(rs, Mode::Ere) {
+    if let Ok(re) = awk_regex(rs, ignorecase) {
         if let Some(caps) = re.find_at(text, pos) {
             let ranges = char_ranges_to_bytes(text, &caps);
             if let Some(Some((a, b))) = ranges.first().copied() {
@@ -2804,6 +2886,9 @@ fn main() {
     }
     for (k, v) in &vars {
         interp.set(k, Val::Str(v.clone()));
+        if v.trim().parse::<f64>().is_ok() {
+            interp.strnum_vars.insert(k.clone());
+        }
     }
     {
         let mut argv = HashMap::new();
@@ -2933,7 +3018,7 @@ fn process_input(interp: &mut Interp, rules: &[Rule], input: &str, name: &str, n
     if flow != Flow::Nextfile {
         'records: loop {
             let rs = interp.get("RS").text();
-            let Some((line, next_pos)) = next_record(&interp.input_text, interp.input_pos, &rs) else { break };
+            let Some((line, next_pos)) = next_record(&interp.input_text, interp.input_pos, &rs, interp.ignorecase()) else { break };
             interp.input_pos = next_pos;
             interp.nr += 1;
             interp.fnr += 1;
@@ -2971,7 +3056,8 @@ fn process_input(interp: &mut Interp, rules: &[Rule], input: &str, name: &str, n
                 };
                 let matched = match &pattern {
                     None => true,
-                    Some(Expr::Regex(r)) => Regex::new(r, Mode::Ere)
+                    Some(Expr::Regex(r)) => interp
+                        .make_regex(r)
                         .map(|re| re.is_match(&interp.field(0).text()))
                         .unwrap_or(false),
                     Some(e) => interp.eval(e).map(|v| v.truthy()).unwrap_or(false),
