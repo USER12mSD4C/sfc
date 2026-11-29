@@ -120,32 +120,67 @@ fn shell_quote_value(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
-/// Quote a value for a `${var@A}` assignment. Bash switches to `$'...'` when
-/// the value contains control characters, using the ANSI-C escapes for the
-/// common ones and octal escapes for the rest.
-fn assignment_quote_value(s: &str) -> String {
-    if !s.chars().any(char::is_control) {
+fn locale_is_utf8() -> bool {
+    let locale = std::env::var("LC_ALL")
+        .or_else(|_| std::env::var("LC_CTYPE"))
+        .or_else(|_| std::env::var("LANG"))
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    locale.contains("utf")
+}
+
+fn push_ansi_c_byte(byte: u8, out: &mut String) {
+    match byte {
+        b'\n' => out.push_str("\\n"),
+        b'\t' => out.push_str("\\t"),
+        b'\r' => out.push_str("\\r"),
+        0x07 => out.push_str("\\a"),
+        0x08 => out.push_str("\\b"),
+        0x0c => out.push_str("\\f"),
+        0x0b => out.push_str("\\v"),
+        0x1b => out.push_str("\\e"),
+        b'\\' => out.push_str("\\\\"),
+        b'\'' => out.push_str("\\'"),
+        0x20..=0x7e => out.push(byte as char),
+        _ => out.push_str(&format!("\\{:03o}", byte)),
+    }
+}
+
+/// Quote a value in the form bash uses for `${var@Q}`, `${var@K}`, and the
+/// value half of `${var@A}`. Control bytes and, in non-UTF-8 locales, all
+/// non-ASCII bytes force `$'...'` quoting.
+fn bash_quote_value(s: &str) -> String {
+    let utf8 = locale_is_utf8();
+    let needs_ansi = s.chars().any(|c| c.is_control())
+        || (!utf8 && s.chars().any(|c| !c.is_ascii()));
+    if !needs_ansi {
         return shell_quote_value(s);
     }
+
     let mut out = String::from("$'");
-    for c in s.chars() {
-        match c {
-            '\n' => out.push_str("\\n"),
-            '\t' => out.push_str("\\t"),
-            '\r' => out.push_str("\\r"),
-            '\x07' => out.push_str("\\a"),
-            '\x08' => out.push_str("\\b"),
-            '\x0c' => out.push_str("\\f"),
-            '\x0b' => out.push_str("\\v"),
-            '\x1b' => out.push_str("\\e"),
-            '\\' => out.push_str("\\\\"),
-            '\'' => out.push_str("\\'"),
-            c if c.is_control() => out.push_str(&format!("\\{:03o}", c as u32)),
-            c => out.push(c),
+    if utf8 {
+        for c in s.chars() {
+            if c.is_ascii() {
+                push_ansi_c_byte(c as u8, &mut out);
+            } else if c.is_control() {
+                for byte in c.to_string().as_bytes() {
+                    out.push_str(&format!("\\{:03o}", byte));
+                }
+            } else {
+                out.push(c);
+            }
+        }
+    } else {
+        for &byte in s.as_bytes() {
+            push_ansi_c_byte(byte, &mut out);
         }
     }
     out.push('\'');
     out
+}
+
+fn assignment_quote_value(s: &str) -> String {
+    bash_quote_value(s)
 }
 
 fn double_quote_value(s: &str) -> String {
@@ -287,6 +322,83 @@ fn ifs_separator(vars: &ShellVars) -> String {
         .to_string()
 }
 
+/// Slice an array-like list using bash's `${arr[@]:offset[:length]}`
+/// semantics. Returns `None` for operators that are not slices.
+fn slice_values(
+    mut values: Vec<String>,
+    op: &ParamOp,
+    vars: &mut ShellVars,
+    aliases: &HashMap<String, String>,
+    funcs: &HashMap<String, Command>,
+) -> Option<Vec<String>> {
+    match op {
+        ParamOp::Off(off) => {
+            let start = slice_offset_from_expr(off, values.len(), vars, aliases, funcs)?;
+            Some(values.into_iter().skip(start).collect())
+        }
+        ParamOp::OffLen(off, len) => {
+            let start = slice_offset_from_expr(off, values.len(), vars, aliases, funcs)?;
+            values = values.into_iter().skip(start).collect();
+            let length = slice_length_from_expr(len, start, values.len(), vars, aliases, funcs)?;
+            values.truncate(length);
+            Some(values)
+        }
+        _ => None,
+    }
+}
+
+/// Bash numbers positional parameters from 1 for `${@:offset}`. An offset of
+/// zero includes `$0`, and negative offsets count backwards from the end.
+fn positional_slice_source(
+    offset: i64,
+    vars: &mut ShellVars,
+) -> Vec<String> {
+    let vals = vars.positional.clone();
+    let total = vals.len() as i64;
+    if offset < 0 {
+        let mag = offset.unsigned_abs() as i64;
+        if mag > total + 1 {
+            Vec::new()
+        } else if mag == total + 1 {
+            let mut v = vec![vars.get("0").unwrap_or_default()];
+            v.extend(vals);
+            v
+        } else {
+            vals[(total - mag) as usize..].to_vec()
+        }
+    } else if offset == 0 {
+        vals
+    } else {
+        let start = offset as usize;
+        if start <= vals.len() {
+            vals[start - 1..].to_vec()
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+fn slice_positional_values(
+    op: &ParamOp,
+    vars: &mut ShellVars,
+    aliases: &HashMap<String, String>,
+    funcs: &HashMap<String, Command>,
+) -> Option<Vec<String>> {
+    match op {
+        ParamOp::Off(off) => {
+            let offset = eval_num_expr(off, vars, aliases, funcs);
+            Some(positional_slice_source(offset, vars))
+        }
+        ParamOp::OffLen(off, len) => {
+            let offset = eval_num_expr(off, vars, aliases, funcs);
+            let source = positional_slice_source(offset, vars);
+            let length = slice_length_from_expr(len, 0, source.len(), vars, aliases, funcs)?;
+            Some(source.into_iter().take(length).collect())
+        }
+        _ => None,
+    }
+}
+
 fn array_indices(base: &str, vars: &ShellVars) -> Vec<String> {
     if let Some(len) = vars.special_array_len(base) {
         return (0..len).map(|i| i.to_string()).collect();
@@ -357,7 +469,7 @@ fn at_a_repr(name: &str, vars: &mut ShellVars) -> String {
 
 fn transform_parameter(value: &str, kind: char, name: &str, vars: &mut ShellVars) -> String {
     match kind {
-        'Q' | 'K' => shell_quote_value(value),
+        'Q' | 'K' => bash_quote_value(value),
         'U' => value.to_uppercase(),
         'u' => {
             let mut chars = value.chars();
@@ -836,6 +948,29 @@ fn expand_dquote_fields(
                 ParamOp::Indices => return array_indices(name, vars),
                 ParamOp::IndicesStar => {
                     return vec![array_indices(name, vars).join(&ifs_separator(vars))];
+                }
+                ParamOp::Off(_) | ParamOp::OffLen(_, _) => {
+                    if name == "@" {
+                        return slice_positional_values(op, vars, aliases, funcs)
+                            .unwrap_or_default();
+                    }
+                    if name == "*" {
+                        let values =
+                            slice_positional_values(op, vars, aliases, funcs).unwrap_or_default();
+                        return vec![values.join(&ifs_separator(vars))];
+                    }
+                    if let Some((base, index)) = parse_array_subscript(name) {
+                        if index == "@" {
+                            return slice_values(vars.array_values(base), op, vars, aliases, funcs)
+                                .unwrap_or_default();
+                        }
+                        if index == "*" {
+                            let values =
+                                slice_values(vars.array_values(base), op, vars, aliases, funcs)
+                                    .unwrap_or_default();
+                            return vec![values.join(&ifs_separator(vars))];
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -1871,82 +2006,11 @@ fn expand_part(
                             out.push_str(&vals.len().to_string());
                             return;
                         }
-                        ParamOp::Off(off) => {
-                            let n = eval_num_expr(off, vars, aliases, funcs);
-                            let total = vals.len() as i64;
-                            let sliced: Vec<String> = if n < 0 {
-                                let mag = n.unsigned_abs() as i64;
-                                if mag > total + 1 {
-                                    Vec::new()
-                                } else if mag == total + 1 {
-                                    let mut v = vec![vars.get("0").unwrap_or_default()];
-                                    v.extend(vals.clone());
-                                    v
-                                } else {
-                                    let start = (total - mag) as usize;
-                                    vals[start..].to_vec()
-                                }
-                            } else if n == 0 {
-                                vals.clone()
-                            } else {
-                                let start = n as usize;
-                                if start > 0 && start <= vals.len() {
-                                    vals[start - 1..].to_vec()
-                                } else {
-                                    Vec::new()
-                                }
-                            };
+                        ParamOp::Off(_) | ParamOp::OffLen(_, _) => {
+                            let sliced =
+                                slice_positional_values(o, vars, aliases, funcs).unwrap_or_default();
                             let sep = if name == "*" {
-                                vars.get("IFS")
-                                    .unwrap_or_else(|| " \t\n".to_string())
-                                    .chars()
-                                    .next()
-                                    .unwrap_or(' ')
-                                    .to_string()
-                            } else {
-                                " ".to_string()
-                            };
-                            out.push_str(&sliced.join(&sep));
-                            return;
-                        }
-                        ParamOp::OffLen(off, len) => {
-                            let n = eval_num_expr(off, vars, aliases, funcs);
-                            let total = vals.len() as i64;
-                            let source: Vec<String> = if n < 0 {
-                                let mag = n.unsigned_abs() as i64;
-                                if mag > total + 1 {
-                                    Vec::new()
-                                } else if mag == total + 1 {
-                                    let mut v = vec![vars.get("0").unwrap_or_default()];
-                                    v.extend(vals.clone());
-                                    v
-                                } else {
-                                    let start = (total - mag) as usize;
-                                    vals[start..].to_vec()
-                                }
-                            } else if n == 0 {
-                                vals.clone()
-                            } else {
-                                let start = n as usize;
-                                if start > 0 && start <= vals.len() {
-                                    vals[start - 1..].to_vec()
-                                } else {
-                                    Vec::new()
-                                }
-                            };
-                            let Some(length) =
-                                slice_length_from_expr(len, 0, source.len(), vars, aliases, funcs)
-                            else {
-                                return;
-                            };
-                            let sliced = source.into_iter().take(length).collect::<Vec<_>>();
-                            let sep = if name == "*" {
-                                vars.get("IFS")
-                                    .unwrap_or_else(|| " \t\n".to_string())
-                                    .chars()
-                                    .next()
-                                    .unwrap_or(' ')
-                                    .to_string()
+                                ifs_separator(vars)
                             } else {
                                 " ".to_string()
                             };
