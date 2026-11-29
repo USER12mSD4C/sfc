@@ -133,7 +133,7 @@ pub fn run_builtin(
         "true" => Some(ExecResult::Value(0)),
         "false" => Some(ExecResult::Value(1)),
         "printf" => Some(ExecResult::Value(builtin_printf(args, vars))),
-        "pwd" => Some(ExecResult::Value(builtin_pwd())),
+        "pwd" => Some(ExecResult::Value(builtin_pwd(args, vars))),
         "whoami" => Some(ExecResult::Value(builtin_whoami())),
         "command" => Some(ExecResult::Value(builtin_command(
             args, vars, aliases, funcs, jobs, shell_pgid,
@@ -202,6 +202,12 @@ fn builtin_cd(args: &[String], vars: &mut ShellVars) -> i32 {
         Some(p) => p.to_string(),
     };
     let old = env::current_dir().ok();
+    let old_logical = vars
+        .get("PWD")
+        .filter(|p| std::path::Path::new(p).is_absolute())
+        .or_else(|| old.as_ref().map(|p| p.to_string_lossy().into_owned()))
+        .unwrap_or_default();
+    let physical_cd = args[1..idx].iter().any(|a| a == "-P");
     let mut path = path;
     if !std::path::Path::new(&path).is_dir() && vars.shopt("cdable_vars") {
         if let Some(value) = vars.get(&path) {
@@ -215,13 +221,45 @@ fn builtin_cd(args: &[String], vars: &mut ShellVars) -> i32 {
         eprintln!("cd: {}", e);
         return 1;
     }
-    if let Some(old) = old {
-        vars.set("OLDPWD", &old.to_string_lossy(), true);
-    }
-    if let Ok(new) = env::current_dir() {
-        vars.set("PWD", &new.to_string_lossy(), true);
+    vars.set("OLDPWD", &old_logical, true);
+    let new_physical = env::current_dir().ok();
+    let new_pwd = if physical_cd {
+        new_physical.as_ref().map(|p| p.to_string_lossy().into_owned())
+    } else {
+        let candidate = if dest == Some("-") {
+            path.clone()
+        } else if path.starts_with('/') {
+            lexical_normalize(&path)
+        } else {
+            lexical_normalize(&format!("{}/{}", old_logical, path))
+        };
+        let same = std::fs::canonicalize(&candidate).ok()
+            == new_physical.as_ref().and_then(|p| std::fs::canonicalize(p).ok());
+        if same {
+            Some(candidate)
+        } else {
+            new_physical.as_ref().map(|p| p.to_string_lossy().into_owned())
+        }
+    };
+    if let Some(pwd) = new_pwd {
+        vars.set("PWD", &pwd, true);
     }
     0
+}
+
+/// Lexically resolve `.` and `..` without following symlinks, for $PWD.
+fn lexical_normalize(path: &str) -> String {
+    let absolute = path.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => { parts.pop(); }
+            _ => parts.push(part),
+        }
+    }
+    let joined = format!("{}{}", if absolute { "/" } else { "" }, parts.join("/"));
+    if joined.is_empty() { "/".to_string() } else { joined }
 }
 
 fn builtin_exit(args: &[String]) -> ExecResult {
@@ -3672,14 +3710,25 @@ fn builtin_whoami() -> i32 {
     1
 }
 
-fn builtin_pwd() -> i32 {
-    match std::env::current_dir() {
-        Ok(p) => {
+fn builtin_pwd(args: &[String], vars: &ShellVars) -> i32 {
+    let physical = args.iter().any(|a| a == "-P");
+    let path = if physical {
+        std::env::current_dir().ok()
+    } else {
+        // `-L` (and bare `pwd`) report the logical path from $PWD when it
+        // still names the current directory.
+        vars.get("PWD")
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.is_absolute() && p.is_dir())
+            .or_else(|| std::env::current_dir().ok())
+    };
+    match path {
+        Some(p) => {
             println!("{}", p.display());
             0
         }
-        Err(e) => {
-            eprintln!("pwd: {}", e);
+        None => {
+            eprintln!("pwd: cannot determine current directory");
             1
         }
     }
