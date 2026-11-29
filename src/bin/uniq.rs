@@ -65,7 +65,9 @@ struct Options {
     ignore_case: bool,
     skip_fields: usize,
     skip_chars: usize,
-    check_chars: usize,
+    // None means "compare to end of line"; Some(0) is an explicit -w 0 and
+    // therefore selects an empty comparison key.
+    check_chars: Option<usize>,
     zero_terminated: bool,
     input: Option<PathBuf>,
     output: Option<PathBuf>,
@@ -78,8 +80,35 @@ fn parse_group_method(value: &str) -> Result<GroupMethod, String> {
         "append" => Ok(GroupMethod::Append),
         "both" => Ok(GroupMethod::Both),
         _ => Err(format!(
-            "invalid argument '{value}' for '--group'\nValid arguments are:\n  - 'separate'\n  - 'prepend'\n  - 'append'\n  - 'both'\nTry 'uniq --help' for more information."
+            "invalid argument '{value}' for '--group'\nValid arguments are:\n  - 'prepend'\n  - 'append'\n  - 'separate'\n  - 'both'\nTry 'uniq --help' for more information."
         )),
+    }
+}
+
+// GNU-compatible unsigned decimal operand: optional leading '+', no sign,
+// whitespace or trailing junk, and values wider than usize saturate.
+fn parse_number(value: &str, what: &str) -> Result<usize, String> {
+    let digits = value.strip_prefix('+').unwrap_or(value);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("{value}: invalid number of {what}"));
+    }
+    let mut n = 0usize;
+    for b in digits.bytes() {
+        n = n.saturating_mul(10).saturating_add((b - b'0') as usize);
+    }
+    Ok(n)
+}
+
+fn missing_arg(flag: char) -> String {
+    format!("option requires an argument -- '{flag}'\nTry 'uniq --help' for more information.")
+}
+
+// io::Error's Display appends " (os error N)", which GNU diagnostics omit.
+fn io_message(err: &io::Error) -> String {
+    let text = err.to_string();
+    match text.rfind(" (os error ") {
+        Some(idx) => text[..idx].to_string(),
+        None => text,
     }
 }
 
@@ -93,7 +122,7 @@ fn parse_args() -> Result<Options, String> {
         ignore_case: false,
         skip_fields: 0,
         skip_chars: 0,
-        check_chars: 0,
+        check_chars: None,
         zero_terminated: false,
         input: None,
         output: None,
@@ -141,36 +170,32 @@ fn parse_args() -> Result<Options, String> {
                 opts.all_repeated = Some(method);
                 continue;
             }
-            if arg.starts_with("--skip-fields=") {
-                opts.skip_fields = arg["--skip-fields=".len()..].parse().map_err(|_| "invalid number of fields")?;
+            if let Some(value) = arg.strip_prefix("--skip-fields=") {
+                opts.skip_fields = parse_number(value, "fields to skip")?;
                 continue;
             }
-            if arg.starts_with("--skip-chars=") {
-                opts.skip_chars = arg["--skip-chars=".len()..].parse().map_err(|_| "invalid number of characters")?;
+            if let Some(value) = arg.strip_prefix("--skip-chars=") {
+                opts.skip_chars = parse_number(value, "bytes to skip")?;
                 continue;
             }
-            if arg.starts_with("--check-chars=") {
-                opts.check_chars = arg["--check-chars=".len()..].parse().map_err(|_| "invalid number of characters")?;
+            if let Some(value) = arg.strip_prefix("--check-chars=") {
+                opts.check_chars = Some(parse_number(value, "bytes to compare")?);
                 continue;
             }
 
-            let parse_num = |flag: char, val: String| -> Result<usize, String> {
-                val.parse().map_err(|_| format!("invalid number after '{}'", flag))
-            };
-
-            if arg.starts_with("-f") {
-                let val = if arg.len() > 2 { arg[2..].to_string() } else { args.next().ok_or("-f requires arg")? };
-                opts.skip_fields = parse_num('f', val)?;
+            if let Some(rest) = arg.strip_prefix("-f") {
+                let val = if rest.is_empty() { args.next().ok_or_else(|| missing_arg('f'))? } else { rest.to_string() };
+                opts.skip_fields = parse_number(&val, "fields to skip")?;
                 continue;
             }
-            if arg.starts_with("-s") {
-                let val = if arg.len() > 2 { arg[2..].to_string() } else { args.next().ok_or("-s requires arg")? };
-                opts.skip_chars = parse_num('s', val)?;
+            if let Some(rest) = arg.strip_prefix("-s") {
+                let val = if rest.is_empty() { args.next().ok_or_else(|| missing_arg('s'))? } else { rest.to_string() };
+                opts.skip_chars = parse_number(&val, "bytes to skip")?;
                 continue;
             }
-            if arg.starts_with("-w") {
-                let val = if arg.len() > 2 { arg[2..].to_string() } else { args.next().ok_or("-w requires arg")? };
-                opts.check_chars = parse_num('w', val)?;
+            if let Some(rest) = arg.strip_prefix("-w") {
+                let val = if rest.is_empty() { args.next().ok_or_else(|| missing_arg('w'))? } else { rest.to_string() };
+                opts.check_chars = Some(parse_number(&val, "bytes to compare")?);
                 continue;
             }
 
@@ -182,7 +207,9 @@ fn parse_args() -> Result<Options, String> {
                     'i' => opts.ignore_case = true,
                     'u' => opts.unique_only = true,
                     'z' => opts.zero_terminated = true,
-                    _ => return Err(format!("invalid option -- '{}'", c)),
+                    _ => return Err(format!(
+                        "invalid option -- '{c}'\nTry 'uniq --help' for more information."
+                    )),
                 }
             }
         } else {
@@ -190,7 +217,12 @@ fn parse_args() -> Result<Options, String> {
         }
     }
 
-    if positional.len() > 2 { return Err("extra operand".into()); }
+    if positional.len() > 2 {
+        return Err(format!(
+            "extra operand '{}'\nTry 'uniq --help' for more information.",
+            positional[2].display()
+        ));
+    }
     if opts.group.is_some()
         && (opts.count || opts.repeated || opts.all_repeated.is_some() || opts.unique_only)
     {
@@ -201,7 +233,7 @@ Try 'uniq --help' for more information.".into());
         return Err("printing all duplicated lines and repeat counts is meaningless\n\
 Try 'uniq --help' for more information.".into());
     }
-    if positional.len() >= 1 { opts.input = Some(positional[0].clone()); }
+    if !positional.is_empty() { opts.input = Some(positional[0].clone()); }
     if positional.len() == 2 { opts.output = Some(positional[1].clone()); }
 
     Ok(opts)
@@ -215,11 +247,10 @@ fn get_key<'a>(line: &'a [u8], opts: &Options) -> &'a [u8] {
         while start < line.len() && line[start] != b' ' && line[start] != b'\t' { start += 1; }
         fields_skipped += 1;
     }
-    start = (start + opts.skip_chars).min(line.len());
-    let end = if opts.check_chars > 0 {
-        (start + opts.check_chars).min(line.len())
-    } else {
-        line.len()
+    start = start.saturating_add(opts.skip_chars).min(line.len());
+    let end = match opts.check_chars {
+        Some(n) => start.saturating_add(n).min(line.len()),
+        None => line.len(),
     };
     &line[start..end]
 }
@@ -247,7 +278,7 @@ fn main() -> ExitCode {
         Some(p) if p.as_os_str() != "-" => match File::open(p) {
             Ok(f) => Box::new(BufReader::new(f)),
             Err(e) => {
-                eprintln!("uniq: cannot open '{}': {}", p.display(), e);
+                eprintln!("uniq: {}: {}", p.display(), io_message(&e));
                 return ExitCode::from(1);
             }
         },
@@ -330,18 +361,17 @@ fn emit_group<W: Write>(
             if blank {
                 let _ = writer.write_all(&[delim]);
             }
-            for line in group {
+            // -u with -D suppresses the last line of every duplicate run.
+            let lines = if opts.unique_only { &group[..count - 1] } else { group };
+            for line in lines {
                 let _ = write_line(writer, line);
             }
             *printed_duplicate = true;
         }
         return;
     }
-    let print_rep = if opts.repeated || opts.unique_only {
-        (opts.repeated && duplicate) || (opts.unique_only && !duplicate)
-    } else {
-        true
-    };
+    // Both filters must hold, so -d -u (duplicate and unique) prints nothing.
+    let print_rep = !(opts.repeated && !duplicate) && !(opts.unique_only && duplicate);
     if print_rep {
         if opts.count {
             let _ = write!(writer, "{:>7} ", count);
