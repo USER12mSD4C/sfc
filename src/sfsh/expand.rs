@@ -2641,18 +2641,24 @@ fn tokenize_arith(s: &str) -> Result<Vec<ArithToken>, ()> {
     Ok(tokens)
 }
 
+/// Bash re-parses the stored value of an arithmetic variable as another
+/// arithmetic expression.  This bounds chains such as `v=v` or `a=b; b=a`.
+const MAX_ARITH_VAR_DEPTH: usize = 32;
+
 struct ArithParser<'a> {
     tokens: Vec<ArithToken>,
     pos: usize,
     vars: &'a mut ShellVars,
+    depth: usize,
 }
 
 impl<'a> ArithParser<'a> {
-    fn new(tokens: Vec<ArithToken>, vars: &'a mut ShellVars) -> Self {
+    fn new(tokens: Vec<ArithToken>, vars: &'a mut ShellVars, depth: usize) -> Self {
         Self {
             tokens,
             pos: 0,
             vars,
+            depth,
         }
     }
 
@@ -2691,24 +2697,16 @@ impl<'a> ArithParser<'a> {
             self.vars.nounset_error = true;
             return 0;
         }
-        match self.vars.get(name).and_then(|s| s.parse::<i64>().ok()) {
-            Some(v) => v,
-            None => {
-                // Bash resolves a variable whose value names another variable.
-                if let Some(indirect) = self.vars.get(name) {
-                    if !indirect.is_empty()
-                        && indirect.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-                        && indirect != name
-                    {
-                        return self
-                            .vars
-                            .get(&indirect)
-                            .and_then(|s| s.parse().ok())
-                            .unwrap_or(0);
-                    }
-                }
-                0
+        match self.vars.get(name) {
+            Some(value) => {
+                // Bash evaluates a variable's value as an arithmetic expression:
+                // leading-zero octal, 0x/base#n literals, embedded operators and
+                // nested variable references all need another parser pass.  An
+                // empty value is treated as zero by `eval_arith_depth`.
+                let evaluated = eval_arith_depth(&value, self.vars, self.depth + 1);
+                evaluated.trim().parse::<i64>().unwrap_or(0)
             }
+            None => 0,
         }
     }
 
@@ -3207,6 +3205,13 @@ fn integer_append_value(expr: &str, vars: &mut ShellVars) -> Option<String> {
 }
 
 pub fn eval_arith(expr: &str, vars: &mut ShellVars) -> String {
+    eval_arith_depth(expr, vars, 0)
+}
+
+fn eval_arith_depth(expr: &str, vars: &mut ShellVars, depth: usize) -> String {
+    if depth > MAX_ARITH_VAR_DEPTH {
+        return arith_syntax_error(expr, vars);
+    }
     if let Some(value) = integer_append_value(expr, vars) {
         return value;
     }
@@ -3218,8 +3223,17 @@ pub fn eval_arith(expr: &str, vars: &mut ShellVars) -> String {
         Ok(tokens) => tokens,
         Err(_) => return arith_syntax_error(expr, vars),
     };
-    let mut parser = ArithParser::new(tokens, vars);
-    match parser.parse() {
+    let had_error = vars.arith_error;
+    let result = {
+        let mut parser = ArithParser::new(tokens, vars, depth);
+        parser.parse()
+    };
+    // A nested variable reference may have failed to evaluate; preserve its
+    // error instead of turning it into a valid-looking zero result.
+    if vars.arith_error != had_error {
+        return String::new();
+    }
+    match result {
         Ok(val) => val.to_string(),
         Err(_) => arith_syntax_error(expr, vars),
     }
