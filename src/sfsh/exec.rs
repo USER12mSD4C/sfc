@@ -1,8 +1,9 @@
 use crate::sfsh::ast::{CaseSep, Command as AstCommand, Redirect, Word, WordPart};
-use crate::sfsh::builtin::run_builtin;
+use crate::sfsh::builtin::{run_builtin, start_coproc};
 use crate::sfsh::expand::{expand_assignment, expand_word, match_glob_with, ESCAPED_AMP};
 use crate::sfsh::job::JobTable;
 use crate::sfsh::vars::ShellVars;
+use nix::errno::Errno;
 use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
 use nix::unistd::{fork, getpgrp, ForkResult, Pid};
 use std::cell::RefCell;
@@ -60,9 +61,9 @@ fn procsub_scope_end(blocking: bool) {
             libc::close(fd);
         }
         if blocking {
-            let _ = waitpid(pid, None);
+            let _ = wait_nointr(pid, None, || {});
         } else {
-            let _ = waitpid(pid, Some(WaitPidFlag::WNOHANG));
+            let _ = wait_nointr(pid, Some(WaitPidFlag::WNOHANG), || {});
         }
     }
 }
@@ -265,6 +266,29 @@ pub fn run_pending_traps(
         }
     }
     vars.last_status = saved_status;
+}
+
+/// Wait for `pid`, retrying when a trapped signal interrupts the wait.
+///
+/// `on_interrupt` is called before each attempt so traps caught just before
+/// entering `waitpid` are delivered too, and again after an EINTR. This keeps
+/// a trapped signal from turning a foreground wait into a panic or leaving
+/// the trap pending until long after the child has exited.
+fn wait_nointr<F>(
+    pid: Pid,
+    flags: Option<WaitPidFlag>,
+    mut on_interrupt: F,
+) -> Result<WaitStatus, Errno>
+where
+    F: FnMut(),
+{
+    loop {
+        on_interrupt();
+        match waitpid(pid, flags) {
+            Err(Errno::EINTR) => continue,
+            result => return result,
+        }
+    }
 }
 
 struct SavedFd {
@@ -550,7 +574,7 @@ pub fn execute_script_capture(
             let mut output = String::new();
             let mut file = unsafe { File::from_raw_fd(fds[0]) };
             file.read_to_string(&mut output).ok();
-            let _ = waitpid(child, None);
+            let _ = wait_nointr(child, None, || {});
             Ok(output)
         }
         Err(e) => Err(e.to_string()),
@@ -725,32 +749,10 @@ pub fn execute_command(
             }
             ExecResult::Value(vars.last_status)
         }
-        AstCommand::Coproc(name, body) => match unsafe { fork() } {
-            Ok(ForkResult::Child) => {
-                if let Ok(null) = OpenOptions::new().write(true).open("/dev/null") {
-                    dup_fd(null.into_raw_fd(), 1);
-                }
-                let code = match execute_command(
-                    body, vars, aliases, funcs, jobs, shell_pgid, false, None,
-                ) {
-                    ExecResult::Value(v) | ExecResult::Return(v) | ExecResult::Exit(v) => v,
-                    _ => 0,
-                };
-                shell_exit(code)
-            }
-            Ok(ForkResult::Parent { child }) => {
-                let pid = child.as_raw();
-                let id = jobs.add(Pid::from_raw(pid), vec![child], "coproc".to_string());
-                vars.last_bg_pid = pid as u32;
-                vars.set("COPROC_PID", &pid.to_string(), false);
-                if let Some(name) = name {
-                    vars.set(&format!("{}_PID", name), &pid.to_string(), false);
-                }
-                let _ = id;
-                ExecResult::Value(0)
-            }
-            Err(_) => ExecResult::Value(1),
-        },
+        AstCommand::Coproc(name, body) => {
+            let command = coproc_command_text(body, vars);
+            ExecResult::Value(start_coproc(name.as_deref(), &command, vars))
+        }
         AstCommand::While(cond, body) => {
             let mut last = 0;
             let _loop_guard = LoopDepthGuard::enter(vars);
@@ -897,8 +899,16 @@ pub fn execute_command(
                     vars.last_bg_pid = child.as_raw() as u32;
                     ExecResult::Value(0)
                 } else {
-                    let status = waitpid(child, None).unwrap();
-                    ExecResult::Value(extract_status(status))
+                    let status = wait_nointr(child, None, || {
+                        run_pending_traps(vars, aliases, funcs, jobs, shell_pgid);
+                    });
+                    ExecResult::Value(match status {
+                        Ok(status) => extract_status(status),
+                        Err(e) => {
+                            eprintln!("waitpid: {}", e);
+                            1
+                        }
+                    })
                 }
             }
             Err(_) => ExecResult::Value(1),
@@ -936,6 +946,54 @@ pub fn execute_command(
     }
 }
 
+/// Render the simple commands of a `coproc` body back into a command line so
+/// they can be executed by the spawned coprocess shell.
+fn coproc_command_text(cmd: &AstCommand, vars: &ShellVars) -> String {
+    fn word_text(word: &Word, vars: &ShellVars) -> String {
+        word.0
+            .iter()
+            .map(|part| match part {
+                WordPart::Lit(s) | WordPart::SQuote(s) => s.clone(),
+                WordPart::Param(name, _) => vars.get(name).unwrap_or_default(),
+                WordPart::DQuote(parts) => parts
+                    .iter()
+                    .map(|p| match p {
+                        WordPart::Lit(s) | WordPart::SQuote(s) => s.clone(),
+                        WordPart::Param(name, _) => vars.get(name).unwrap_or_default(),
+                        _ => String::new(),
+                    })
+                    .collect(),
+                _ => String::new(),
+            })
+            .collect()
+    }
+    match cmd {
+        AstCommand::Simple(_, words, _) => words
+            .iter()
+            .map(|w| word_text(w, vars))
+            .collect::<Vec<_>>()
+            .join(" "),
+        AstCommand::Brace(body) | AstCommand::Subshell(body) => coproc_command_text(body, vars),
+        AstCommand::List(items) => items
+            .iter()
+            .map(|(cmd, sep)| {
+                let text = coproc_command_text(cmd, vars);
+                match sep.as_deref() {
+                    Some(s) => format!("{} {}", text, s),
+                    None => text,
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" "),
+        AstCommand::Pipeline(cmds) => cmds
+            .iter()
+            .map(|cmd| coproc_command_text(cmd, vars))
+            .collect::<Vec<_>>()
+            .join(" | "),
+        _ => String::new(),
+    }
+}
+
 fn is_shell_builtin(name: &str) -> bool {
     matches!(
         name,
@@ -953,6 +1011,7 @@ fn is_shell_builtin(name: &str) -> bool {
             | "shift"
             | "read"
             | "local"
+            | "bind"
             | "test"
             | "["
             | "hash"
@@ -1176,6 +1235,21 @@ fn execute_builtin_or_func(
         vars.func_names.push(first.to_string());
         let old_pos = vars.positional.clone();
         vars.set_positional(args[1..].to_vec());
+        if vars.opts.get(&'T').copied().unwrap_or(false) {
+            // With functrace, bash fires DEBUG for the function call itself
+            // (already done in execute_simple_scoped) and again just before
+            // the first command in the function body.
+            run_hook_trap(
+                "DEBUG",
+                None,
+                &DEBUG_TRAP_RUNNING,
+                vars,
+                aliases,
+                funcs,
+                jobs,
+                shell_pgid,
+            );
+        }
         let result = execute_command(&func, vars, aliases, funcs, jobs, shell_pgid, false, None);
         run_hook_trap(
             "RETURN",
@@ -1498,23 +1572,15 @@ fn execute_simple_inner(
                 }
             }
 
-            let mut status = WaitStatus::StillAlive;
-            loop {
-                match waitpid(child, Some(WaitPidFlag::WUNTRACED)) {
-                    Ok(s) => {
-                        status = s;
-                        break;
-                    }
-                    Err(nix::errno::Errno::EINTR) => {
-                        run_pending_traps(vars, aliases, funcs, jobs, shell_pgid);
-                        continue;
-                    }
-                    Err(e) => {
-                        eprintln!("waitpid: {}", e);
-                        break;
-                    }
+            let status = match wait_nointr(child, Some(WaitPidFlag::WUNTRACED), || {
+                run_pending_traps(vars, aliases, funcs, jobs, shell_pgid);
+            }) {
+                Ok(status) => status,
+                Err(e) => {
+                    eprintln!("waitpid: {}", e);
+                    WaitStatus::StillAlive
                 }
-            }
+            };
 
             if shell_pgid > 0 && is_interactive() {
                 unsafe {
@@ -1672,6 +1738,20 @@ fn execute_pipeline(
                             vars.func_depth += 1;
                             vars.func_names.push(first.to_string());
                             vars.set_positional(expanded[1..].to_vec());
+                            if vars.opts.get(&'T').copied().unwrap_or(false) {
+                                // Mirror the function-entry DEBUG trap fired
+                                // by execute_builtin_or_func.
+                                run_hook_trap(
+                                    "DEBUG",
+                                    None,
+                                    &DEBUG_TRAP_RUNNING,
+                                    vars,
+                                    aliases,
+                                    funcs,
+                                    jobs,
+                                    shell_pgid,
+                                );
+                            }
                             let r = execute_command(
                                 &func, vars, aliases, funcs, jobs, shell_pgid, false, None,
                             );
@@ -1797,25 +1877,17 @@ fn execute_pipeline(
     let pipefail = vars.opts.get(&'p').copied().unwrap_or(false);
 
     for child in children {
-        loop {
-            match waitpid(child, Some(WaitPidFlag::WUNTRACED)) {
-                Ok(status) => {
-                    let st = extract_status(status);
-                    statuses.push(st.to_string());
+        match wait_nointr(child, Some(WaitPidFlag::WUNTRACED), || {}) {
+            Ok(status) => {
+                let st = extract_status(status);
+                statuses.push(st.to_string());
 
-                    if !pipefail || st != 0 {
-                        last_status = st;
-                    }
-
-                    break;
-                }
-                Err(nix::errno::Errno::EINTR) => continue,
-                Err(nix::errno::Errno::ECHILD) => break,
-                Err(e) => {
-                    eprintln!("waitpid: {}", e);
-                    break;
+                if !pipefail || st != 0 {
+                    last_status = st;
                 }
             }
+            Err(Errno::ECHILD) => {}
+            Err(e) => eprintln!("waitpid: {}", e),
         }
     }
 

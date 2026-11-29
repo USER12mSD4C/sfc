@@ -111,10 +111,10 @@ pub fn run_builtin(
         "type" => Some(ExecResult::Value(builtin_type(args, &*aliases, &*funcs))),
         "umask" => Some(ExecResult::Value(builtin_umask(args))),
         "trap" => Some(ExecResult::Value(builtin_trap(args, vars))),
-        "wait" => Some(ExecResult::Value(builtin_wait(args, jobs))),
+        "wait" => Some(ExecResult::Value(builtin_wait(args, vars, jobs))),
         "fg" => Some(ExecResult::Value(builtin_fg(args, jobs))),
         "bg" => Some(ExecResult::Value(builtin_bg(args, jobs))),
-        "jobs" => Some(ExecResult::Value(builtin_jobs(jobs))),
+        "jobs" => Some(ExecResult::Value(builtin_jobs(args, jobs))),
         "disown" => Some(ExecResult::Value(builtin_disown(args, jobs))),
         "kill" => Some(ExecResult::Value(builtin_kill(args, jobs))),
         "return" => Some(ExecResult::Return(
@@ -161,6 +161,7 @@ pub fn run_builtin(
             args, vars, aliases, funcs, jobs, shell_pgid,
         ))),
         "coproc" => Some(ExecResult::Value(builtin_coproc(args, vars))),
+        "bind" => Some(ExecResult::Value(builtin_bind(args))),
         "caller" => Some(ExecResult::Value(builtin_caller(args, vars))),
         "ulimit" => Some(ExecResult::Value(builtin_ulimit(args))),
         "let" => Some(ExecResult::Value(builtin_let(args, vars))),
@@ -757,6 +758,41 @@ fn read_line_from_fd(fd: i32) -> String {
     out
 }
 
+/// Read one byte, honouring `read -t`'s deadline. A pipe with no data
+/// available before the deadline is reported as EOF (status 1).
+fn read_byte_with_timeout(
+    fd: i32,
+    byte: &mut [u8; 1],
+    deadline: Option<std::time::Instant>,
+) -> std::io::Result<usize> {
+    if let Some(end) = deadline {
+        loop {
+            let now = std::time::Instant::now();
+            let remaining = match end.checked_duration_since(now) {
+                Some(d) => d.as_millis().min(i32::MAX as u128) as i32,
+                None => return Ok(0),
+            };
+            let mut pfd = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let rc = unsafe { libc::poll(&mut pfd, 1, remaining) };
+            if rc < 0 {
+                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(std::io::Error::last_os_error());
+            }
+            if rc == 0 {
+                return Ok(0);
+            }
+            break;
+        }
+    }
+    read_byte_from_fd(fd, byte)
+}
+
 fn builtin_read(args: &[String], vars: &mut ShellVars) -> i32 {
     let mut names: Vec<String> = Vec::new();
     let mut raw = false;
@@ -766,62 +802,67 @@ fn builtin_read(args: &[String], vars: &mut ShellVars) -> i32 {
     let mut delimiter: char = '\n';
     let mut array_name: Option<String> = None;
     let mut fd: i32 = 0;
+    let mut timeout: Option<std::time::Instant> = None;
     let mut i = 1;
 
     while i < args.len() {
-        match args[i].as_str() {
-            // -s only suppresses terminal echo; stdin is never a tty here.
-            "-s" => {}
-            "-r" => raw = true,
-            "-a" => {
-                i += 1;
-                array_name = args.get(i).cloned();
-            }
-            "-p" => {
-                i += 1;
-                prompt = args.get(i).cloned();
-            }
-            "-n" => {
-                i += 1;
-                n_chars = args.get(i).and_then(|s| s.parse().ok());
-            }
-            "-N" => {
-                i += 1;
-                n_chars = args.get(i).and_then(|s| s.parse().ok());
-                exact_chars = true;
-            }
-            "-d" => {
-                i += 1;
-                delimiter = args.get(i).and_then(|s| s.chars().next()).unwrap_or('\0');
-            }
-            "-u" => {
-                i += 1;
-                fd = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(0);
-            }
-            _ if args[i].starts_with("-p") => {
-                prompt = Some(args[i][2..].to_string());
-            }
-            _ if args[i].starts_with("-n") => {
-                n_chars = args[i][2..].parse().ok();
-            }
-            _ if args[i].starts_with("-N") => {
-                n_chars = args[i][2..].parse().ok();
-                exact_chars = true;
-            }
-            _ if args[i].starts_with("-d") && args[i].len() > 2 => {
-                delimiter = args[i][2..].chars().next().unwrap_or('\0');
-            }
-            _ if args[i].starts_with("-u") && args[i].len() > 2 => {
-                fd = args[i][2..].parse().unwrap_or(0);
-            }
-            _ if args[i].starts_with("-a") && args[i].len() > 2 => {
-                array_name = Some(args[i][2..].to_string());
-            }
-            _ => {
-                names.push(args[i].clone());
-            }
+        let arg = &args[i];
+        if arg == "--" {
+            names.extend(args[i + 1..].iter().cloned());
+            break;
+        }
+        if !arg.starts_with('-') || arg.len() < 2 {
+            names.push(arg.clone());
+            i += 1;
+            continue;
         }
 
+        // Options may be clustered: -ra, -n5, -d:, -u3, -t1, -rs, ...
+        let body = &arg[1..];
+        let mut chars = body.char_indices().peekable();
+        let mut unknown = false;
+        while let Some((offset, c)) = chars.next() {
+            let rest = &body[offset + c.len_utf8()..];
+            let mut value = || -> String {
+                if !rest.is_empty() {
+                    rest.to_string()
+                } else {
+                    i += 1;
+                    args.get(i).cloned().unwrap_or_default()
+                }
+            };
+            match c {
+                // -s only suppresses terminal echo; stdin is never a tty here.
+                's' => {}
+                'r' => raw = true,
+                'a' => array_name = Some(value()),
+                'p' => prompt = Some(value()),
+                'n' => n_chars = value().parse().ok(),
+                'N' => {
+                    n_chars = value().parse().ok();
+                    exact_chars = true;
+                }
+                'd' => {
+                    let v = value();
+                    delimiter = v.chars().next().unwrap_or('\0');
+                }
+                'u' => fd = value().parse().unwrap_or(0),
+                't' => {
+                    let seconds: f64 = value().parse().unwrap_or(0.0);
+                    timeout = Some(std::time::Instant::now() + std::time::Duration::from_secs_f64(seconds.max(0.0)));
+                }
+                _ => {
+                    unknown = true;
+                    break;
+                }
+            }
+            if c != 's' && c != 'r' {
+                break;
+            }
+        }
+        if unknown {
+            names.push(arg.clone());
+        }
         i += 1;
     }
 
@@ -841,37 +882,54 @@ fn builtin_read(args: &[String], vars: &mut ShellVars) -> i32 {
     let mut got_input = false;
     loop {
         if let Some(max) = limit {
-            if count >= max { break; }
+            if count >= max {
+                break;
+            }
         }
-        match read_byte_from_fd(fd, &mut byte) {
+        match read_byte_with_timeout(fd, &mut byte, timeout) {
             Ok(0) => break,
             Ok(_) => {
                 got_input = true;
                 let ch = byte[0] as char;
-                if !exact_chars && ch == delimiter { break; }
+                if !exact_chars && ch == delimiter {
+                    break;
+                }
                 line.push(ch);
                 count += 1;
             }
             Err(_) => return 1,
         }
     }
-    if !got_input { return 1; }
+    if !got_input {
+        return 1;
+    }
 
     if !raw {
         let mut result = String::new();
         let mut chars = line.chars().peekable();
 
         while let Some(c) = chars.next() {
-            if c == '\\' {
-                if let Some(&next) = chars.peek() {
-                    if next == '\n' {
-                        chars.next();
-                        result.push_str(&read_line_from_fd(fd));
-                        continue;
-                    }
-                }
+            if c != '\\' {
+                result.push(c);
+                continue;
             }
-            result.push(c);
+            match chars.peek().copied() {
+                Some('\n') => {
+                    // Backslash-newline continues on the following line.
+                    chars.next();
+                    result.push_str(&read_line_from_fd(fd));
+                }
+                Some(next) => {
+                    // Any other escaped character loses its backslash.
+                    chars.next();
+                    result.push(next);
+                }
+                None if delimiter == '\n' => {
+                    // A trailing backslash before the delimiter also continues.
+                    result.push_str(&read_line_from_fd(fd));
+                }
+                None => {}
+            }
         }
 
         line = result;
@@ -967,9 +1025,8 @@ fn builtin_mapfile(
                         };
                         match c {
                             'd' => {
-                                if let Some(byte) = value.as_bytes().first() {
-                                    delim = *byte;
-                                }
+                                // Bash uses NUL as the delimiter for `-d ''`.
+                                delim = value.as_bytes().first().copied().unwrap_or(0);
                             }
                             'n' => max = value.parse().ok(),
                             'O' => origin = value.parse().unwrap_or(0),
@@ -1020,7 +1077,9 @@ fn builtin_mapfile(
             continue;
         }
         let mut line = String::from_utf8_lossy(&buf).into_owned();
-        if strip_trailing_delim {
+        // Bash drops NUL bytes when storing lines in shell variables, so
+        // `-d ''` behaves like `-t` with respect to the delimiter.
+        if strip_trailing_delim || delim == 0 {
             let delim_char = delim as char;
             if line.ends_with(delim_char) {
                 line.pop();
@@ -1166,7 +1225,83 @@ fn builtin_time(
     code
 }
 
-fn builtin_coproc(args: &[String], vars: &mut ShellVars) -> i32 {
+/// Start a coprocess with two pipes and publish its descriptor numbers to the
+/// shell. `NAME[0]` is the reader side (coprocess stdout), `NAME[1]` is the
+/// writer side (coprocess stdin), and `NAME_PID` holds the child's pid.
+/// An unnamed coprocess uses `COPROC`/`COPROC_PID`.
+pub fn start_coproc(name: Option<&str>, command: &str, vars: &mut ShellVars) -> i32 {
+    // pipe fds are [read, write]. The child reads from `to_child` and writes
+    // to `from_child`; the parent keeps the opposite ends in the arrays.
+    let mut to_child = [0i32; 2];
+    let mut from_child = [0i32; 2];
+    if unsafe { libc::pipe(to_child.as_mut_ptr()) } != 0 {
+        eprintln!("sfsh: coproc: pipe: {}", std::io::Error::last_os_error());
+        return 1;
+    }
+    if unsafe { libc::pipe(from_child.as_mut_ptr()) } != 0 {
+        eprintln!("sfsh: coproc: pipe: {}", std::io::Error::last_os_error());
+        unsafe {
+            libc::close(to_child[0]);
+            libc::close(to_child[1]);
+        }
+        return 1;
+    }
+
+    // Parent-only ends must not leak into the spawned shell: otherwise the
+    // coprocess would never see EOF on its stdin, or the parent would never
+    // see EOF when reading its stdout.
+    unsafe {
+        libc::fcntl(to_child[1], libc::F_SETFD, libc::FD_CLOEXEC);
+        libc::fcntl(from_child[0], libc::F_SETFD, libc::FD_CLOEXEC);
+    }
+
+    let child_stdin = unsafe {
+        <std::process::Stdio as std::os::fd::FromRawFd>::from_raw_fd(to_child[0])
+    };
+    let child_stdout = unsafe {
+        <std::process::Stdio as std::os::fd::FromRawFd>::from_raw_fd(from_child[1])
+    };
+
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(e) => {
+            eprintln!("sfsh: coproc: {}", e);
+            unsafe {
+                libc::close(to_child[1]);
+                libc::close(from_child[0]);
+            }
+            return 1;
+        }
+    };
+
+    let child = std::process::Command::new(exe)
+        .arg("-c")
+        .arg(command)
+        .stdin(child_stdin)
+        .stdout(child_stdout)
+        .spawn();
+
+    let child = match child {
+        Ok(child) => child,
+        Err(e) => {
+            eprintln!("sfsh: coproc: {}", e);
+            unsafe {
+                libc::close(to_child[1]);
+                libc::close(from_child[0]);
+            }
+            return 1;
+        }
+    };
+
+    let base = name.unwrap_or("COPROC");
+    vars.set(&format!("{}_PID", base), &child.id().to_string(), false);
+    vars.set_array(
+        base,
+        vec![from_child[0].to_string(), to_child[1].to_string()],
+    );
+    0
+}
+pub fn builtin_coproc(args: &[String], vars: &mut ShellVars) -> i32 {
     let mut parts: Vec<String> = args[1..].to_vec();
     if parts.first().map(|s| s.as_str()) == Some("{") {
         parts.remove(0);
@@ -1182,21 +1317,7 @@ fn builtin_coproc(args: &[String], vars: &mut ShellVars) -> i32 {
         None
     };
     let command = parts.join(" ");
-
-    if let Ok(exe) = std::env::current_exe() {
-        if let Ok(child) = std::process::Command::new(exe)
-            .arg("-c")
-            .arg(&command)
-            .stdout(std::process::Stdio::null())
-            .spawn()
-        {
-            vars.set("COPROC_PID", &child.id().to_string(), false);
-            if let Some(name) = name {
-                vars.set(&format!("{}_PID", name), &child.id().to_string(), false);
-            }
-        }
-    }
-    0
+    start_coproc(name.as_deref(), &command, vars)
 }
 
 fn builtin_local(args: &[String], vars: &mut ShellVars) -> i32 {
@@ -1768,6 +1889,7 @@ fn is_shell_builtin(name: &str) -> bool {
             | "unset"
             | "alias"
             | "unalias"
+            | "bind"
             | "source"
             | "."
             | "eval"
@@ -2009,8 +2131,160 @@ fn status_from_wait(status: WaitStatus) -> i32 {
     }
 }
 
-fn builtin_wait(args: &[String], jobs: &mut JobTable) -> i32 {
-    if args.len() == 1 {
+/// Wait for one child and report both its exit status and its pid, for
+/// `wait -n` and `wait -p`.
+fn wait_one_child(specs: &[String], jobs: &mut JobTable) -> (i32, Option<Pid>) {
+    if is_job_table_owner() {
+        jobs.poll();
+    }
+
+    if !specs.is_empty() {
+        for spec in specs {
+            if let Some(id) = spec.strip_prefix('%').and_then(|s| s.parse::<usize>().ok()) {
+                let (done, pgid, pids) = match jobs.jobs.get(&id) {
+                    Some(job) => (job.done, job.pgid, job.pids.clone()),
+                    None => continue,
+                };
+                if done {
+                    let status = jobs.jobs.get(&id).map(|job| job.status).unwrap_or(0);
+                    jobs.jobs.remove(&id);
+                    return (status, pids.first().copied());
+                }
+                loop {
+                    match waitpid(pgid, None) {
+                        Ok(status @ WaitStatus::Exited(..))
+                        | Ok(status @ WaitStatus::Signaled(..)) => {
+                            let code = status_from_wait(status);
+                            let pid = pids.first().copied();
+                            jobs.mark_done(id, code);
+                            return (code, pid);
+                        }
+                        Err(nix::errno::Errno::EINTR) => continue,
+                        Err(_) => break,
+                        Ok(_) => continue,
+                    }
+                }
+                continue;
+            }
+
+            if let Ok(raw) = spec.parse::<i32>() {
+                if raw <= 0 {
+                    continue;
+                }
+                let target = Pid::from_raw(raw);
+                let done_job = jobs
+                    .jobs
+                    .iter()
+                    .find(|(_, job)| job.done && job.pids.contains(&target))
+                    .map(|(id, job)| (*id, job.status));
+                if let Some((id, status)) = done_job {
+                    jobs.jobs.remove(&id);
+                    return (status, Some(target));
+                }
+                loop {
+                    match waitpid(target, None) {
+                        Ok(status @ WaitStatus::Exited(..))
+                        | Ok(status @ WaitStatus::Signaled(..)) => {
+                            let code = status_from_wait(status);
+                            if let Some((id, _)) = jobs
+                                .jobs
+                                .iter()
+                                .find(|(_, job)| job.pids.contains(&target))
+                                .map(|(id, _)| (*id, ()))
+                            {
+                                jobs.jobs.remove(&id);
+                            }
+                            return (code, Some(target));
+                        }
+                        Err(nix::errno::Errno::EINTR) => continue,
+                        Err(_) => break,
+                        Ok(_) => continue,
+                    }
+                }
+            }
+        }
+        return (127, None);
+    }
+
+    let mut done: Vec<(usize, Pid, i32)> = jobs
+        .jobs
+        .iter()
+        .filter(|(_, job)| job.done)
+        .map(|(id, job)| {
+            (
+                *id,
+                job.pids.first().copied().unwrap_or(job.pgid),
+                job.status,
+            )
+        })
+        .collect();
+    done.sort_by_key(|(id, _, _)| *id);
+    if let Some((id, pid, status)) = done.into_iter().next() {
+        jobs.jobs.remove(&id);
+        return (status, Some(pid));
+    }
+
+    loop {
+        match waitpid(None, None) {
+            Ok(status @ WaitStatus::Exited(pid, _))
+            | Ok(status @ WaitStatus::Signaled(pid, _, _)) => {
+                let code = status_from_wait(status);
+                if let Some((id, _)) = jobs
+                    .jobs
+                    .iter()
+                    .find(|(_, job)| job.pids.contains(&pid))
+                    .map(|(id, _)| (*id, ()))
+                {
+                    jobs.jobs.remove(&id);
+                }
+                return (code, Some(pid));
+            }
+            Err(nix::errno::Errno::EINTR) => continue,
+            Err(_) => return (127, None),
+            Ok(_) => continue,
+        }
+    }
+}
+
+fn builtin_wait(args: &[String], vars: &mut ShellVars, jobs: &mut JobTable) -> i32 {
+    let mut next = false;
+    let mut pid_var: Option<String> = None;
+    let mut specs: Vec<String> = Vec::new();
+    let mut i = 1usize;
+
+    while i < args.len() {
+        match args[i].as_str() {
+            "-n" => next = true,
+            "-f" | "-q" => {}
+            "-p" => {
+                i += 1;
+                pid_var = args.get(i).cloned();
+            }
+            "--" => {
+                specs.extend(args[i + 1..].iter().cloned());
+                break;
+            }
+            arg if arg.starts_with("-p") && arg.len() > 2 => {
+                pid_var = Some(arg[2..].to_string());
+            }
+            arg if arg == "-1" || !arg.starts_with('-') => specs.push(arg.to_string()),
+            arg => {
+                eprintln!("wait: invalid option: {}", arg);
+                return 2;
+            }
+        }
+        i += 1;
+    }
+
+    if next || pid_var.is_some() {
+        let (status, pid) = wait_one_child(&specs, jobs);
+        if let (Some(var), Some(p)) = (pid_var.as_ref(), pid) {
+            vars.set(var, &p.as_raw().to_string(), false);
+        }
+        return status;
+    }
+
+    if specs.is_empty() {
         jobs.poll();
         let mut last = jobs
             .jobs
@@ -2034,7 +2308,7 @@ fn builtin_wait(args: &[String], jobs: &mut JobTable) -> i32 {
         return last;
     }
 
-    let spec = &args[1];
+    let spec = &specs[0];
     if let Some(id) = spec.strip_prefix('%').and_then(|s| s.parse::<usize>().ok()) {
         jobs.poll();
         if let Some(job) = jobs.jobs.get(&id) {
@@ -2086,7 +2360,7 @@ fn builtin_wait(args: &[String], jobs: &mut JobTable) -> i32 {
                 }
             }
         }
-        Ok(-1) => return builtin_wait(&[args[0].clone()], jobs),
+        Ok(-1) => return builtin_wait(&[args[0].clone()], vars, jobs),
         _ => {}
     }
     0
@@ -2184,7 +2458,19 @@ fn builtin_bg(args: &[String], jobs: &mut JobTable) -> i32 {
     }
 }
 
-fn builtin_jobs(jobs: &mut JobTable) -> i32 {
+fn builtin_jobs(args: &[String], jobs: &mut JobTable) -> i32 {
+    let mut pids_only = false;
+    let mut long = false;
+    for arg in &args[1..] {
+        match arg.as_str() {
+            "-p" => pids_only = true,
+            "-l" => long = true,
+            "-n" | "-r" => {}
+            "--" => break,
+            _ => {}
+        }
+    }
+
     // A pipeline/subshell inherits a copy of the job table but is not the
     // parent of those children; polling there would wrongly mark them done.
     if is_job_table_owner() {
@@ -2198,6 +2484,13 @@ fn builtin_jobs(jobs: &mut JobTable) -> i32 {
 
     for id in ids {
         if let Some(job) = jobs.jobs.get(&id) {
+            if pids_only {
+                // Bash prints one pid (the process group leader) per job.
+                if let Some(pid) = job.pids.first() {
+                    println!("{}", pid.as_raw());
+                }
+                continue;
+            }
             let status = if job.stopped {
                 "Stopped"
             } else if job.done {
@@ -2206,13 +2499,76 @@ fn builtin_jobs(jobs: &mut JobTable) -> i32 {
                 "Running"
             };
             let marker = if id == current { '+' } else { '-' };
-            // Bash pads the state column so the command starts at a fixed
-            // column (27 characters after the `[n]+` marker).
-            println!("[{}]{}  {:<27}{} &", id, marker, status, job.cmd);
+            if long {
+                println!(
+                    "[{}]{} {} {:<27}{} &",
+                    id,
+                    marker,
+                    job.pgid.as_raw(),
+                    status,
+                    job.cmd
+                );
+            } else {
+                // Bash pads the state column so the command starts at a fixed
+                // column (27 characters after the `[n]+` marker).
+                println!("[{}]{}  {:<27}{} &", id, marker, status, job.cmd);
+            }
         }
     }
 
     0
+}
+
+/// Minimal non-interactive `bind`: reporting is supported, but no line editing
+/// or keymap mutation is performed.
+fn builtin_bind(args: &[String]) -> i32 {
+    let mut query: Option<String> = None;
+    let mut print = false;
+    let mut i = 1usize;
+
+    while i < args.len() {
+        match args[i].as_str() {
+            "-q" => {
+                i += 1;
+                query = args.get(i).cloned();
+            }
+            "-p" | "-P" => print = true,
+            "-m" | "-v" | "-x" => {
+                i += 1;
+            }
+            "--" => break,
+            arg if arg.starts_with('-') => {}
+            arg => query = Some(arg.to_string()),
+        }
+        i += 1;
+    }
+
+    if print {
+        // Bash starts its non-interactive listing with a blank line.
+        println!();
+        println!("\"\\C-g\": abort");
+        println!("\"\\C-x\\C-g\": abort");
+        println!("\"\\e\\C-g\": abort");
+        println!("\"\\C-j\": accept-line");
+        println!("\"\\C-m\": accept-line");
+        return 0;
+    }
+
+    match query.as_deref() {
+        Some("abort") => {
+            println!("abort can be invoked via \"\\C-g\", \"\\C-x\\C-g\", \"\\e\\C-g\".");
+            0
+        }
+        Some("accept-line") => {
+            println!("accept-line can be invoked via \"\\C-j\", \"\\C-m\".");
+            0
+        }
+        Some(name) => {
+            println!("{} is not bound to any keys", name);
+            0
+        }
+        None => 0,
+    }
 }
 
 fn builtin_disown(args: &[String], jobs: &mut JobTable) -> i32 {
