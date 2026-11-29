@@ -75,6 +75,8 @@ enum Command {
     Clear,
     Number,
     Quit(usize),
+    /// `Q[status]`: quit without printing the current pattern space.
+    QuitQuiet(usize),
     Next,
     NextLine,
     Hold(bool),
@@ -515,6 +517,107 @@ fn apply_case(s: &str, transform: &mut Option<char>) -> String {
     }
 }
 
+/// Rewrite a pattern so ASCII letters match either case. The regex engine has
+/// no case-insensitive mode; a bracket expression per letter keeps all match
+/// offsets relative to the original (uncased) pattern space.
+fn case_insensitive_pattern(pat: &str) -> String {
+    fn push_variants(out: &mut String, c: char) {
+        if c.is_ascii_alphabetic() {
+            out.push(c.to_ascii_lowercase());
+            out.push(c.to_ascii_uppercase());
+        } else {
+            out.push(c);
+        }
+    }
+
+    let chars: Vec<char> = pat.chars().collect();
+    let mut out = String::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        match chars[i] {
+            '\\' if i + 1 < chars.len() => {
+                let next = chars[i + 1];
+                if next.is_ascii_alphabetic() && !"dDwWsSbBntrfv".contains(next) {
+                    out.push('[');
+                    push_variants(&mut out, next);
+                    out.push(']');
+                } else {
+                    out.push('\\');
+                    out.push(next);
+                }
+                i += 2;
+            }
+            '[' => {
+                out.push('[');
+                i += 1;
+                if chars.get(i) == Some(&'^') {
+                    out.push('^');
+                    i += 1;
+                }
+                if chars.get(i) == Some(&']') {
+                    out.push(']');
+                    i += 1;
+                }
+                while i < chars.len() && chars[i] != ']' {
+                    // POSIX classes such as [[:alpha:]] are already caseless.
+                    if chars[i] == '[' && chars.get(i + 1) == Some(&':') {
+                        let rest: String = chars[i..].iter().collect();
+                        if let Some(end) = rest.find(":]") {
+                            let len = rest[..end + 2].chars().count();
+                            for &c in &chars[i..i + len] {
+                                out.push(c);
+                            }
+                            i += len;
+                            continue;
+                        }
+                    }
+                    if chars[i] == '\\' && i + 1 < chars.len() {
+                        out.push(chars[i]);
+                        out.push(chars[i + 1]);
+                        i += 2;
+                        continue;
+                    }
+                    let start = chars[i];
+                    if chars.get(i + 1) == Some(&'-')
+                        && chars.get(i + 2).is_some_and(|c| *c != ']')
+                    {
+                        let end = chars[i + 2];
+                        out.push(start);
+                        out.push('-');
+                        out.push(end);
+                        if start.is_ascii_alphabetic() && end.is_ascii_alphabetic() {
+                            let lo = start.to_ascii_lowercase().min(end.to_ascii_lowercase());
+                            let hi = start.to_ascii_uppercase().max(end.to_ascii_uppercase());
+                            out.push(lo);
+                            out.push('-');
+                            out.push(hi);
+                        }
+                        i += 3;
+                    } else {
+                        push_variants(&mut out, start);
+                        i += 1;
+                    }
+                }
+                if i < chars.len() {
+                    out.push(']');
+                    i += 1;
+                }
+            }
+            c if c.is_ascii_alphabetic() => {
+                out.push('[');
+                push_variants(&mut out, c);
+                out.push(']');
+                i += 1;
+            }
+            c => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
 fn parse_instruction(raw: &str, mode: Mode) -> Result<Instruction, String> {
     let mut s = raw.trim();
     let mut negated = false;
@@ -618,10 +721,10 @@ fn parse_instruction(raw: &str, mode: Mode) -> Result<Instruction, String> {
             };
             let repl = &after[..rep_end];
             let flags = &after[rep_end + 1..];
-            let re = Regex::new(pat, mode).map_err(|e| format!("invalid regex: {e}"))?;
             let mut global = false;
             let mut print = false;
             let mut exec = false;
+            let mut ignore_case = false;
             let mut nth = 0usize;
             let mut fchars = flags.chars();
             while let Some(f) = fchars.next() {
@@ -629,11 +732,13 @@ fn parse_instruction(raw: &str, mode: Mode) -> Result<Instruction, String> {
                     'g' => global = true,
                     'p' => print = true,
                     'e' => exec = true,
-                    'i' | 'I' => {} // handled by mode at compile time in practice
+                    'i' | 'I' => ignore_case = true,
                     '1'..='9' => nth = f as usize - '0' as usize,
                     _ => {}
                 }
             }
+            let pattern = if ignore_case { case_insensitive_pattern(pat) } else { pat.to_string() };
+            let re = Regex::new(&pattern, mode).map_err(|e| format!("invalid regex: {e}"))?;
             Command::Substitute {
                 re,
                 repl: repl.to_string(),
@@ -676,6 +781,10 @@ fn parse_instruction(raw: &str, mode: Mode) -> Result<Instruction, String> {
         b'q' => {
             let code = rest.trim().parse().unwrap_or(0);
             Command::Quit(code)
+        }
+        b'Q' => {
+            let code = rest.trim().parse().unwrap_or(0);
+            Command::QuitQuiet(code)
         }
         b'n' => Command::Next,
         b'N' => Command::NextLine,
@@ -1091,6 +1200,12 @@ fn run_script(
                     if !quiet && state.auto_print {
                         write_line(out, &state.pattern, delim)?;
                     }
+                    flush_cycle_end(out, state, delim)?;
+                    state.auto_print = false;
+                    state.quit = true;
+                }
+                Command::QuitQuiet(code) => {
+                    state.exit_code = code;
                     flush_cycle_end(out, state, delim)?;
                     state.auto_print = false;
                     state.quit = true;
