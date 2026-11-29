@@ -878,23 +878,6 @@ fn read_byte_from_fd(fd: i32, byte: &mut [u8; 1]) -> std::io::Result<usize> {
     }
 }
 
-fn read_line_from_fd(fd: i32) -> String {
-    let mut out = String::new();
-    let mut byte = [0u8; 1];
-    loop {
-        match read_byte_from_fd(fd, &mut byte) {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {
-                out.push(byte[0] as char);
-                if byte[0] == b'\n' {
-                    break;
-                }
-            }
-        }
-    }
-    out
-}
-
 /// Read one byte, honouring `read -t`'s deadline. A pipe with no data
 /// available before the deadline is reported as EOF (status 1).
 fn read_byte_with_timeout(
@@ -930,19 +913,87 @@ fn read_byte_with_timeout(
     read_byte_from_fd(fd, byte)
 }
 
+/// Bash treats only space, tab and newline as IFS whitespace. Other IFS
+/// characters are strong delimiters and can produce empty fields.
+fn is_ifs_whitespace(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n')
+}
+
+fn is_read_identifier(name: &str) -> bool {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Split a `read` line the way bash splits on IFS. The bool in each input
+/// entry says the character was quoted by a backslash, so it cannot act as a
+/// delimiter. Returned spans are half-open character indices; callers keep
+/// them so the last variable can receive the unparsed remainder verbatim.
+fn split_read_fields(chars: &[(char, bool)], ifs: &str) -> Vec<(usize, usize)> {
+    if ifs.is_empty() {
+        return vec![(0, chars.len())];
+    }
+    let mut fields = Vec::new();
+    let mut start: Option<usize> = None;
+    let mut pending_ws: Option<usize> = None;
+    let mut after_strong = false;
+    let mut seen_content = false;
+    for (i, &(c, quoted)) in chars.iter().enumerate() {
+        let delimiter = !quoted && ifs.contains(c);
+        if delimiter && is_ifs_whitespace(c) {
+            if let Some(s) = start.take() {
+                fields.push((s, i));
+            }
+            if pending_ws.is_none() {
+                pending_ws = Some(i);
+            }
+        } else if delimiter {
+            if let Some(s) = start.take() {
+                fields.push((s, i));
+            }
+            pending_ws = None;
+            if !seen_content || after_strong {
+                fields.push((i, i));
+            }
+            after_strong = true;
+        } else {
+            pending_ws = None;
+            if start.is_none() {
+                start = Some(i);
+            }
+            seen_content = true;
+            after_strong = false;
+        }
+    }
+    if let Some(s) = start {
+        fields.push((s, chars.len()));
+    }
+    fields
+}
+
+fn read_span_string(chars: &[(char, bool)], span: (usize, usize)) -> String {
+    chars[span.0..span.1].iter().map(|&(c, _)| c).collect()
+}
+
 fn builtin_read(args: &[String], vars: &mut ShellVars) -> i32 {
+    const USAGE: &str = "read: usage: read [-Eers] [-a array] [-d delim] [-i text] [-n nchars] [-N nchars] [-p prompt] [-t timeout] [-u fd] [name ...]";
+
     let mut names: Vec<String> = Vec::new();
     let mut raw = false;
     let mut prompt: Option<String> = None;
     let mut n_chars: Option<usize> = None;
     let mut exact_chars = false;
-    let mut delimiter: char = '\n';
+    let mut delimiter = '\n';
     let mut array_name: Option<String> = None;
     let mut fd: i32 = 0;
     let mut timeout: Option<std::time::Instant> = None;
-    let mut i = 1;
+    let mut timeout_zero = false;
+    let mut i = 1usize;
 
-    while i < args.len() {
+    'options: while i < args.len() {
         let arg = &args[i];
         if arg == "--" {
             names.extend(args[i + 1..].iter().cloned());
@@ -956,181 +1007,202 @@ fn builtin_read(args: &[String], vars: &mut ShellVars) -> i32 {
 
         // Options may be clustered: -ra, -n5, -d:, -u3, -t1, -rs, ...
         let body = &arg[1..];
-        let mut chars = body.char_indices().peekable();
-        let mut unknown = false;
-        while let Some((offset, c)) = chars.next() {
-            let rest = &body[offset + c.len_utf8()..];
-            let mut value = || -> String {
-                if !rest.is_empty() {
-                    rest.to_string()
-                } else {
-                    i += 1;
-                    args.get(i).cloned().unwrap_or_default()
-                }
-            };
+        let mut pos = 0usize;
+        while pos < body.len() {
+            let c = body[pos..].chars().next().unwrap();
+            let width = c.len_utf8();
             match c {
-                // -s only suppresses terminal echo; stdin is never a tty here.
-                's' => {}
                 'r' => raw = true,
-                'a' => array_name = Some(value()),
-                'p' => prompt = Some(value()),
-                'n' => n_chars = value().parse().ok(),
-                'N' => {
-                    n_chars = value().parse().ok();
-                    exact_chars = true;
-                }
-                'd' => {
-                    let v = value();
-                    delimiter = v.chars().next().unwrap_or('\0');
-                }
-                'u' => fd = value().parse().unwrap_or(0),
-                't' => {
-                    let seconds: f64 = value().parse().unwrap_or(0.0);
-                    timeout = Some(std::time::Instant::now() + std::time::Duration::from_secs_f64(seconds.max(0.0)));
+                // Readline-related flags have no effect on non-terminal input.
+                'e' | 'E' | 's' => {}
+                'a' | 'i' | 'p' | 'n' | 'N' | 'd' | 'u' | 't' => {
+                    let rest = &body[pos + width..];
+                    let value = if rest.is_empty() {
+                        i += 1;
+                        args.get(i).cloned().unwrap_or_default()
+                    } else {
+                        rest.to_string()
+                    };
+                    match c {
+                        'a' => array_name = Some(value),
+                        'i' => {}
+                        'p' => prompt = Some(value),
+                        'n' | 'N' => {
+                            exact_chars = c == 'N';
+                            match value.parse::<usize>() {
+                                Ok(n) => n_chars = Some(n),
+                                Err(_) => {
+                                    eprintln!("read: {}: invalid number", value);
+                                    return 1;
+                                }
+                            }
+                        }
+                        'd' => delimiter = value.chars().next().unwrap_or('\0'),
+                        'u' => {
+                            match value.parse::<u32>() {
+                                Ok(n) if n <= i32::MAX as u32 => fd = n as i32,
+                                _ => {
+                                    eprintln!("read: {}: invalid file descriptor specification", value);
+                                    return 1;
+                                }
+                            }
+                            if unsafe { libc::fcntl(fd, libc::F_GETFD) } < 0 {
+                                let err = std::io::Error::last_os_error().to_string();
+                                let reason = err.split(" (os error").next().unwrap_or(&err);
+                                eprintln!("read: {}: invalid file descriptor: {}", fd, reason);
+                                return 1;
+                            }
+                        }
+                        't' => match value.parse::<f64>() {
+                            Ok(seconds) if seconds.is_finite() && seconds >= 0.0 => {
+                                if seconds == 0.0 {
+                                    timeout_zero = true;
+                                } else {
+                                    let duration = std::time::Duration::from_secs_f64(seconds);
+                                    timeout = std::time::Instant::now().checked_add(duration);
+                                }
+                            }
+                            _ => {
+                                eprintln!("read: {}: invalid timeout specification", value);
+                                return 1;
+                            }
+                        },
+                        _ => unreachable!(),
+                    }
+                    i += 1;
+                    continue 'options;
                 }
                 _ => {
-                    unknown = true;
-                    break;
+                    eprintln!("read: -{}: invalid option", c);
+                    eprintln!("{}", USAGE);
+                    return 2;
                 }
             }
-            if c != 's' && c != 'r' {
-                break;
-            }
-        }
-        if unknown {
-            names.push(arg.clone());
+            pos += width;
         }
         i += 1;
-    }
-
-    if let Some(p) = &prompt {
-        eprint!("{}", p);
-        let _ = std::io::Write::flush(&mut std::io::stderr());
     }
 
     if names.is_empty() {
         names.push("REPLY".to_string());
     }
+    for name in names.iter().chain(array_name.iter()) {
+        if !is_read_identifier(name) {
+            eprintln!("read: `{}': not a valid identifier", name);
+            return 1;
+        }
+    }
 
-    let mut line = String::new();
+    if let Some(p) = &prompt {
+        if unsafe { libc::isatty(fd) } != 0 {
+            eprint!("{}", p);
+            let _ = std::io::Write::flush(&mut std::io::stderr());
+        }
+    }
+
+    // Each entry is (character, quoted-by-backslash). Resolving escapes while
+    // scanning keeps escaped delimiters and IFS bytes from separating fields.
+    let mut chars: Vec<(char, bool)> = Vec::new();
     let mut byte = [0u8; 1];
     let mut count = 0usize;
     let mut delim_found = false;
     let mut read_err = false;
-    loop {
-        if exact_chars {
-            if let Some(max) = n_chars {
-                if count >= max {
-                    break;
-                }
+    if !timeout_zero {
+        loop {
+            if exact_chars && n_chars.is_some_and(|max| count >= max) {
+                break;
             }
-        }
-        match read_byte_with_timeout(fd, &mut byte, timeout) {
-            Ok(0) => break,
-            Ok(_) => {
-                let ch = byte[0] as char;
-                if !exact_chars && ch == delimiter {
-                    delim_found = true;
-                    break;
-                }
-                line.push(ch);
-                count += 1;
-                if !exact_chars {
-                    if let Some(max) = n_chars {
-                        if count >= max {
-                            break;
+            match read_byte_with_timeout(fd, &mut byte, timeout) {
+                Ok(0) => break,
+                Ok(_) => {
+                    let b = byte[0];
+                    if !exact_chars && (b as char) == delimiter {
+                        delim_found = true;
+                        break;
+                    }
+                    if !raw && b == b'\\' {
+                        match read_byte_with_timeout(fd, &mut byte, timeout) {
+                            Ok(0) => break,
+                            Ok(_) => {
+                                if byte[0] == b'\n' {
+                                    // Backslash-newline continues on the next line.
+                                    continue;
+                                }
+                                chars.push((byte[0] as char, true));
+                                count += 1;
+                            }
+                            Err(_) => {
+                                read_err = true;
+                                break;
+                            }
                         }
+                    } else {
+                        // With -r the backslash is retained and does not quote
+                        // the following character for delimiters or IFS.
+                        chars.push((b as char, false));
+                        count += 1;
                     }
                 }
-            }
-            Err(_) => {
-                read_err = true;
-                break;
+                Err(_) => {
+                    read_err = true;
+                    break;
+                }
             }
         }
     }
-    let limit_reached = n_chars.is_some_and(|m| count >= m);
-    let status = if read_err {
+    let limit_reached = n_chars.is_some_and(|max| count >= max);
+    let status = if timeout_zero {
+        0
+    } else if read_err {
         1
     } else if delim_found || limit_reached {
         0
     } else {
         1
     };
-
-    if !raw {
-        let mut result = String::new();
-        let mut chars = line.chars().peekable();
-
-        while let Some(c) = chars.next() {
-            if c != '\\' {
-                result.push(c);
-                continue;
-            }
-            match chars.peek().copied() {
-                Some('\n') => {
-                    // Backslash-newline continues on the following line.
-                    chars.next();
-                    result.push_str(&read_line_from_fd(fd));
-                }
-                Some(next) => {
-                    // Any other escaped character loses its backslash.
-                    chars.next();
-                    result.push(next);
-                }
-                None if delimiter == '\n' => {
-                    // A trailing backslash before the delimiter also continues.
-                    result.push_str(&read_line_from_fd(fd));
-                }
-                None => {}
-            }
-        }
-
-        line = result;
-    }
-
     if let Some(n) = n_chars {
-        line = line.chars().take(n).collect();
+        chars.truncate(n);
     }
 
     let ifs = vars.get("IFS").unwrap_or_else(|| " \t\n".to_string());
+    // -N reads a fixed number of bytes and does not split into fields.
+    let fields = if exact_chars {
+        vec![(0, chars.len())]
+    } else {
+        split_read_fields(&chars, &ifs)
+    };
 
     if let Some(ref arr) = array_name {
-        let fields: Vec<String> = if ifs.is_empty() {
-            vec![line.clone()]
-        } else {
-            line.split(|c: char| ifs.contains(c))
-                .filter(|s| !s.is_empty())
-                .map(|s| s.to_string())
-                .collect()
-        };
-        vars.set_array(arr, fields);
+        let values = fields
+            .iter()
+            .map(|&span| read_span_string(&chars, span))
+            .collect();
+        vars.set_array(arr, values);
     }
 
-    if names.len() == 1 {
-        vars.set(&names[0], &line, false);
-    } else {
-        let fields: Vec<&str> = if ifs.is_empty() {
-            vec![line.as_str()]
-        } else {
-            line.split(|c: char| ifs.contains(c))
-                .filter(|s| !s.is_empty())
-                .collect()
-        };
-
-        for (i, name) in names.iter().enumerate() {
-            if i < names.len() - 1 {
-                let val = fields.get(i).copied().unwrap_or("");
-                vars.set(name, val, false);
-            } else {
-                let val = if i < fields.len() {
-                    fields[i..].join(" ")
-                } else {
-                    String::new()
-                };
-                vars.set(name, &val, false);
+    for (index, name) in names.iter().enumerate() {
+        let value = if index + 1 < names.len() {
+            fields
+                .get(index)
+                .map(|&span| read_span_string(&chars, span))
+                .unwrap_or_default()
+        } else if let Some(&(start, _)) = fields.get(index) {
+            let mut end = chars.len();
+            if !exact_chars {
+                while end > start {
+                    let (c, quoted) = chars[end - 1];
+                    if !quoted && ifs.contains(c) && is_ifs_whitespace(c) {
+                        end -= 1;
+                    } else {
+                        break;
+                    }
+                }
             }
-        }
+            read_span_string(&chars, (start, end))
+        } else {
+            String::new()
+        };
+        vars.set(name, &value, false);
     }
 
     status

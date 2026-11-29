@@ -724,7 +724,7 @@ impl Parser {
             }
             Token::Op(ref s) if s == "<<<" => {
                 self.next();
-                Some(Redirect::HereString(self.expect_word_obj()))
+                Some(Redirect::HereString(fd, self.expect_word_obj()))
             }
             Token::Op(ref s) if s == "<&" => {
                 self.next();

@@ -62,7 +62,7 @@ pub enum Redirect {
     ReadWrite(Option<u32>, Word),
     OutErr(Word),
     OutErrAppend(Word),
-    HereString(Word),
+    HereString(Option<u32>, Word),
 }
 
 #[derive(Debug, Clone)]
