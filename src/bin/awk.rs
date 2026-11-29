@@ -57,6 +57,39 @@ fn format_time(fmt: &str, secs: i64) -> String {
     }
 }
 
+/// Convert an awk numeric value to the unsigned integer used by gawk's
+/// bitwise functions. Negative values are treated as zero (gawk rejects
+/// them); values too large for u64 saturate.
+fn awk_to_uint(v: &Val) -> u64 {
+    let n = v.num();
+    if !n.is_finite() || n <= 0.0 {
+        0
+    } else if n >= u64::MAX as f64 {
+        u64::MAX
+    } else {
+        n.trunc() as u64
+    }
+}
+
+/// gawk represents bitwise results as doubles. Its complement of a small
+/// non-negative integer is the complement in `53 + trailing zeros of (n+1)`
+/// bits; values that do not fit in u64 fall back to the 64-bit complement.
+fn gnu_compl(n: u64) -> f64 {
+    const DOUBLE_MANTISSA: u128 = 1u128 << 53;
+    if n >= DOUBLE_MANTISSA as u64 {
+        return (DOUBLE_MANTISSA - 1) as f64;
+    }
+    let m = n as u128 + 1;
+    let zeros = m.trailing_zeros();
+    let odd = m >> zeros;
+    let value = (1u128 << zeros) * (DOUBLE_MANTISSA - odd);
+    if value <= u64::MAX as u128 {
+        value as f64
+    } else {
+        (!n) as f64
+    }
+}
+
 fn parse_mktime(s: &str) -> i64 {
     let fields: Vec<&str> = s.split_whitespace().collect();
     if fields.len() < 6 {
@@ -199,7 +232,9 @@ fn format_num_fmt(n: f64, fmt: &str) -> String {
         return if n > 0.0 { "inf" } else { "-inf" }.to_string();
     }
     let n = if n == 0.0 { 0.0 } else { n };
-    if n == n.trunc() && n.abs() < 1e15 {
+    // GNU awk prints integral doubles in full, regardless of their magnitude
+    // (e.g. compl(0) is printed as 9007199254740991, not 9.0072e+15).
+    if n == n.trunc() {
         return format!("{:.0}", n);
     }
     format_with_g_fmt(n, fmt)
@@ -1687,7 +1722,9 @@ impl Interp {
                     Some(Expr::Regex(r)) => r.clone(),
                     _ => vals.get(2).map(|v| v.text()).unwrap_or_else(|| self.get("FS").text()),
                 };
-                let parts = split_text(&s, &sep);
+                // GNU awk returns zero fields (and clears the array) for an
+                // empty input string.
+                let parts = if s.is_empty() { Vec::new() } else { split_text(&s, &sep) };
                 let arr = match args.get(1) {
                     Some(Expr::Var(n)) => n.clone(),
                     Some(e) => self.eval(e)?.text(),
@@ -1834,6 +1871,20 @@ impl Interp {
                 vals.first().map(|v| v.num()).unwrap_or(0.0)
                     .atan2(vals.get(1).map(|v| v.num()).unwrap_or(1.0)),
             ),
+            "or" => Val::Num(vals.iter().fold(0u64, |acc, v| acc | awk_to_uint(v)) as f64),
+            "and" => Val::Num(vals.iter().fold(u64::MAX, |acc, v| acc & awk_to_uint(v)) as f64),
+            "xor" => Val::Num(vals.iter().fold(0u64, |acc, v| acc ^ awk_to_uint(v)) as f64),
+            "compl" => Val::Num(gnu_compl(vals.first().map(awk_to_uint).unwrap_or(0))),
+            "lshift" => {
+                let value = vals.first().map(awk_to_uint).unwrap_or(0);
+                let count = (vals.get(1).map(awk_to_uint).unwrap_or(0) % 64) as u32;
+                Val::Num(value.checked_shl(count).unwrap_or(0) as f64)
+            }
+            "rshift" => {
+                let value = vals.first().map(awk_to_uint).unwrap_or(0);
+                let count = (vals.get(1).map(awk_to_uint).unwrap_or(0) % 64) as u32;
+                Val::Num((value >> count) as f64)
+            }
             "rand" => {
                 self.rng = self.rng.wrapping_mul(6364136223846793005).wrapping_add(1);
                 Val::Num((self.rng >> 33) as f64 / (1u64 << 31) as f64)
