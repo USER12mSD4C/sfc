@@ -303,6 +303,7 @@ fn prefix_names(prefix: &str, vars: &ShellVars) -> String {
         .vars
         .keys()
         .chain(vars.exported.keys())
+        .chain(vars.exported_unset.iter())
         .map(|s| s.as_str())
         .chain(special.iter().copied())
         .filter(|k| k.starts_with(prefix))
@@ -462,8 +463,17 @@ fn at_a_repr(name: &str, vars: &mut ShellVars) -> String {
         let attrs = attribute_flags(&target, vars, Some('A'));
         format!("declare -{} {}", attrs, target)
     } else {
-        let value = vars.get(&target).unwrap_or_default();
-        scalar_assignment_repr(&target, &value, vars)
+        match vars.get(&target) {
+            Some(value) => scalar_assignment_repr(&target, &value, vars),
+            None => {
+                let attrs = attribute_flags(&target, vars, None);
+                if attrs.is_empty() {
+                    String::new()
+                } else {
+                    format!("declare -{} {}", attrs, target)
+                }
+            }
+        }
     }
 }
 
@@ -1675,6 +1685,12 @@ fn expand_part(
                 vars.bad_subst_error = true;
                 return;
             }
+            if let Some(ParamOp::BadTransform(expr)) = op {
+                let line = vars.get("LINENO").unwrap_or_else(|| "1".to_string());
+                eprintln!("sfsh: line {}: {}: bad substitution", line, expr);
+                vars.nounset_error = true;
+                return;
+            }
             if let Some(ParamOp::IndirectOp(inner)) = op {
                 expand_indirect_op(name, inner, vars, aliases, funcs, out);
                 return;
@@ -1851,7 +1867,9 @@ fn expand_part(
 
                 if let Some(o) = op {
                     match o {
-                        ParamOp::IndirectOp(_) | ParamOp::BadSubstitution(_) => {}
+                        ParamOp::IndirectOp(_)
+                        | ParamOp::BadSubstitution(_)
+                        | ParamOp::BadTransform(_) => {}
                         ParamOp::Def(def, col) => {
                             if val.is_empty() {
                                 let _ = col;
@@ -2063,7 +2081,9 @@ fn expand_part(
 
             if let Some(ref o) = op {
                 match o {
-                    ParamOp::IndirectOp(_) | ParamOp::BadSubstitution(_) => {}
+                    ParamOp::IndirectOp(_)
+                    | ParamOp::BadSubstitution(_)
+                    | ParamOp::BadTransform(_) => {}
                     ParamOp::Def(def, col) => {
                         let col = *col;
                         if (col && val.is_empty()) || (!col && unset) {
@@ -3785,6 +3805,7 @@ fn integer_append_value(expr: &str, vars: &mut ShellVars) -> Option<String> {
         .vars
         .keys()
         .chain(vars.exported.keys())
+        .chain(vars.exported_unset.iter())
         .cloned()
         .collect();
     for name in names {

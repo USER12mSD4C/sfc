@@ -85,6 +85,9 @@ fn system_hostname() -> &'static str {
 pub struct ShellVars {
     pub vars: HashMap<String, String>,
     pub exported: HashMap<String, String>,
+    /// Names marked for export but still unset (`export NAME`,
+    /// `declare -x NAME`). They must not appear as empty-valued variables.
+    pub exported_unset: HashSet<String>,
     pub arrays: HashMap<String, Vec<String>>,
     pub assoc: HashMap<String, HashMap<String, String>>,
     pub positional: Vec<String>,
@@ -199,6 +202,7 @@ impl ShellVars {
         Self {
             vars: initial_vars,
             exported,
+            exported_unset: HashSet::new(),
             arrays: HashMap::new(),
             assoc: HashMap::new(),
             positional: Vec::new(),
@@ -482,6 +486,10 @@ impl ShellVars {
             }
         }
 
+        let was_exported =
+            self.exported.contains_key(name) || self.exported_unset.contains(name);
+        self.exported_unset.remove(name);
+
         if export {
             self.vars.remove(name);
             self.exported.insert(name.to_string(), val.to_string());
@@ -499,7 +507,7 @@ impl ShellVars {
                 }
             }
 
-            if self.exported.contains_key(name) {
+            if was_exported {
                 self.exported.insert(name.to_string(), val.to_string());
                 env::set_var(name, val);
             } else {
@@ -543,6 +551,7 @@ impl ShellVars {
 
         self.vars.remove(name);
         self.exported.remove(name);
+        self.exported_unset.remove(name);
         self.arrays.remove(name);
         self.assoc.remove(name);
         self.namerefs.remove(name);
@@ -552,17 +561,25 @@ impl ShellVars {
 
     pub fn export(&mut self, name: &str) {
         if let Some(v) = self.vars.remove(name) {
+            self.exported_unset.remove(name);
             self.exported.insert(name.to_string(), v.clone());
             env::set_var(name, &v);
         } else if !self.exported.contains_key(name) {
-            self.exported.insert(name.to_string(), String::new());
-            env::set_var(name, "");
+            // Marked for export but still unset: bash does not put an empty
+            // value into the child environment until a value is assigned.
+            self.exported_unset.insert(name.to_string());
+            env::remove_var(name);
         }
     }
 
     /// Remove the export attribute while keeping the value as a normal shell
     /// variable (`declare +x NAME` / `export -n NAME`).
     pub fn unexport(&mut self, name: &str) {
+        if self.exported_unset.remove(name) {
+            env::remove_var(name);
+            self.remove_attr(name, 'x');
+            return;
+        }
         if let Some(v) = self.exported.remove(name) {
             self.vars.entry(name.to_string()).or_insert(v);
         }
@@ -738,7 +755,9 @@ impl ShellVars {
     }
 
     pub fn is_exported(&self, name: &str) -> bool {
-        self.exported.contains_key(name) || self.has_effective_attr(name, 'x')
+        self.exported.contains_key(name)
+            || self.exported_unset.contains(name)
+            || self.has_effective_attr(name, 'x')
     }
 
     pub fn array_is_set(&self, name: &str) -> bool {

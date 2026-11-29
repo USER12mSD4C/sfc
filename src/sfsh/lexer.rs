@@ -1300,7 +1300,14 @@ fn parse_param_expansion(inner: &str) -> (String, Option<ParamOp>) {
                 (true, false) => Some(ParamOp::LowerAllPat(parse_param_pattern(tail))),
             }
         }
-        '@' => Some(ParamOp::Transform(rest.chars().next().unwrap_or('Q'))),
+        '@' => {
+            let kind = rest.chars().next().unwrap_or('\0');
+            if matches!(kind, 'Q' | 'K' | 'A' | 'a' | 'E' | 'P' | 'U' | 'u' | 'L' | 'k') {
+                Some(ParamOp::Transform(kind))
+            } else {
+                Some(ParamOp::BadTransform(format!("${{{}}}", inner)))
+            }
+        }
         _ => None,
     };
 
