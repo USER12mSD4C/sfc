@@ -11,6 +11,7 @@ const VERSION: &str = "sort (sfc coreutils) 1.6.0";
 const HELP: &str = "Usage: sort [OPTION]... [FILE]...\n\
 Write sorted concatenation of all FILE(s) to standard output.\n\
 \n\
+  -d, --dictionary-order   consider only blanks and alphanumeric characters\n\
   -n, --numeric-sort       compare according to string numerical value\n\
   -g, --general-numeric-sort  compare according to general numerical value\n\
   -h, --human-numeric-sort  compare human readable numbers (e.g., 2K 1G)\n\
@@ -27,6 +28,7 @@ Write sorted concatenation of all FILE(s) to standard output.\n\
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Default,
+    Dictionary,
     Numeric,
     GeneralNumeric,
     Human,
@@ -41,6 +43,7 @@ struct KeySpec {
     end_field: Option<usize>,
     end_char: Option<usize>, // None means end of field
     numeric: bool,
+    dictionary: bool,
     general: bool,
     month: bool,
     reverse: bool,
@@ -68,6 +71,7 @@ struct Options {
 fn parse_key(s: &str) -> Result<KeySpec, String> {
     // KEYDEF: F[.C][OPTS][,F[.C][OPTS]] where OPTS includes n,r,b
     let mut numeric = false;
+    let mut dictionary = false;
     let mut general = false;
     let mut month = false;
     let mut reverse = false;
@@ -94,11 +98,12 @@ fn parse_key(s: &str) -> Result<KeySpec, String> {
         for c in chars {
             match c {
                 'n' => *numeric = true,
+                'd' => dictionary = true,
                 'r' => *reverse = true,
                 'b' => ignore_blanks = true,
                 'g' => *general = true,
                 'M' => *month = true,
-                'f' | 'd' | 'h' | 'i' | 'V' => { /* ignore unsupported flags */ }
+                'f' | 'h' | 'i' | 'V' => { /* ignore unsupported flags */ }
                 _ => { /* ignore unknown for leniency */ }
             }
         }
@@ -114,7 +119,7 @@ fn parse_key(s: &str) -> Result<KeySpec, String> {
         (None, None)
     };
 
-    Ok(KeySpec { start_field, start_char, end_field, end_char, numeric, general, month, reverse, ignore_blanks })
+    Ok(KeySpec { start_field, start_char, end_field, end_char, numeric, dictionary, general, month, reverse, ignore_blanks })
 }
 
 fn parse_args() -> Result<Options, String> {
@@ -146,6 +151,7 @@ fn parse_args() -> Result<Options, String> {
             if arg == "--ignore-leading-blanks" || arg == "-b" { opts.ignore_blanks = true; continue; }
             if arg == "--ignore-case" || arg == "-f" { opts.ignore_case = true; continue; }
             if arg == "--check" || arg == "-c" || arg == "--check=quiet" || arg == "--check=silent" { opts.check = true; continue; }
+            if arg == "--dictionary-order" { opts.mode = Mode::Dictionary; continue; }
             if arg == "--numeric-sort" { opts.mode = Mode::Numeric; continue; }
             if arg == "--general-numeric-sort" { opts.mode = Mode::GeneralNumeric; continue; }
             if arg == "--human-numeric-sort" { opts.mode = Mode::Human; continue; }
@@ -216,6 +222,7 @@ fn parse_args() -> Result<Options, String> {
                     'b' => opts.ignore_blanks = true,
                     'f' => opts.ignore_case = true,
                     'c' => opts.check = true,
+                    'd' => opts.mode = Mode::Dictionary,
                     'n' => opts.mode = Mode::Numeric,
                     'g' => opts.mode = Mode::GeneralNumeric,
                     'h' => opts.mode = Mode::Human,
@@ -567,6 +574,28 @@ fn extract_key<'a>(line: &'a [u8], key: &KeySpec, opts: &Options) -> &'a [u8] {
     if s_off >= e_off || s_off >= line.len() { b"" } else { &line[s_off..e_off.min(line.len())] }
 }
 
+// GNU -d considers only blanks (space/tab) and alphanumeric bytes; all
+// other bytes are skipped on both sides.  Remaining ties are resolved by
+// the caller's full-byte last-resort comparison.
+fn cmp_dictionary(a: &[u8], b: &[u8], ignore_case: bool) -> Ordering {
+    let significant = |b: u8| b.is_ascii_alphanumeric() || b == b' ' || b == b'\t';
+    let mut ai = 0usize;
+    let mut bi = 0usize;
+    loop {
+        while ai < a.len() && !significant(a[ai]) { ai += 1; }
+        while bi < b.len() && !significant(b[bi]) { bi += 1; }
+        let (Some(&ac), Some(&bc)) = (a.get(ai), b.get(bi)) else {
+            return a.get(ai).is_some().cmp(&b.get(bi).is_some());
+        };
+        let ac = if ignore_case { ac.to_ascii_lowercase() } else { ac };
+        let bc = if ignore_case { bc.to_ascii_lowercase() } else { bc };
+        let ord = ac.cmp(&bc);
+        if ord != Ordering::Equal { return ord; }
+        ai += 1;
+        bi += 1;
+    }
+}
+
 fn cmp_mode(a: &[u8], b: &[u8], mode: Mode, ignore_case: bool) -> Ordering {
     match mode {
         Mode::Default => {
@@ -576,6 +605,7 @@ fn cmp_mode(a: &[u8], b: &[u8], mode: Mode, ignore_case: bool) -> Ordering {
                 a.cmp(b)
             }
         }
+        Mode::Dictionary => cmp_dictionary(a, b, ignore_case),
         Mode::Numeric => parse_numeric(a).partial_cmp(&parse_numeric(b)).unwrap_or(Ordering::Equal),
         Mode::GeneralNumeric => cmp_general(a, b),
         Mode::Human => parse_human(a).partial_cmp(&parse_human(b)).unwrap_or(Ordering::Equal),
@@ -620,6 +650,8 @@ fn primary_cmp(a: &[u8], b: &[u8], opts: &Options) -> Ordering {
             let kb = extract_key(b, key, opts);
             let mode = if key.numeric {
                 Mode::Numeric
+            } else if key.dictionary {
+                Mode::Dictionary
             } else if key.general {
                 Mode::GeneralNumeric
             } else if key.month {
