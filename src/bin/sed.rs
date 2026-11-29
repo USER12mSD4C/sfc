@@ -73,6 +73,10 @@ enum Command {
     Transliterate(Vec<char>, Vec<char>),
     /// `z`: empty the pattern space (GNU extension).
     Clear,
+    /// `e [COMMAND]`: run COMMAND via sfsh. With an argument its output is
+    /// printed immediately and the pattern space is left alone; without one
+    /// the pattern space itself is the command and is replaced by its output.
+    Execute(Option<String>),
     Number,
     Quit(usize),
     /// `Q[status]`: quit without printing the current pattern space.
@@ -261,6 +265,19 @@ fn fs_read(path: &PathBuf) -> io::Result<String> {
     Ok(s)
 }
 
+/// Execute a command with the sibling `sfsh` binary. Never fall back to a
+/// system shell: sfc ships its own shell next to every installed binary.
+fn run_shell(cmd: &str) -> io::Result<std::process::Output> {
+    let shell = std::env::current_exe()
+        .ok()
+        .and_then(|p| {
+            let sibling = p.with_file_name("sfsh");
+            sibling.is_file().then_some(sibling)
+        })
+        .unwrap_or_else(|| PathBuf::from("sfsh"));
+    std::process::Command::new(shell).arg("-c").arg(cmd).output()
+}
+
 /// Find an unescaped delimiter, respecting bracket expressions.
 fn find_delim(s: &[u8], from: usize, delim: u8) -> Option<usize> {
     let mut i = from;
@@ -308,7 +325,13 @@ fn skip_address(bytes: &[u8], mut i: usize) -> Option<usize> {
     match *bytes.get(i)? {
         b'/' => {
             let end = find_delim(bytes, i + 1, b'/')?;
-            Some(end + 1)
+            let mut next = end + 1;
+            // `/re/I` is a case-insensitive regexp address; the modifier
+            // belongs to the address, not to the following command.
+            if bytes.get(next) == Some(&b'I') {
+                next += 1;
+            }
+            Some(next)
         }
         b'$' => Some(i + 1),
         b'+' | b'~' => {
@@ -396,6 +419,27 @@ fn split_script(script: &str) -> Vec<String> {
                 i += 1;
             }
             _ => {
+                // The letter `e` itself must be inspected here, before a
+                // following `;` can split the shell command from its letter.
+                // Keep the prefix form for delimiter skipping: `s` and `y`
+                // are detected at their opening delimiter, one byte later.
+                if leading_command(&bytes[start..=i]) == Some(b'e') {
+                    // GNU sed reads the argument of `e` up to the end of the
+                    // script line: semicolons in it belong to the shell
+                    // command, not to the sed script.
+                    let (part_end, next_start) = match bytes[i..].iter().position(|&b| b == b'\n') {
+                        Some(off) => (i + off, i + off + 1),
+                        None => (bytes.len(), bytes.len()),
+                    };
+                    let part = &script[start..part_end];
+                    if !part.trim().is_empty() {
+                        out.push(part.trim().to_string());
+                    }
+                    start = next_start;
+                    i = start;
+                    skipped_sy = false;
+                    continue;
+                }
                 let fields = match leading_command(&bytes[start..i]) {
                     // `s/pat/repl/flags` and `y/src/dst/` each have two
                     // more delimiters after the opening one.
@@ -586,7 +630,15 @@ fn case_insensitive_pattern(pat: &str) -> String {
                         out.push('-');
                         out.push(end);
                         if start.is_ascii_alphabetic() && end.is_ascii_alphabetic() {
+                            // Add the other case as a separate range: mixing
+                            // lowercase and uppercase endpoints would create
+                            // a reversed (invalid) byte range.
                             let lo = start.to_ascii_lowercase().min(end.to_ascii_lowercase());
+                            let hi = start.to_ascii_lowercase().max(end.to_ascii_lowercase());
+                            out.push(lo);
+                            out.push('-');
+                            out.push(hi);
+                            let lo = start.to_ascii_uppercase().min(end.to_ascii_uppercase());
                             let hi = start.to_ascii_uppercase().max(end.to_ascii_uppercase());
                             out.push(lo);
                             out.push('-');
@@ -618,6 +670,40 @@ fn case_insensitive_pattern(pat: &str) -> String {
     out
 }
 
+/// Parse a `/regexp/[I]` address starting at `s[pos..]`. The optional
+/// uppercase `I` makes the match case-insensitive (GNU's address modifier).
+/// Returns the address and the position just past the whole address.
+fn parse_regex_at(s: &str, pos: usize, mode: Mode) -> Result<Option<(Address, usize)>, String> {
+    let bytes = s.as_bytes();
+    if bytes.get(pos) != Some(&b'/') {
+        return Ok(None);
+    }
+    let Some(end) = find_delim(bytes, pos + 1, b'/') else {
+        return Ok(None);
+    };
+    let mut next = end + 1;
+    let ignore_case = bytes.get(next) == Some(&b'I');
+    if ignore_case {
+        next += 1;
+    }
+    let pat = &s[pos + 1..end];
+    let addr = if pat.is_empty() {
+        if ignore_case {
+            return Err("cannot specify modifiers on empty regexp".to_string());
+        }
+        Address::Reuse
+    } else {
+        let pattern = if ignore_case {
+            case_insensitive_pattern(pat)
+        } else {
+            pat.to_string()
+        };
+        let re = Regex::new(&pattern, mode).map_err(|e| format!("invalid regex: {e}"))?;
+        Address::Regex(re)
+    };
+    Ok(Some((addr, next)))
+}
+
 fn parse_instruction(raw: &str, mode: Mode) -> Result<Instruction, String> {
     let mut s = raw.trim();
     let mut negated = false;
@@ -631,9 +717,9 @@ fn parse_instruction(raw: &str, mode: Mode) -> Result<Instruction, String> {
     let mut end_addr: Option<Address> = None;
 
     if bytes.first() == Some(&b'/') {
-        if let Some(end) = find_delim(bytes, 1, b'/') {
-            start_addr = Some(parse_address(&s[..=end], mode)?);
-            pos = end + 1;
+        if let Some((addr, next)) = parse_regex_at(s, 0, mode)? {
+            start_addr = Some(addr);
+            pos = next;
         }
     } else if bytes.first() == Some(&b'$') {
         start_addr = Some(Address::Last);
@@ -652,9 +738,9 @@ fn parse_instruction(raw: &str, mode: Mode) -> Result<Instruction, String> {
         pos += 1;
         let rest = &s[pos..];
         if rest.starts_with('/') {
-            if let Some(end) = find_delim(rest.as_bytes(), 1, b'/') {
-                end_addr = Some(parse_address(&rest[..=end], mode)?);
-                pos += end + 1;
+            if let Some((addr, next)) = parse_regex_at(rest, 0, mode)? {
+                end_addr = Some(addr);
+                pos += next;
             }
         } else if rest.starts_with('$') {
             end_addr = Some(Address::Last);
@@ -756,6 +842,7 @@ fn parse_instruction(raw: &str, mode: Mode) -> Result<Instruction, String> {
         b'a' => Command::Append(unescape_text(rest.trim_start_matches('\\').trim_start())),
         b'i' => Command::Insert(unescape_text(rest.trim_start_matches('\\').trim_start())),
         b'c' => Command::Change(unescape_text(rest.trim_start_matches('\\').trim_start())),
+        b'e' => Command::Execute(if rest.trim().is_empty() { None } else { Some(rest.trim().to_string()) }),
         b'r' => Command::ReadFile(rest.trim_start().to_string()),
         b'w' => Command::WriteFile(rest.trim_start().to_string()),
         b'W' => Command::WriteFirst(rest.trim_start().to_string()),
@@ -1112,7 +1199,7 @@ fn run_script(
                             // whole pattern space with the command's stdout
                             // (minus one trailing newline).
                             let cmd = state.pattern.clone();
-                            match std::process::Command::new("sfsh").arg("-c").arg(&cmd).output() {
+                            match run_shell(&cmd) {
                                 Ok(output) => {
                                     if !output.stderr.is_empty() {
                                         io::stderr().write_all(&output.stderr).ok();
@@ -1195,6 +1282,34 @@ fn run_script(
                         .collect();
                 }
                 Command::Clear => state.pattern.clear(),
+                Command::Execute(command) => {
+                    let from_pattern = command.is_none();
+                    let cmd = command.unwrap_or_else(|| state.pattern.clone());
+                    match run_shell(&cmd) {
+                        Ok(output) => {
+                            if !output.stderr.is_empty() {
+                                io::stderr().write_all(&output.stderr).ok();
+                            }
+                            if from_pattern {
+                                // Bare `e` replaces the pattern space with the
+                                // command's stdout (minus one trailing newline).
+                                let mut stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+                                if stdout.ends_with('\n') {
+                                    stdout.pop();
+                                }
+                                state.pattern = stdout;
+                            } else {
+                                // `e COMMAND` prints the output where it is
+                                // issued; normal processing then continues.
+                                out.write_all(&output.stdout)?;
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!("sed: {e}");
+                            state.exit_code = 1;
+                        }
+                    }
+                }
                 Command::Quit(code) => {
                     state.exit_code = code;
                     if !quiet && state.auto_print {

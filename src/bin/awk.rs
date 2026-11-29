@@ -403,7 +403,7 @@ impl Lexer {
                     s.as_str(),
                     "print" | "printf" | "return" | "if" | "else" | "while" | "for" | "do"
                         | "in" | "next" | "nextfile" | "exit" | "break" | "continue" | "delete"
-                        | "function" | "func" | "BEGIN" | "END"
+                        | "function" | "func" | "BEGIN" | "END" | "BEGINFILE" | "ENDFILE"
                 ),
                 Tok::Op(o) => !matches!(o.as_str(), ")" | "]" | "++" | "--" | "$"),
                 _ => false,
@@ -594,6 +594,10 @@ impl Parser {
                 rules.push(Rule::Begin(self.parse_block()?));
             } else if self.eat_ident("END") {
                 rules.push(Rule::End(self.parse_block()?));
+            } else if self.eat_ident("BEGINFILE") {
+                rules.push(Rule::Beginfile(self.parse_block()?));
+            } else if self.eat_ident("ENDFILE") {
+                rules.push(Rule::Endfile(self.parse_block()?));
             } else if self.eat_ident("function") || self.eat_ident("func") {
                 let Tok::Ident(name) = self.next() else { return Err("expected function name".into()) };
                 self.expect_op("(")?;
@@ -1096,6 +1100,8 @@ impl Parser {
 enum Rule {
     Begin(Vec<Stmt>),
     End(Vec<Stmt>),
+    Beginfile(Vec<Stmt>),
+    Endfile(Vec<Stmt>),
     Pattern(Option<Expr>, Vec<Stmt>),
     Range(Expr, Expr, Vec<Stmt>),
     Function(String, Vec<String>, Vec<Stmt>),
@@ -1151,6 +1157,59 @@ impl PartialEq for Flow {
             (Flow::Exit(a), Flow::Exit(b)) if a == b
         )
     }
+}
+
+/// Built-ins that `call` recognises (either directly or as a no-op fallback).
+/// Keeping this list explicit lets us report calls to unknown functions instead
+/// of silently returning an empty string.
+fn is_builtin_function(name: &str) -> bool {
+    matches!(
+        name,
+        "__printf"
+            | "sprintf"
+            | "close"
+            | "asort"
+            | "asorti"
+            | "length"
+            | "substr"
+            | "index"
+            | "split"
+            | "patsplit"
+            | "sub"
+            | "gsub"
+            | "gensub"
+            | "match"
+            | "toupper"
+            | "tolower"
+            | "int"
+            | "sqrt"
+            | "exp"
+            | "log"
+            | "sin"
+            | "cos"
+            | "atan2"
+            | "or"
+            | "and"
+            | "xor"
+            | "compl"
+            | "lshift"
+            | "rshift"
+            | "rand"
+            | "srand"
+            | "systime"
+            | "strftime"
+            | "mktime"
+            | "system"
+            | "getline"
+            | "strtonum"
+            | "typeof"
+            | "isarray"
+            | "fflush"
+            | "bindtextdomain"
+            | "dcgettext"
+            | "dcngettext"
+            | "gettext"
+    )
 }
 
 impl Interp {
@@ -1317,6 +1376,21 @@ impl Interp {
             drop(stdin);
             let _ = child.wait();
         }
+    }
+
+    fn flush_output(&mut self) {
+        self.flush_redirs();
+        let stdout = io::stdout();
+        let mut out = stdout.lock();
+        let _ = out.write_all(&self.output);
+        let _ = out.flush();
+    }
+
+    fn fatal_undefined_function(&mut self, name: &str) -> ! {
+        // Flush pending output first, like gawk does before a fatal error.
+        self.flush_output();
+        eprintln!("awk: cmd. line:1: fatal: function '{name}' not defined");
+        std::process::exit(2);
     }
 
     fn field(&mut self, index: usize) -> Val {
@@ -1610,6 +1684,9 @@ impl Interp {
     }
 
     fn call(&mut self, name: &str, args: &[Expr]) -> Result<Val, String> {
+        if !self.funcs.contains_key(name) && !is_builtin_function(name) {
+            self.fatal_undefined_function(name);
+        }
         if name == "__printf" || name == "sprintf" {
             let mut vals = Vec::new();
             for a in args {
@@ -2115,7 +2192,13 @@ impl Interp {
             Stmt::Next => Flow::Next,
             Stmt::Nextfile => Flow::Nextfile,
             Stmt::Exit(e) => {
-                let code = e.as_ref().and_then(|e| self.eval(e).ok()).map(|v| v.num() as i32).unwrap_or(0);
+                // `exit` without an expression keeps the status established by
+                // an earlier `exit` (GNU awk behaviour); END rules rely on it.
+                let code = e
+                    .as_ref()
+                    .and_then(|e| self.eval(e).ok())
+                    .map(|v| v.num() as i32)
+                    .unwrap_or(self.exit_code);
                 Flow::Exit(code)
             }
             Stmt::Return(e) => Flow::Return(e.as_ref().and_then(|e| self.eval(e).ok()).unwrap_or(Val::Str(String::new()))),
@@ -2739,74 +2822,77 @@ fn main() {
         interp.vars.insert("ENVIRON".to_string(), Cell::Array(environ));
     }
 
-    // BEGIN rules
-    for (idx, rule) in rules.iter().enumerate() {
+    // BEGIN rules.  `exit` here skips input processing but still runs END rules.
+    let mut begin_exited = false;
+    for rule in &rules {
         if let Rule::Begin(body) = rule {
-            let flow = interp.exec_block(body);
-            if let Flow::Exit(code) = flow {
+            if let Flow::Exit(code) = interp.exec_block(body) {
                 interp.exit_code = code;
-                interp.flush_redirs();
-                let _ = io::stdout().write_all(&interp.output);
-                std::process::exit(code);
+                begin_exited = true;
+                break;
             }
         }
-        let _ = idx;
     }
 
     let mut nr = 0usize;
     interp.nr = 0;
     let argc = interp.get("ARGC").num() as isize;
     let mut argv_files = Vec::new();
-    for i in 1..argc.max(1) {
-        let key = i.to_string();
-        let v = match interp.vars.get("ARGV") {
-            Some(Cell::Array(a)) => a.get(&key).cloned(),
-            _ => None,
-        };
-        let Some(v) = v else { continue };
-        argv_files.push(v.text());
-    }
-    if argv_files.is_empty() {
-        let mut input = String::new();
-        io::stdin().read_to_string(&mut input).ok();
-        interp.set("ARGIND", Val::Num(1.0));
-        let _ = process_input(&mut interp, &rules, &input, "", &mut nr);
-    } else {
-        for (argi, path) in argv_files.iter().enumerate() {
-            interp.set("ARGIND", Val::Num((argi + 1) as f64));
-            let (input, name) = if path == "-" {
-                let mut s = String::new();
-                let _ = io::stdin().read_to_string(&mut s);
-                (s, "-".to_string())
-            } else {
-                match fs::read_to_string(path) {
-                    Ok(s) => (s, path.clone()),
-                    Err(e) => {
-                        eprintln!("awk: {}: {}", path, e);
-                        interp.exit_code = 2;
-                        continue;
-                    }
-                }
+    if !begin_exited {
+        for i in 1..argc.max(1) {
+            let key = i.to_string();
+            let v = match interp.vars.get("ARGV") {
+                Some(Cell::Array(a)) => a.get(&key).cloned(),
+                _ => None,
             };
-            let flow = process_input(&mut interp, &rules, &input, &name, &mut nr);
-            nr = interp.nr;
-            match flow {
-                Flow::Exit(_) => break,
-                Flow::Nextfile => continue,
-                _ => {}
-            }
-            if interp.exit_code != 0 {
-                break;
+            let Some(v) = v else { continue };
+            argv_files.push(v.text());
+        }
+    }
+    if !begin_exited {
+        if argv_files.is_empty() {
+            let mut input = String::new();
+            io::stdin().read_to_string(&mut input).ok();
+            interp.set("ARGIND", Val::Num(1.0));
+            let _ = process_input(&mut interp, &rules, &input, "", &mut nr);
+        } else {
+            for (argi, path) in argv_files.iter().enumerate() {
+                interp.set("ARGIND", Val::Num((argi + 1) as f64));
+                let (input, name) = if path == "-" {
+                    let mut s = String::new();
+                    let _ = io::stdin().read_to_string(&mut s);
+                    (s, "-".to_string())
+                } else {
+                    match fs::read_to_string(path) {
+                        Ok(s) => (s, path.clone()),
+                        Err(e) => {
+                            eprintln!("awk: {}: {}", path, e);
+                            interp.exit_code = 2;
+                            continue;
+                        }
+                    }
+                };
+                let flow = process_input(&mut interp, &rules, &input, &name, &mut nr);
+                nr = interp.nr;
+                match flow {
+                    Flow::Exit(_) => break,
+                    Flow::Nextfile => continue,
+                    _ => {}
+                }
+                if interp.exit_code != 0 {
+                    break;
+                }
             }
         }
     }
 
-    // END rules
+    // END rules; `exit` inside END terminates the remaining END rules and
+    // keeps the status from an earlier exit when it has no expression.
     for rule in &rules {
         if let Rule::End(body) = rule {
-            let flow = interp.exec_block(body);
-            if let Flow::Exit(code) = flow {
+            if let Flow::Exit(code) = interp.exec_block(body) {
                 interp.exit_code = code;
+                break;
             }
         }
     }
@@ -2823,67 +2909,103 @@ fn process_input(interp: &mut Interp, rules: &[Rule], input: &str, name: &str, n
     interp.input_pos = 0;
     interp.input_name = name.to_string();
     interp.fnr = 0;
-    loop {
-        let rs = interp.get("RS").text();
-        let Some((line, next_pos)) = next_record(&interp.input_text, interp.input_pos, &rs) else { break };
-        interp.input_pos = next_pos;
-        interp.nr += 1;
-        interp.fnr += 1;
-        *nr = interp.nr;
-        interp.vars.insert("NR".to_string(), Cell::Scalar(Val::Num(interp.nr as f64)));
-        interp.vars.insert("FNR".to_string(), Cell::Scalar(Val::Num(interp.fnr as f64)));
-        interp.vars.insert("FILENAME".to_string(), Cell::Scalar(Val::Str(name.to_string())));
-        interp.set_record(&line);
-        for (idx, rule) in rules.iter().enumerate() {
-            let (pattern, body) = match rule {
-                Rule::Pattern(p, body) => (p.clone(), body),
-                Rule::Range(start, end, body) => {
-                    let active = *interp.in_range.get(&idx).unwrap_or(&false);
-                    let on = if active {
-                        let done = interp.eval(end).map(|v| v.truthy()).unwrap_or(false);
-                        if done {
-                            interp.in_range.insert(idx, false);
-                        }
-                        true
-                    } else if interp.eval(start).map(|v| v.truthy()).unwrap_or(false) {
-                        let done = interp.eval(end).map(|v| v.truthy()).unwrap_or(false);
-                        if !done {
-                            interp.in_range.insert(idx, true);
-                        }
-                        true
-                    } else {
-                        false
-                    };
-                    if !on {
-                        continue;
-                    }
-                    (None, body)
+    // FILENAME is set before BEGINFILE so that the rule sees the current file.
+    interp.vars.insert("FILENAME".to_string(), Cell::Scalar(Val::Str(name.to_string())));
+
+    let mut flow = Flow::Normal;
+    for rule in rules {
+        if let Rule::Beginfile(body) = rule {
+            match interp.exec_block(body) {
+                Flow::Exit(code) => {
+                    interp.exit_code = code;
+                    return Flow::Exit(code);
                 }
-                _ => continue,
-            };
-            let matched = match &pattern {
-                None => true,
-                Some(Expr::Regex(r)) => Regex::new(r, Mode::Ere)
-                    .map(|re| re.is_match(&interp.field(0).text()))
-                    .unwrap_or(false),
-                Some(e) => interp.eval(e).map(|v| v.truthy()).unwrap_or(false),
-            };
-            if matched {
-                match interp.exec_block(body) {
-                    Flow::Next | Flow::Break | Flow::Continue => break,
-                    Flow::Nextfile => return Flow::Nextfile,
-                    Flow::Exit(code) => {
-                        interp.exit_code = code;
-                        return Flow::Exit(code);
+                Flow::Nextfile => {
+                    // Skip the records, but ENDFILE still runs (GNU awk).
+                    flow = Flow::Nextfile;
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if flow != Flow::Nextfile {
+        'records: loop {
+            let rs = interp.get("RS").text();
+            let Some((line, next_pos)) = next_record(&interp.input_text, interp.input_pos, &rs) else { break };
+            interp.input_pos = next_pos;
+            interp.nr += 1;
+            interp.fnr += 1;
+            *nr = interp.nr;
+            interp.vars.insert("NR".to_string(), Cell::Scalar(Val::Num(interp.nr as f64)));
+            interp.vars.insert("FNR".to_string(), Cell::Scalar(Val::Num(interp.fnr as f64)));
+            interp.vars.insert("FILENAME".to_string(), Cell::Scalar(Val::Str(name.to_string())));
+            interp.set_record(&line);
+            for (idx, rule) in rules.iter().enumerate() {
+                let (pattern, body) = match rule {
+                    Rule::Pattern(p, body) => (p.clone(), body),
+                    Rule::Range(start, end, body) => {
+                        let active = *interp.in_range.get(&idx).unwrap_or(&false);
+                        let on = if active {
+                            let done = interp.eval(end).map(|v| v.truthy()).unwrap_or(false);
+                            if done {
+                                interp.in_range.insert(idx, false);
+                            }
+                            true
+                        } else if interp.eval(start).map(|v| v.truthy()).unwrap_or(false) {
+                            let done = interp.eval(end).map(|v| v.truthy()).unwrap_or(false);
+                            if !done {
+                                interp.in_range.insert(idx, true);
+                            }
+                            true
+                        } else {
+                            false
+                        };
+                        if !on {
+                            continue;
+                        }
+                        (None, body)
                     }
-                    Flow::Return(v) => {
-                        interp.set("__return", v);
-                        break;
+                    _ => continue,
+                };
+                let matched = match &pattern {
+                    None => true,
+                    Some(Expr::Regex(r)) => Regex::new(r, Mode::Ere)
+                        .map(|re| re.is_match(&interp.field(0).text()))
+                        .unwrap_or(false),
+                    Some(e) => interp.eval(e).map(|v| v.truthy()).unwrap_or(false),
+                };
+                if matched {
+                    match interp.exec_block(body) {
+                        Flow::Next | Flow::Break | Flow::Continue => break,
+                        Flow::Nextfile => {
+                            flow = Flow::Nextfile;
+                            break 'records;
+                        }
+                        Flow::Exit(code) => {
+                            interp.exit_code = code;
+                            return Flow::Exit(code);
+                        }
+                        Flow::Return(v) => {
+                            interp.set("__return", v);
+                            break;
+                        }
+                        Flow::Normal => {}
                     }
-                    Flow::Normal => {}
                 }
             }
         }
     }
-    Flow::Normal
+
+    // ENDFILE runs at normal EOF and after nextfile, but not after exit.
+    for rule in rules {
+        if let Rule::Endfile(body) = rule {
+            if let Flow::Exit(code) = interp.exec_block(body) {
+                interp.exit_code = code;
+                return Flow::Exit(code);
+            }
+        }
+    }
+    flow
 }
