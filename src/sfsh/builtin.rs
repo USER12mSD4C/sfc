@@ -102,7 +102,7 @@ pub fn run_builtin(
         ))),
         "exec" => Some(ExecResult::Value(builtin_exec(args))),
         "set" => Some(ExecResult::Value(builtin_set(args, vars))),
-        "shift" => Some(ExecResult::Value(builtin_shift(args, vars))),
+        "shift" => Some(builtin_shift(args, vars)),
         "read" => Some(ExecResult::Value(builtin_read(args, vars))),
         "local" => Some(ExecResult::Value(builtin_local(args, vars))),
         "test" | "[" => Some(ExecResult::Value(builtin_test(args, vars))),
@@ -375,11 +375,20 @@ fn builtin_unset(
     _aliases: &mut HashMap<String, String>,
     funcs: &mut HashMap<String, AstCommand>,
 ) -> i32 {
-    let mut unset_funcs = false;
-    let mut unset_vars = true;
-    let mut unset_nameref = false;
+    let mut explicit_f = false;
+    let mut explicit_v = false;
+    let mut explicit_n = false;
     let mut targets: Vec<&str> = Vec::new();
     let mut opts_end = false;
+
+    let mut set_flag = |c: char| {
+        match c {
+            'f' => explicit_f = true,
+            'v' => explicit_v = true,
+            'n' => explicit_n = true,
+            _ => {}
+        }
+    };
 
     for arg in &args[1..] {
         if opts_end {
@@ -391,23 +400,17 @@ fn builtin_unset(
             "--" => {
                 opts_end = true;
             }
-            "-f" => {
-                unset_funcs = true;
-                unset_vars = false;
-            }
-            "-v" => {
-                unset_vars = true;
-                unset_funcs = false;
-                unset_nameref = false;
-            }
-            "-n" => {
-                unset_nameref = true;
-                unset_vars = false;
-                unset_funcs = false;
-            }
+            "-f" | "-v" | "-n" => set_flag(arg.as_bytes()[1] as char),
             _ if arg.starts_with('-') && arg.len() > 1 => {
-                eprintln!("unset: invalid option: {}", arg);
-                return 2;
+                for c in arg[1..].chars() {
+                    if matches!(c, 'f' | 'v' | 'n') {
+                        set_flag(c);
+                    } else {
+                        eprintln!("unset: -{}: invalid option", c);
+                        eprintln!("unset: usage: unset [-f] [-v] [-n] [name ...]");
+                        return 2;
+                    }
+                }
             }
             _ => {
                 targets.push(arg.as_str());
@@ -415,18 +418,31 @@ fn builtin_unset(
         }
     }
 
+    if explicit_f && (explicit_v || explicit_n) {
+        eprintln!("unset: cannot simultaneously unset a function and a variable");
+        return 2;
+    }
+
+    let do_vars = !explicit_f && !explicit_n;
+    let do_nameref = explicit_n;
+    let do_funcs = explicit_f;
+
     for t in targets {
-        if unset_nameref {
-            if vars.namerefs.remove(t).is_none() {
-                eprintln!("unset: {}: not a nameref", t);
-                return 1;
+        if do_nameref {
+            // A nameref subscript names a value, not another nameref variable.
+            // Removing the nameref attribute of a non-nameref is a silent no-op.
+            if !t.contains('[') && vars.namerefs.remove(t).is_some() {
+                vars.remove_attr(t, 'n');
+                if let Some(frame) = vars.local_attrs.last_mut() {
+                    if let Some(attrs) = frame.get_mut(t) {
+                        attrs.retain(|c| c != 'n');
+                    }
+                }
             }
-            if let Some(attrs) = vars.var_attrs.get_mut(t) {
-                attrs.retain(|c| c != 'n');
-            }
+            continue;
         }
 
-        if unset_vars {
+        if do_vars {
             // `unset r` follows a nameref to its target, leaving the nameref
             // itself in place; `unset -n r` is the only way to remove it.
             let resolved = if let Some(name) =
@@ -475,7 +491,7 @@ fn builtin_unset(
             }
         }
 
-        if unset_funcs {
+        if do_funcs {
             if vars.readonly_funcs.contains(t) {
                 eprintln!("sfsh: unset: {}: cannot unset: readonly function", t);
                 return 1;
@@ -856,17 +872,41 @@ fn builtin_set(args: &[String], vars: &mut ShellVars) -> i32 {
     0
 }
 
-fn builtin_shift(args: &[String], vars: &mut ShellVars) -> i32 {
-    let n = args
-        .get(1)
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(1);
-    if n > vars.positional.len() {
-        eprintln!("shift: can't shift that many");
-        return 1;
+fn builtin_shift(args: &[String], vars: &mut ShellVars) -> ExecResult {
+    let raw = match args.len() {
+        1 => "1",
+        2 => args[1].as_str(),
+        _ => {
+            // bash treats an argument-count error in this special builtin as
+            // fatal: the rest of the `-c` script is not executed.
+            eprintln!("shift: too many arguments");
+            return ExecResult::Exit(1);
+        }
+    };
+
+    let digits = raw
+        .strip_prefix('+')
+        .or_else(|| raw.strip_prefix('-'))
+        .unwrap_or(raw);
+    if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
+        eprintln!("shift: {}: numeric argument required", raw);
+        return ExecResult::Value(2);
     }
-    vars.positional = vars.positional[n..].to_vec();
-    0
+    let Ok(count) = raw.parse::<i64>() else {
+        eprintln!("shift: {}: numeric argument required", raw);
+        return ExecResult::Value(2);
+    };
+    if count < 0 {
+        eprintln!("shift: {}: shift count out of range", raw);
+        return ExecResult::Value(1);
+    }
+
+    let count = count as usize;
+    if count > vars.positional.len() {
+        return ExecResult::Value(1);
+    }
+    vars.positional = vars.positional[count..].to_vec();
+    ExecResult::Value(0)
 }
 
 fn read_byte_from_fd(fd: i32, byte: &mut [u8; 1]) -> std::io::Result<usize> {
@@ -1620,6 +1660,7 @@ fn builtin_local(args: &[String], vars: &mut ShellVars) -> i32 {
     }
     let mut i = 1usize;
     let mut attrs = String::new();
+    let mut remove_attrs = String::new();
     let mut print = false;
     while i < args.len() {
         let arg = &args[i];
@@ -1627,11 +1668,31 @@ fn builtin_local(args: &[String], vars: &mut ShellVars) -> i32 {
             i += 1;
             break;
         }
-        if arg.starts_with('-') && arg.len() > 1 {
-            if arg == "-p" {
-                print = true;
-            } else {
-                attrs.extend(arg[1..].chars());
+        if let Some(flags) = arg.strip_prefix('-') {
+            for c in flags.chars() {
+                if c == 'p' {
+                    print = true;
+                } else if matches!(
+                    c,
+                    'a' | 'A' | 'f' | 'g' | 'i' | 'I' | 'l' | 'n' | 'r' | 't' | 'u' | 'x'
+                ) {
+                    if !attrs.contains(c) {
+                        attrs.push(c);
+                    }
+                } else {
+                    eprintln!("local: -{}: invalid option", c);
+                    eprintln!("local: usage: local [option] name[=value] ...");
+                    return 2;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(flags) = arg.strip_prefix('+') {
+            for c in flags.chars() {
+                if !remove_attrs.contains(c) {
+                    remove_attrs.push(c);
+                }
             }
             i += 1;
             continue;
@@ -1649,8 +1710,13 @@ fn builtin_local(args: &[String], vars: &mut ShellVars) -> i32 {
             keys
         };
         for name in names {
-            if !frame.contains_key(&name) {
-                eprintln!("sfsh: local: {}: not a local variable", name);
+            let declared = frame.contains_key(&name)
+                || vars
+                    .local_unset
+                    .last()
+                    .is_some_and(|names| names.contains(&name));
+            if !declared {
+                eprintln!("local: {}: not found", name);
                 return 1;
             }
             println!("{}", declare_repr(&name, vars));
@@ -1659,17 +1725,32 @@ fn builtin_local(args: &[String], vars: &mut ShellVars) -> i32 {
     }
 
     for arg in &args[i..] {
-        let (name, value) = match arg.split_once('=') {
+        let has_assignment = arg.contains('=');
+        let (name, mut value) = match arg.split_once('=') {
             Some((k, v)) => (k.to_string(), v.to_string()),
             None => (arg.clone(), String::new()),
         };
-        if attrs.contains('n') {
-            vars.local_set(&name, "");
-            vars.namerefs.insert(name, value);
-            continue;
+
+        for c in remove_attrs.chars() {
+            vars.local_remove_attr(&name, c);
+        }
+        let local_readonly = vars.local_attrs.last().is_some_and(|frame| {
+            frame
+                .get(&name)
+                .is_some_and(|attrs| attrs.contains('r'))
+        });
+        if local_readonly && (has_assignment || !vars.local_has(&name)) {
+            eprintln!("local: {}: readonly variable", name);
+            return 1;
         }
         for c in attrs.chars() {
-            vars.add_attr(&name, c);
+            vars.local_add_attr(&name, c);
+        }
+
+        if attrs.contains('n') {
+            vars.local_set(&name, &value);
+            vars.namerefs.insert(name, value);
+            continue;
         }
         if (attrs.contains('a') || attrs.contains('A'))
             && value.starts_with('(')
@@ -1690,17 +1771,23 @@ fn builtin_local(args: &[String], vars: &mut ShellVars) -> i32 {
             } else {
                 vars.set_array(&name, elems);
             }
-        } else {
-            let value = if attrs.contains('i') {
-                crate::sfsh::expand::eval_arith(&value, vars)
-            } else if attrs.contains('u') {
-                value.to_uppercase()
-            } else if attrs.contains('l') {
-                value.to_lowercase()
-            } else {
-                value
-            };
+            continue;
+        }
+
+        if attrs.contains('i') {
+            value = crate::sfsh::expand::eval_arith(&value, vars);
+        } else if attrs.contains('u') {
+            value = value.to_uppercase();
+        } else if attrs.contains('l') {
+            value = value.to_lowercase();
+        }
+
+        if has_assignment {
             vars.local_set(&name, &value);
+        } else if !vars.local_has(&name) {
+            // `local x` declares an unset local rather than an empty one;
+            // an outer value must stay hidden until the frame is popped.
+            vars.declare_local_unset(&name);
         }
     }
     0
@@ -4758,28 +4845,28 @@ fn declare_repr(name: &str, vars: &ShellVars) -> String {
     if vars.assoc.contains_key(name) {
         attrs.push('A');
     }
-    if vars.has_attr(name, 'i') {
+    if vars.has_effective_attr(name, 'i') {
         attrs.push('i');
     }
-    if vars.has_attr(name, 'l') {
+    if vars.has_effective_attr(name, 'l') {
         attrs.push('l');
     }
-    if vars.has_attr(name, 'u') {
+    if vars.has_effective_attr(name, 'u') {
         attrs.push('u');
     }
-    if vars.has_attr(name, 'c') {
+    if vars.has_effective_attr(name, 'c') {
         attrs.push('c');
     }
-    if vars.has_attr(name, 't') {
+    if vars.has_effective_attr(name, 't') {
         attrs.push('t');
     }
     if vars.namerefs.contains_key(name) {
         attrs.push('n');
     }
-    if vars.readonly.contains(name) {
+    if vars.is_readonly(name) {
         attrs.push('r');
     }
-    if vars.exported.contains_key(name) {
+    if vars.is_exported(name) {
         attrs.push('x');
     }
 
@@ -5010,7 +5097,9 @@ fn builtin_declare(args: &[String], vars: &mut ShellVars, funcs: &HashMap<String
         let mut rc = 0;
         for name in names {
             let Some(body) = funcs.get(&name) else {
-                eprintln!("declare: {}: not a function", name);
+                if !list_funcs || print_funcs {
+                    eprintln!("declare: {}: not a function", name);
+                }
                 rc = 1;
                 continue;
             };

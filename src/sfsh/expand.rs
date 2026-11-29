@@ -1430,6 +1430,18 @@ fn expand_part(
                 }
 
                 if index == "@" || index == "*" {
+                    // `${arr[@]-word}` uses the default when the array itself
+                    // is unset, not merely when it has no elements.
+                    if !vars.array_is_set(base) {
+                        match op {
+                            Some(ParamOp::Def(def, false))
+                            | Some(ParamOp::Assign(def, false)) => {
+                                out.push_str(&expand_param_word(def, vars, aliases, funcs));
+                                return;
+                            }
+                            _ => {}
+                        }
+                    }
                     let mut arr = vars.array_values(base);
 
                     if let Some(o) = op {

@@ -113,6 +113,11 @@ pub struct ShellVars {
     /// Functions marked readonly with `readonly -f`.
     pub readonly_funcs: HashSet<String>,
     pub local_stack: Vec<HashMap<String, String>>,
+    /// Names declared local but currently unset. A marker keeps the outer
+    /// scope shadowed after `unset x` inside a function, as bash does.
+    pub local_unset: Vec<HashSet<String>>,
+    /// Attributes attached to local variables. These disappear with the frame.
+    pub local_attrs: Vec<HashMap<String, String>>,
     /// Number of function calls on the stack; `local` is only valid inside one.
     pub func_depth: usize,
     /// Active function names, innermost last (bash `$FUNCNAME`).
@@ -197,6 +202,8 @@ impl ShellVars {
             readonly: HashSet::new(),
             readonly_funcs: HashSet::new(),
             local_stack: Vec::new(),
+            local_unset: Vec::new(),
+            local_attrs: Vec::new(),
             func_depth: 0,
             func_names: Vec::new(),
             bash_linenos: Vec::new(),
@@ -384,8 +391,11 @@ impl ShellVars {
                 if let Some(target) = self.namerefs.get(name).cloned() {
                     return self.get(&target);
                 }
-                for frame in self.local_stack.iter().rev() {
-                    if let Some(v) = frame.get(name) {
+                for i in (0..self.local_stack.len()).rev() {
+                    if self.local_unset[i].contains(name) {
+                        return None;
+                    }
+                    if let Some(v) = self.local_stack[i].get(name) {
                         return Some(v.clone());
                     }
                 }
@@ -451,9 +461,14 @@ impl ShellVars {
             self.exported.insert(name.to_string(), val.to_string());
             env::set_var(name, val);
         } else {
-            for frame in self.local_stack.iter_mut().rev() {
-                if frame.contains_key(name) {
-                    frame.insert(name.to_string(), val.to_string());
+            for i in (0..self.local_stack.len()).rev() {
+                if self.local_unset[i].contains(name) {
+                    self.local_unset[i].remove(name);
+                    self.local_stack[i].insert(name.to_string(), val.to_string());
+                    return;
+                }
+                if self.local_stack[i].contains_key(name) {
+                    self.local_stack[i].insert(name.to_string(), val.to_string());
                     return;
                 }
             }
@@ -468,7 +483,7 @@ impl ShellVars {
     }
 
     pub fn is_readonly(&self, name: &str) -> bool {
-        self.readonly.contains(name)
+        self.readonly.contains(name) || self.has_effective_attr(name, 'r')
     }
 
     pub fn mark_readonly(&mut self, name: &str) {
@@ -480,13 +495,20 @@ impl ShellVars {
     }
 
     pub fn unset(&mut self, name: &str) {
-        if self.readonly.contains(name) {
+        if self.is_readonly(name) {
             eprintln!("sfsh: {}: readonly variable", name);
             return;
         }
 
-        for frame in self.local_stack.iter_mut().rev() {
-            frame.remove(name);
+        // Unsetting a local variable must leave an unset marker in that frame
+        // so the outer value stays hidden until the function returns.
+        for i in (0..self.local_stack.len()).rev() {
+            if self.local_stack[i].contains_key(name) || self.local_unset[i].contains(name) {
+                self.local_stack[i].remove(name);
+                self.local_unset[i].insert(name.to_string());
+                self.local_attrs[i].remove(name);
+                return;
+            }
         }
 
         self.vars.remove(name);
@@ -595,20 +617,97 @@ impl ShellVars {
 
     pub fn push_local(&mut self) {
         self.local_stack.push(HashMap::new());
+        self.local_unset.push(HashSet::new());
+        self.local_attrs.push(HashMap::new());
         self.bash_linenos.push(self.current_line);
     }
 
     pub fn pop_local(&mut self) {
         self.local_stack.pop();
+        self.local_unset.pop();
+        self.local_attrs.pop();
         self.bash_linenos.pop();
     }
 
+    /// True when `name` is declared in the innermost local frame.
+    pub fn local_has(&self, name: &str) -> bool {
+        self.local_stack.last().is_some_and(|frame| frame.contains_key(name))
+            || self.local_unset.last().is_some_and(|names| names.contains(name))
+    }
+
+    /// Declare `name` in the innermost frame without giving it a value.
+    pub fn declare_local_unset(&mut self, name: &str) {
+        if let (Some(frame), Some(unset)) = (
+            self.local_stack.last_mut(),
+            self.local_unset.last_mut(),
+        ) {
+            frame.remove(name);
+            unset.insert(name.to_string());
+        } else {
+            self.vars.remove(name);
+        }
+    }
+
     pub fn local_set(&mut self, name: &str, val: &str) {
-        if let Some(frame) = self.local_stack.last_mut() {
+        if let (Some(frame), Some(unset)) = (
+            self.local_stack.last_mut(),
+            self.local_unset.last_mut(),
+        ) {
+            unset.remove(name);
             frame.insert(name.to_string(), val.to_string());
         } else {
             self.vars.insert(name.to_string(), val.to_string());
         }
+    }
+
+    pub fn local_add_attr(&mut self, name: &str, attr: char) {
+        if let Some(frame) = self.local_attrs.last_mut() {
+            let entry = frame.entry(name.to_string()).or_default();
+            if !entry.contains(attr) {
+                entry.push(attr);
+                let mut chars: Vec<char> = entry.chars().collect();
+                chars.sort_unstable();
+                chars.dedup();
+                *entry = chars.into_iter().collect();
+            }
+        } else {
+            self.add_attr(name, attr);
+        }
+    }
+
+    pub fn local_remove_attr(&mut self, name: &str, attr: char) {
+        if let Some(frame) = self.local_attrs.last_mut() {
+            if let Some(entry) = frame.get_mut(name) {
+                entry.retain(|a| a != attr);
+            }
+        } else {
+            self.remove_attr(name, attr);
+        }
+    }
+
+    /// Attributes from active local frames shadow global `declare` attributes.
+    pub fn has_effective_attr(&self, name: &str, attr: char) -> bool {
+        if self.local_attrs.iter().rev().any(|frame| {
+            frame
+                .get(name)
+                .is_some_and(|attrs| attrs.contains(attr))
+        }) {
+            return true;
+        }
+        self.var_attrs
+            .get(name)
+            .is_some_and(|attrs| attrs.contains(attr))
+    }
+
+    pub fn is_exported(&self, name: &str) -> bool {
+        self.exported.contains_key(name) || self.has_effective_attr(name, 'x')
+    }
+
+    pub fn array_is_set(&self, name: &str) -> bool {
+        let name = self.resolve_nameref(name);
+        self.arrays.contains_key(&name)
+            || self.assoc.contains_key(&name)
+            || self.special_array_values(&name).is_some()
     }
 
     pub fn set_array(&mut self, name: &str, vals: Vec<String>) {
@@ -616,15 +715,18 @@ impl ShellVars {
     }
 
     pub fn get_array(&self, name: &str) -> Option<&Vec<String>> {
-        self.arrays.get(name)
+        let name = self.resolve_nameref(name);
+        self.arrays.get(&name)
     }
 
     pub fn get_assoc(&self, name: &str) -> Option<&HashMap<String, String>> {
-        self.assoc.get(name)
+        let name = self.resolve_nameref(name);
+        self.assoc.get(&name)
     }
 
     pub fn get_assoc_elem(&self, name: &str, key: &str) -> Option<String> {
-        self.assoc.get(name).and_then(|m| m.get(key).cloned())
+        let name = self.resolve_nameref(name);
+        self.assoc.get(&name).and_then(|m| m.get(key).cloned())
     }
 
     pub fn set_assoc_elem(&mut self, name: &str, key: &str, val: &str) {
@@ -634,29 +736,46 @@ impl ShellVars {
             .insert(key.to_string(), val.to_string());
     }
 
+    /// Follow nameref chains for array operations. A subscript on a nameref
+    /// applies to its target, just as `${ref[0]}` does in bash.
+    fn resolve_nameref(&self, name: &str) -> String {
+        let mut current = name.to_string();
+        let mut seen: Vec<String> = Vec::new();
+        while let Some(next) = self.namerefs.get(&current).cloned() {
+            if seen.contains(&next) {
+                break;
+            }
+            seen.push(next.clone());
+            current = next;
+        }
+        current
+    }
+
     pub fn get_array_elem(&self, name: &str, idx: usize) -> Option<String> {
-        if let Some(elem) = self.special_array_elem(name, idx) {
+        let name = self.resolve_nameref(name);
+        if let Some(elem) = self.special_array_elem(&name, idx) {
             return Some(elem);
         }
         self.arrays
-            .get(name)
+            .get(&name)
             .and_then(|a| a.get(idx))
             .filter(|v| v.as_str() != ARRAY_UNSET)
             .cloned()
     }
 
     pub fn array_values(&self, name: &str) -> Vec<String> {
-        if let Some(values) = self.special_array_values(name) {
+        let name = self.resolve_nameref(name);
+        if let Some(values) = self.special_array_values(&name) {
             return values;
         }
-        if let Some(map) = self.assoc.get(name) {
+        if let Some(map) = self.assoc.get(&name) {
             return Self::assoc_keys_ordered(map)
                 .into_iter()
                 .filter_map(|k| map.get(&k).cloned())
                 .collect();
         }
         self.arrays
-            .get(name)
+            .get(&name)
             .map(|a| {
                 a.iter()
                     .filter(|v| v.as_str() != ARRAY_UNSET)
@@ -667,14 +786,15 @@ impl ShellVars {
     }
 
     pub fn array_assigned_len(&self, name: &str) -> usize {
-        if let Some(len) = self.special_array_len(name) {
+        let name = self.resolve_nameref(name);
+        if let Some(len) = self.special_array_len(&name) {
             return len;
         }
-        if let Some(map) = self.assoc.get(name) {
+        if let Some(map) = self.assoc.get(&name) {
             return map.len();
         }
         self.arrays
-            .get(name)
+            .get(&name)
             .map(|a| a.iter().filter(|v| v.as_str() != ARRAY_UNSET).count())
             .unwrap_or(0)
     }
