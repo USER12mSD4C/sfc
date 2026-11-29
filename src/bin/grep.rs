@@ -10,6 +10,7 @@ Search for PATTERNS in each FILE.\n\
 \n\
   -E, --extended-regexp     PATTERNS are extended regular expressions\n\
   -F, --fixed-strings       PATTERNS are strings\n\
+  -P, --perl-regexp         PATTERNS are Perl compatible regular expressions\n\
   -e, --regexp=PATTERN      use PATTERN for matching\n\
   -f, --file=FILE           obtain patterns from FILE\n\
   -i, --ignore-case         ignore case distinctions\n\
@@ -51,6 +52,7 @@ Search for PATTERNS in each FILE.\n\
 enum Kind {
     Bre,
     Ere,
+    Perl,
     Fixed,
 }
 
@@ -188,6 +190,7 @@ fn parse_args() -> Options {
         match a.as_str() {
             "-E" | "--extended-regexp" => o.kind = Kind::Ere,
             "-F" | "--fixed-strings" => o.kind = Kind::Fixed,
+            "-P" | "--perl-regexp" => o.kind = Kind::Perl,
             "-i" | "-y" | "--ignore-case" => o.ignore_case = true,
             "-v" | "--invert-match" => o.invert = true,
             "-w" | "--word-regexp" => o.word = true,
@@ -278,6 +281,7 @@ fn parse_args() -> Options {
                     match c {
                         'E' => o.kind = Kind::Ere,
                         'F' => o.kind = Kind::Fixed,
+                        'P' => o.kind = Kind::Perl,
                         'i' | 'y' => o.ignore_case = true,
                         'v' => o.invert = true,
                         'w' => o.word = true,
@@ -706,7 +710,7 @@ fn main() -> ExitCode {
     let mut patterns = opts.patterns.clone();
     for p in &mut patterns {
         let p2 = if matcher.line {
-            if opts.kind == Kind::Ere {
+            if matches!(opts.kind, Kind::Ere | Kind::Perl) {
                 format!("^({p})$")
             } else {
                 format!("^{p}$")
@@ -721,9 +725,10 @@ fn main() -> ExitCode {
         };
         match opts.kind {
             Kind::Fixed => matcher.fixed.push(p.clone()),
-            Kind::Ere | Kind::Bre => match Regex::new(&p2, match opts.kind {
-                Kind::Ere => Mode::Ere,
-                _ => Mode::Bre,
+            Kind::Ere | Kind::Bre | Kind::Perl => match Regex::new(&p2, match opts.kind {
+                Kind::Bre => Mode::Bre,
+                Kind::Perl => Mode::Perl,
+                _ => Mode::Ere,
             }) {
                 Ok(re) => matcher.regexes.push(re),
                 Err(e) => {

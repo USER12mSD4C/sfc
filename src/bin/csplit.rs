@@ -314,6 +314,10 @@ fn main() {
         let is_skip = matches!(pat, Pattern::SkipRegex(_));
         last = Some(pat.clone());
         last_arg = arg.clone();
+        // GNU treats an unmatched pattern followed by `{*}` as zero
+        // repetitions rather than an error: the whole input becomes one
+        // output file and csplit exits successfully.
+        let followed_by_star = opts.patterns.get(idx + 1).map(|s| s.as_str()) == Some("{*}");
         match apply_pattern(&pat, &lines, pos, search_start) {
             Some(newpos) if newpos <= lines.len() => {
                 if is_skip {
@@ -336,13 +340,19 @@ fn main() {
                     };
                 }
             }
-            Some(_) => { error = Some(format!("‘{}’: line number out of range", arg)); }
+            Some(_) => {
+                if !followed_by_star {
+                    error = Some(format!("‘{}’: line number out of range", arg));
+                }
+            }
             None => {
-                let msg = match pat {
-                    Pattern::Line(_) | Pattern::Relative(_) => format!("‘{}’: line number out of range", arg),
-                    _ => format!("‘{}’: match not found", arg),
-                };
-                error = Some(msg);
+                if !followed_by_star {
+                    let msg = match pat {
+                        Pattern::Line(_) | Pattern::Relative(_) => format!("‘{}’: line number out of range", arg),
+                        _ => format!("‘{}’: match not found", arg),
+                    };
+                    error = Some(msg);
+                }
             }
         }
         idx += 1;

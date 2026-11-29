@@ -23,6 +23,7 @@ enum Pred {
     LName(String, bool),
     Size(char, i8, i64),
     Time(char, i8, i64),
+    Used(i8, i64),
     Newer(PathBuf),
     NewerFile(char, PathBuf),
     NewerXY(char, i64, u32),
@@ -47,6 +48,7 @@ enum Pred {
     Access(u32),
     Exec(Vec<String>),
     ExecPlus(Vec<String>),
+    OkExec(Vec<String>),
     Delete,
     Quit,
     True,
@@ -79,6 +81,7 @@ fn has_action(e: &Expr) -> bool {
             | Pred::Fls(_)
             | Pred::Exec(_)
             | Pred::ExecPlus(_)
+            | Pred::OkExec(_)
             | Pred::Delete
             | Pred::Quit
             | Pred::Prune
@@ -101,6 +104,7 @@ struct Options {
     mindepth: Option<i32>,
     depth_first: bool,
     follow: bool,
+    ignore_readdir_race: bool,
     output_files: Vec<PathBuf>,
 }
 
@@ -205,6 +209,7 @@ fn parse_args() -> Options {
         maxdepth: None,
         mindepth: None,
         depth_first: false,
+        ignore_readdir_race: false,
         output_files: Vec::new(),
     };
     let mut expr = parser.parse_comma();
@@ -221,6 +226,7 @@ fn parse_args() -> Options {
         mindepth: parser.mindepth,
         depth_first: parser.depth_first,
         follow,
+        ignore_readdir_race: parser.ignore_readdir_race,
         output_files: parser.output_files,
     }
 }
@@ -231,6 +237,7 @@ struct ExprParser {
     maxdepth: Option<i32>,
     mindepth: Option<i32>,
     depth_first: bool,
+    ignore_readdir_race: bool,
     output_files: Vec<PathBuf>,
 }
 
@@ -393,6 +400,10 @@ impl ExprParser {
                 let (s, n) = self.need_number(&flag);
                 Pred::Time('C', s, n)
             }
+            "-used" => {
+                let (s, n) = self.need_number(&flag);
+                Pred::Used(s, n)
+            }
             "-newer" => Pred::Newer(PathBuf::from(self.need_arg(&flag))),
             "-anewer" | "-cnewer" | "-mnewer" => {
                 let kind = match flag.as_str() {
@@ -492,11 +503,31 @@ impl ExprParser {
                 Pred::Noop
             }
             "-noleaf" | "-xdev" | "-mount" | "-follow" | "-nowarn" | "-daystart" => Pred::Noop,
+            "-ignore_readdir_race" => {
+                self.ignore_readdir_race = true;
+                Pred::Noop
+            }
+            "-noignore_readdir_race" => {
+                self.ignore_readdir_race = false;
+                Pred::Noop
+            }
             "-ls" => Pred::Ls,
             "-fls" => Pred::Fls(self.output_file(&flag)),
             "-ok" | "-okdir" => {
-                let _ = self.need_arg(&flag);
-                Pred::Noop
+                let mut parts = Vec::new();
+                while let Some(a) = self.next() {
+                    if a == ";" {
+                        break;
+                    }
+                    if a == "+" {
+                        usage(&format!("{flag} only supports ';' termination"));
+                    }
+                    parts.push(a);
+                }
+                if parts.is_empty() {
+                    usage(&format!("missing command after {flag}"));
+                }
+                Pred::OkExec(parts)
             }
             _ => usage(&format!("unknown predicate '{flag}'")),
         };
@@ -1144,6 +1175,28 @@ fn time_age_matches(stamp: Option<(i64, u32)>, now: (i64, u32), minutes: bool, s
     }
 }
 
+/// -used compares the access time with the inode change time.  GNU counts how
+/// many whole 24-hour periods have elapsed between the two, starting at one
+/// for anything less than a full day, and never matches when the file was
+/// accessed before its inode changed.
+fn used_matches(m: &fs::Metadata, sign: i8, n: i64) -> bool {
+    const NANOS_PER_SEC: i128 = 1_000_000_000;
+    const NANOS_PER_DAY: i128 = 86_400 * NANOS_PER_SEC;
+    let (Some((asec, anano)), Some((csec, cnano))) = (stat_time(m, 'a'), stat_time(m, 'c')) else {
+        return false;
+    };
+    let delta = (asec as i128 - csec as i128) * NANOS_PER_SEC + (anano as i128 - cnano as i128);
+    if delta < 0 {
+        return false;
+    }
+    let days = delta / NANOS_PER_DAY + 1;
+    match sign {
+        1 => days > n as i128,
+        -1 => days <= n as i128,
+        _ => days == n as i128,
+    }
+}
+
 /// -readable/-writable/-executable use the effective credentials, just like
 /// GNU find's euidaccess-based checks.  faccessat with AT_EACCESS is the direct
 /// equivalent; the fallback handles platforms without that flag.
@@ -1273,6 +1326,7 @@ fn eval_pred(p: &Pred, ctx: &mut Ctx) -> bool {
             };
             time_age_matches(stat_time(m, stat_kind), ctx.now, matches!(kind, 'M' | 'A' | 'C'), *sign, *n)
         }
+        Pred::Used(sign, n) => meta.as_ref().map(|m| used_matches(m, *sign, *n)).unwrap_or(false),
         Pred::Newer(other) => {
             let (Some(m), Some(o)) = (meta.as_ref(), fs::metadata(other).ok()) else { return false };
             m.modified().ok() > o.modified().ok()
@@ -1416,6 +1470,30 @@ fn eval_pred(p: &Pred, ctx: &mut Ctx) -> bool {
                 });
             }
             true
+        }
+        Pred::OkExec(parts) => {
+            // -ok asks for confirmation on stderr before running the command;
+            // declining is not a find error, it simply skips the action.
+            eprint!("? ");
+            let _ = io::stderr().flush();
+            let mut answer = String::new();
+            let read = io::stdin().read_line(&mut answer).unwrap_or(0);
+            if read == 0 || !(answer.starts_with('y') || answer.starts_with('Y')) {
+                return false;
+            }
+            let mut args = Vec::new();
+            for part in parts {
+                args.push(part.replace("{}", ctx.path.as_os_str().to_string_lossy().as_ref()));
+            }
+            let ok = Command::new(&args[0])
+                .args(&args[1..])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if !ok {
+                ctx.exec_failed = true;
+            }
+            ok
         }
         Pred::Delete => {
             let ft = file_type(&ctx.path);
@@ -1657,7 +1735,9 @@ fn walk_dir(dir: &Path, depth: i32, opts: &Options, ctx: &mut Ctx) {
     let rd = match fs::read_dir(dir) {
         Ok(rd) => rd,
         Err(e) => {
-            eprintln!("find: '{}': {}", dir.display(), e);
+            if !(opts.ignore_readdir_race && e.kind() == io::ErrorKind::NotFound) {
+                eprintln!("find: '{}': {}", dir.display(), e);
+            }
             return;
         }
     };
