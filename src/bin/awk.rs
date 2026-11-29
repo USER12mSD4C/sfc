@@ -196,12 +196,51 @@ impl Val {
     }
 }
 
+/// Numeric-string conversion for awk values: consume the longest leading
+/// numeric prefix (strtod-style) and ignore anything after it.  `Val::Num`
+/// values are already numbers; this only applies to strings that are used in
+/// a numeric context (printf conversions, comparisons, arithmetic).
 fn parse_num(s: &str) -> f64 {
-    let t = s.trim();
-    if t.is_empty() {
+    let b = s.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() && b[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    let start = i;
+    if i < b.len() && matches!(b[i], b'+' | b'-') {
+        i += 1;
+    }
+    let mut digits = 0usize;
+    while i < b.len() && b[i].is_ascii_digit() {
+        i += 1;
+        digits += 1;
+    }
+    if i < b.len() && b[i] == b'.' {
+        i += 1;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+            digits += 1;
+        }
+    }
+    if digits == 0 {
         return 0.0;
     }
-    t.parse::<f64>().unwrap_or(0.0)
+    if i < b.len() && matches!(b[i], b'e' | b'E') {
+        let exp_start = i;
+        i += 1;
+        if i < b.len() && matches!(b[i], b'+' | b'-') {
+            i += 1;
+        }
+        let mut exp_digits = 0usize;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+            exp_digits += 1;
+        }
+        if exp_digits == 0 {
+            i = exp_start;
+        }
+    }
+    s[start..i].parse::<f64>().unwrap_or(0.0)
 }
 
 /// GNU awk's truth test for special variables such as IGNORECASE: numeric
@@ -289,7 +328,7 @@ fn format_specifier(fmt: &str) -> Option<char> {
         }
     }
     let c = *bytes.get(i)? as char;
-    matches!(c, 'f' | 'F' | 'e' | 'E' | 'g' | 'G' | 's' | 'c' | 'd' | 'i' | 'o' | 'x' | 'X').then_some(c)
+    matches!(c, 'f' | 'F' | 'e' | 'E' | 'g' | 'G' | 'a' | 'A' | 's' | 'c' | 'd' | 'i' | 'u' | 'o' | 'x' | 'X').then_some(c)
 }
 
 fn format_num_fmt(n: f64, fmt: &str) -> String {
@@ -308,10 +347,10 @@ fn format_num_fmt(n: f64, fmt: &str) -> String {
     match format_specifier(fmt) {
         // Keep the existing %g path (including the default OFMT/CONVFMT).
         Some('g' | 'G') => format_with_g_fmt(n, fmt),
-        Some(_) => format_printf(fmt, &[Val::Num(n)]),
+        Some(_) => format_printf(fmt, &[Val::Num(n)]).unwrap_or_else(|_| fmt.to_string()),
         // Degenerate formats such as `%%` still go through printf; GNU awk
         // prints bare format text verbatim when it has no conversion at all.
-        None if fmt.contains('%') => format_printf(fmt, &[Val::Num(n)]),
+        None if fmt.contains('%') => format_printf(fmt, &[Val::Num(n)]).unwrap_or_else(|_| fmt.to_string()),
         None => fmt.to_string(),
     }
 }
@@ -1429,10 +1468,10 @@ impl Interp {
         self.field0_dirty = true;
     }
 
-    fn write_redirected(&mut self, redir: Option<&Redir>, line: &str, ors: &str) -> Result<(), String> {
+    fn write_redirected(&mut self, redir: Option<&Redir>, line: &[u8], ors: &[u8]) -> Result<(), String> {
         let Some(redir) = redir else {
-            self.output.extend_from_slice(line.as_bytes());
-            self.output.extend_from_slice(ors.as_bytes());
+            self.output.extend_from_slice(line);
+            self.output.extend_from_slice(ors);
             return Ok(());
         };
         match redir {
@@ -1452,8 +1491,8 @@ impl Interp {
                     self.redir_files.insert(name.clone(), f);
                     self.redir_files.get_mut(&name).unwrap()
                 };
-                file.write_all(line.as_bytes()).map_err(|e| e.to_string())?;
-                file.write_all(ors.as_bytes()).map_err(|e| e.to_string())?;
+                file.write_all(line).map_err(|e| e.to_string())?;
+                file.write_all(ors).map_err(|e| e.to_string())?;
                 Ok(())
             }
             Redir::Pipe(e) => {
@@ -1469,8 +1508,8 @@ impl Interp {
                     self.redir_pipes.insert(name.clone(), (child, stdin));
                 }
                 let (_, stdin) = self.redir_pipes.get_mut(&name).unwrap();
-                stdin.write_all(line.as_bytes()).map_err(|e| e.to_string())?;
-                stdin.write_all(ors.as_bytes()).map_err(|e| e.to_string())?;
+                stdin.write_all(line).map_err(|e| e.to_string())?;
+                stdin.write_all(ors).map_err(|e| e.to_string())?;
                 Ok(())
             }
         }
@@ -1938,7 +1977,7 @@ impl Interp {
                 vals.push(self.eval(a)?);
             }
             let fmt = vals.first().map(|v| v.text()).unwrap_or_default();
-            let text = format_printf(&fmt, &vals[1..]);
+            let text = format_printf(&fmt, &vals[1..])?;
             if name == "sprintf" {
                 return Ok(Val::Str(text));
             }
@@ -2349,7 +2388,7 @@ impl Interp {
                 } else {
                     parts.join(&ofs)
                 };
-                match self.write_redirected(redir.as_ref(), &line, &ors) {
+                match self.write_redirected(redir.as_ref(), line.as_bytes(), ors.as_bytes()) {
                     Ok(()) => Flow::Normal,
                     Err(err) => {
                         eprintln!("awk: {err}");
@@ -2375,8 +2414,14 @@ impl Interp {
                         }
                     }
                 }
-                let text = format_printf(&fmt, &vals);
-                match self.write_redirected(redir.as_ref(), &text, "") {
+                let text = match format_printf_bytes(&fmt, &vals) {
+                    Ok(text) => text,
+                    Err(err) => {
+                        eprintln!("awk: {err}");
+                        return Flow::Exit(2);
+                    }
+                };
+                match self.write_redirected(redir.as_ref(), &text, b"") {
                     Ok(()) => Flow::Normal,
                     Err(err) => {
                         eprintln!("awk: {err}");
@@ -2796,20 +2841,100 @@ fn gensub_all(re: &Regex, text: &str, repl: &str, how: &str) -> (String, usize) 
     (out, count)
 }
 
-fn format_printf(fmt: &str, args: &[Val]) -> String {
+fn printf_missing_args(fmt: &str, pos: usize) -> String {
+    format!(
+        "cmd. line:1: fatal: not enough arguments to satisfy format string\n\t`{}'\n\t{}^ ran out for this one",
+        fmt,
+        " ".repeat(pos)
+    )
+}
+
+/// Format a C-style hex float (gawk's %a/%A extension) without libc.
+fn format_hex_float(n: f64, spec: char, precision: Option<usize>, sign: bool, space: bool) -> String {
+    if n.is_nan() {
+        return "nan".to_string();
+    }
+    if n.is_infinite() {
+        return if n > 0.0 { "inf" } else { "-inf" }.to_string();
+    }
+    let upper = spec == 'A';
+    let (lead, abs) = if n.is_sign_negative() && n != 0.0 {
+        ("-", -n)
+    } else if sign {
+        ("+", n)
+    } else if space {
+        (" ", n)
+    } else {
+        ("", n)
+    };
+    if abs == 0.0 {
+        return format!("{lead}0{}0p+0", if upper { 'X' } else { 'x' });
+    }
+    let mut mant = abs;
+    let mut exp = 0i32;
+    while mant >= 2.0 {
+        mant /= 2.0;
+        exp += 1;
+    }
+    while mant < 1.0 {
+        mant *= 2.0;
+        exp -= 1;
+    }
+    // With zero explicit precision gawk rounds the mantissa to an integer
+    // hex digit (1.5 -> 0x2p+0 rather than truncating to 0x1p+0).
+    if precision == Some(0) && mant >= 1.5 {
+        mant = 2.0;
+    }
+    let int_part = mant.trunc() as u64;
+    let mut frac = mant - 1.0;
+    let mut digits = String::new();
+    let limit = precision.unwrap_or(13).min(13);
+    for _ in 0..limit {
+        frac *= 16.0;
+        let d = frac.trunc() as usize;
+        digits.push(char::from_digit(d as u32, 16).unwrap_or('0'));
+        frac -= d as f64;
+    }
+    if precision.is_none() {
+        while digits.ends_with('0') {
+            digits.pop();
+        }
+    }
+    let marker = if upper { 'P' } else { 'p' };
+    if digits.is_empty() {
+        format!("{lead}0{}{int_part}{marker}{}{}", if upper { 'X' } else { 'x' }, if exp < 0 { '-' } else { '+' }, exp.abs())
+    } else {
+        format!("{lead}0{}{int_part}.{digits}{marker}{}{}", if upper { 'X' } else { 'x' }, if exp < 0 { '-' } else { '+' }, exp.abs())
+    }
+}
+
+/// Internal formatter.  Returns an error when a conversion has no matching
+/// argument so that `printf`/`sprintf` can report gawk's fatal diagnostic.
+fn format_printf_bytes(fmt: &str, args: &[Val]) -> Result<Vec<u8>, String> {
     let bytes = fmt.as_bytes();
-    let mut out = String::new();
+    let mut out: Vec<u8> = Vec::new();
     let mut i = 0usize;
     let mut ai = 0usize;
+    macro_rules! take_arg {
+        ($pos:expr) => {{
+            match args.get(ai) {
+                Some(v) => {
+                    ai += 1;
+                    v.clone()
+                }
+                None => return Err(printf_missing_args(fmt, $pos)),
+            }
+        }};
+    }
     while i < bytes.len() {
         if bytes[i] != b'%' {
-            out.push(bytes[i] as char);
+            out.push(bytes[i]);
             i += 1;
             continue;
         }
         i += 1;
         if i < bytes.len() && bytes[i] == b'%' {
-            out.push('%');
+            out.push(b'%');
             i += 1;
             continue;
         }
@@ -2817,21 +2942,23 @@ fn format_printf(fmt: &str, args: &[Val]) -> String {
         let mut zero = false;
         let mut sign = false;
         let mut space = false;
+        let mut alt = false;
         while i < bytes.len() && matches!(bytes[i], b'-' | b'+' | b' ' | b'0' | b'#') {
             match bytes[i] {
                 b'-' => left = true,
                 b'0' => zero = true,
                 b'+' => sign = true,
                 b' ' => space = true,
+                b'#' => alt = true,
                 _ => {}
             }
             i += 1;
         }
         let mut width: Option<usize> = None;
         if i < bytes.len() && bytes[i] == b'*' {
+            let star_pos = i;
             i += 1;
-            let wv = args.get(ai).cloned().unwrap_or(Val::Num(0.0)).num() as i64;
-            ai += 1;
+            let wv = take_arg!(star_pos).num() as i64;
             if wv < 0 {
                 left = true;
                 width = Some((-wv) as usize);
@@ -2852,9 +2979,9 @@ fn format_printf(fmt: &str, args: &[Val]) -> String {
         if i < bytes.len() && bytes[i] == b'.' {
             i += 1;
             if i < bytes.len() && bytes[i] == b'*' {
+                let star_pos = i;
                 i += 1;
-                let pv = args.get(ai).cloned().unwrap_or(Val::Num(0.0)).num() as i64;
-                ai += 1;
+                let pv = take_arg!(star_pos).num() as i64;
                 precision = Some(if pv < 0 { 0 } else { pv as usize });
             } else {
                 let mut p = String::new();
@@ -2868,19 +2995,26 @@ fn format_printf(fmt: &str, args: &[Val]) -> String {
         if i >= bytes.len() {
             break;
         }
+        let spec_pos = i;
         let spec = bytes[i] as char;
         i += 1;
-        let v = args.get(ai).cloned().unwrap_or(Val::Num(0.0));
-        ai += 1;
+        // Unknown conversions echo `%spec` and do not consume an argument in
+        // gawk, so only fetch one for the conversions we actually implement.
+        let known = matches!(
+            spec,
+            's' | 'd' | 'i' | 'c' | 'f' | 'e' | 'E' | 'g' | 'G' | 'o' | 'x' | 'X' | 'u' | 'a' | 'A'
+        );
+        let v = if known { take_arg!(spec_pos) } else { Val::Num(0.0) };
         let w = width.unwrap_or(0);
         let p = precision.unwrap_or(6);
-        let text = match spec {
+        let mut alt_len = 0usize;
+        let text: Vec<u8> = match spec {
             's' => {
                 let mut s = v.text();
                 if let Some(pr) = precision {
                     s = s.chars().take(pr).collect();
                 }
-                s
+                s.into_bytes()
             }
             'd' | 'i' => {
                 let n = v.num() as i64;
@@ -2892,19 +3026,23 @@ fn format_printf(fmt: &str, args: &[Val]) -> String {
                         s.clear();
                     }
                 }
-                if n < 0 { format!("-{s}") } else if sign { format!("+{s}") } else if space { format!(" {s}") } else { s }
+                let s = if n < 0 { format!("-{s}") } else if sign { format!("+{s}") } else if space { format!(" {s}") } else { s };
+                s.into_bytes()
             }
             'c' => {
-                match v {
-                    Val::Num(n) => char::from_u32(n as u32).unwrap_or('\0').to_string(),
-                    Val::Str(ref s) => s.chars().next().map(|c| c.to_string()).unwrap_or_default(),
-                }
+                let byte = match v {
+                    // Rust's float-to-int `as` saturates; go through i64 so
+                    // that %c truncates modulo 256 like gawk (e.g. -1 -> 0xff).
+                    Val::Num(n) => (n as i64) as u8,
+                    Val::Str(ref s) => s.as_bytes().first().copied().unwrap_or(0),
+                };
+                vec![byte]
             }
             'f' => {
                 let n = if v.num() == 0.0 { 0.0 } else { v.num() };
                 let mut s = format!("{:.*}", p, n.abs());
                 if n.is_sign_negative() && n != 0.0 { s = format!("-{s}"); } else if sign { s = format!("+{s}"); } else if space { s = format!(" {s}"); }
-                s
+                s.into_bytes()
             }
             'e' | 'E' => {
                 let n = if v.num() == 0.0 { 0.0 } else { v.num() };
@@ -2916,7 +3054,7 @@ fn format_printf(fmt: &str, args: &[Val]) -> String {
                     s = format!("{head}{}{:02}", if exp < 0 { '-' } else { '+' }, exp.abs());
                 }
                 if n.is_sign_negative() && n != 0.0 { s = format!("-{s}"); } else if sign { s = format!("+{s}"); } else if space { s = format!(" {s}"); }
-                s
+                s.into_bytes()
             }
             'g' | 'G' => {
                 let n = if v.num() == 0.0 { 0.0 } else { v.num() };
@@ -2948,41 +3086,91 @@ fn format_printf(fmt: &str, args: &[Val]) -> String {
                     }
                 }
                 if n.is_sign_negative() && n != 0.0 { s = format!("-{s}"); } else if sign { s = format!("+{s}"); } else if space { s = format!(" {s}"); }
-                s
+                s.into_bytes()
             }
-            'o' => format!("{:o}", v.num() as i64),
-            'x' => format!("{:x}", v.num() as i64),
-            'X' => format!("{:X}", v.num() as i64),
-            _ => spec.to_string(),
+            'o' => {
+                let f = v.num();
+                if f.abs() >= u64::MAX as f64 {
+                    format_with_g_fmt(f, "%.6g").into_bytes()
+                } else {
+                    // Like %u, octal renders negative values as unsigned words.
+                    let u = if f < 0.0 { (f as i64) as u64 } else { f as u64 };
+                    let mut s = format!("{u:o}");
+                    if alt && !s.starts_with('0') {
+                        s.insert(0, '0');
+                        alt_len = 1;
+                    }
+                    let s = if sign { format!("+{s}") } else if space { format!(" {s}") } else { s };
+                    s.into_bytes()
+                }
+            }
+            'x' | 'X' => {
+                let f = v.num();
+                if f.abs() >= u64::MAX as f64 {
+                    format_with_g_fmt(f, "%.6g").into_bytes()
+                } else {
+                    let u = if f < 0.0 { (f as i64) as u64 } else { f as u64 };
+                    let mut s = if spec == 'x' { format!("{u:x}") } else { format!("{u:X}") };
+                    if alt && u != 0 {
+                        let prefix = if spec == 'x' { "0x" } else { "0X" };
+                        s.insert_str(0, prefix);
+                        alt_len = 2;
+                    }
+                    let s = if sign { format!("+{s}") } else if space { format!(" {s}") } else { s };
+                    s.into_bytes()
+                }
+            }
+            'u' => {
+                let n = v.num();
+                if n.abs() >= u64::MAX as f64 {
+                    format_with_g_fmt(n, "%.6g").into_bytes()
+                } else {
+                    let u = if n < 0.0 { (n as i64) as u64 } else { n as u64 };
+                    let mut s = u.to_string();
+                    if let Some(pr) = precision {
+                        if s.len() < pr {
+                            s = "0".repeat(pr - s.len()) + &s;
+                        } else if pr == 0 && u == 0 {
+                            s.clear();
+                        }
+                    }
+                    let s = if sign { format!("+{s}") } else if space { format!(" {s}") } else { s };
+                    s.into_bytes()
+                }
+            }
+            'a' | 'A' => format_hex_float(v.num(), spec, precision, sign, space).into_bytes(),
+            _ => format!("%{spec}").into_bytes(),
         };
         if text.len() < w {
             let pad = w - text.len();
             if left {
-                out.push_str(&text);
-                out.push_str(&" ".repeat(pad));
+                out.extend_from_slice(&text);
+                out.resize(out.len() + pad, b' ');
             } else if zero
-                && matches!(spec, 'd' | 'i' | 'o' | 'x' | 'X' | 'f' | 'e' | 'E' | 'g' | 'G')
-                && (precision.is_none() || matches!(spec, 'f' | 'e' | 'E' | 'g' | 'G'))
+                && matches!(spec, 'd' | 'i' | 'u' | 'o' | 'x' | 'X' | 'f' | 'e' | 'E' | 'g' | 'G' | 'a' | 'A')
+                && (precision.is_none() || matches!(spec, 'f' | 'e' | 'E' | 'g' | 'G' | 'a' | 'A'))
             {
-                let mut chars = text.chars();
-                let first = chars.next().unwrap_or('\0');
-                if matches!(first, '+' | '-' | ' ') {
-                    out.push(first);
-                    out.push_str(&"0".repeat(pad));
-                    out.push_str(chars.as_str());
-                } else {
-                    out.push_str(&"0".repeat(pad));
-                    out.push_str(&text);
-                }
+                let sign_len = if matches!(text.first().copied(), Some(b'+' | b'-' | b' ')) { 1 } else { 0 };
+                let split = sign_len + alt_len;
+                out.extend_from_slice(&text[..split]);
+                out.resize(out.len() + pad, b'0');
+                out.extend_from_slice(&text[split..]);
             } else {
-                out.push_str(&" ".repeat(pad));
-                out.push_str(&text);
+                out.resize(out.len() + pad, b' ');
+                out.extend_from_slice(&text);
             }
         } else {
-            out.push_str(&text);
+            out.extend_from_slice(&text);
         }
     }
-    out
+    Ok(out)
+}
+
+/// String form used where the value must be stored as a Rust `String`
+/// (CONVFMT/OFMT rendering and the `sprintf` builtin).
+fn format_printf(fmt: &str, args: &[Val]) -> Result<String, String> {
+    let bytes = format_printf_bytes(fmt, args)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 fn parse_args() -> Result<(String, Vec<String>, Vec<(String, String)>), String> {
