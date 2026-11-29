@@ -1,3 +1,4 @@
+use std::collections::{HashSet, VecDeque};
 use std::env;
 use std::ffi::OsString;
 use std::fs;
@@ -22,6 +23,12 @@ Print the resolved absolute file name.
 ";
 const VERSION: &str = "realpath (sfc) 1.6.0\n";
 
+const ELOOP: i32 = 40;
+const ENOTDIR: i32 = 20;
+// GNU's canonicalize-missing stops following a detected symlink loop after
+// this many symlink expansions and prints the unresolved target path.
+const MISSING_LOOP_HOPS: usize = 20;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
     AllButLast,
@@ -40,106 +47,184 @@ struct Config {
 }
 
 fn io_message(e: &io::Error) -> String {
-    if let Some(code) = e.raw_os_error() {
-        unsafe {
-            let ptr = libc::strerror(code);
-            if !ptr.is_null() {
-                return std::ffi::CStr::from_ptr(ptr).to_string_lossy().into_owned();
-            }
-        }
+    let text = e.to_string();
+    match text.rfind(" (os error ") {
+        Some(idx) => text[..idx].to_string(),
+        None => text,
     }
-    e.to_string()
 }
 
-// Resolve symlinks and `..` components while allowing an arbitrary number of
-// missing trailing components (GNU's --canonicalize-missing).
-fn resolve(path: &Path, mode: Mode) -> io::Result<PathBuf> {
-    if mode == Mode::Strip {
+#[derive(Clone)]
+enum Token {
+    Root,
+    Cur,
+    Parent,
+    Normal(OsString),
+}
+
+fn tokens(path: &Path) -> Vec<Token> {
+    path.components()
+        .map(|c| match c {
+            Component::RootDir => Token::Root,
+            Component::CurDir => Token::Cur,
+            Component::ParentDir => Token::Parent,
+            Component::Normal(name) => Token::Normal(name.to_os_string()),
+            Component::Prefix(_) => Token::Root,
+        })
+        .collect()
+}
+
+fn lexical_normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for token in tokens(path) {
+        match token {
+            Token::Root => out = PathBuf::from("/"),
+            Token::Cur => {}
+            Token::Parent => {
+                out.pop();
+            }
+            Token::Normal(name) => out.push(name),
+        }
+    }
+    out
+}
+
+enum Step {
+    Continue,
+    Done(PathBuf),
+}
+
+struct Resolver {
+    pending: VecDeque<Token>,
+    seen: HashSet<PathBuf>,
+    hops: usize,
+    looped: bool,
+    mode: Mode,
+}
+
+impl Resolver {
+    fn new(mode: Mode) -> Self {
+        Self {
+            pending: VecDeque::new(),
+            seen: HashSet::new(),
+            hops: 0,
+            looped: false,
+            mode,
+        }
+    }
+
+    fn resolve(mut self, path: &Path) -> io::Result<PathBuf> {
         let mut out = if path.is_absolute() {
             PathBuf::from("/")
         } else {
-            env::current_dir()?
+            fs::canonicalize(".")?
         };
-        for c in path.components() {
-            match c {
-                Component::RootDir => out.push("/"),
-                Component::CurDir => {}
-                Component::ParentDir => {
+        self.pending.extend(tokens(path));
+
+        while let Some(token) = self.pending.pop_front() {
+            match token {
+                Token::Root => out = PathBuf::from("/"),
+                Token::Cur => {}
+                Token::Parent => {
                     out.pop();
                 }
-                Component::Normal(n) => out.push(n),
-                Component::Prefix(_) => {}
+                Token::Normal(name) => {
+                    let last = !self.pending.iter().any(|t| matches!(t, Token::Normal(_)));
+                    match self.step(&mut out, &name, last)? {
+                        Step::Continue => {}
+                        Step::Done(resolved) => return Ok(resolved),
+                    }
+                }
             }
         }
-        return Ok(out);
+        Ok(out)
     }
 
+    fn step(&mut self, out: &mut PathBuf, name: &OsString, last: bool) -> io::Result<Step> {
+        if self.mode != Mode::Missing
+            && out.as_path() != Path::new("/")
+            && fs::metadata(out.as_path())
+                .map(|m| !m.is_dir())
+                .unwrap_or(false)
+        {
+            return Err(io::Error::from_raw_os_error(ENOTDIR));
+        }
+
+        let candidate = out.join(name);
+        match fs::canonicalize(&candidate) {
+            Ok(resolved) => {
+                *out = resolved;
+                Ok(Step::Continue)
+            }
+            Err(e) => match fs::symlink_metadata(&candidate) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    let target = fs::read_link(&candidate)?;
+                    if !self.seen.insert(candidate.clone()) {
+                        if self.mode == Mode::Missing {
+                            self.looped = true;
+                        } else {
+                            return Err(io::Error::from_raw_os_error(ELOOP));
+                        }
+                    }
+                    let next = if target.is_absolute() {
+                        target
+                    } else {
+                        out.join(target)
+                    };
+                    if self.looped && self.hops + 1 >= MISSING_LOOP_HOPS {
+                        return Ok(Step::Done(lexical_normalize(&next)));
+                    }
+                    self.hops += 1;
+                    for token in tokens(&next).into_iter().rev() {
+                        self.pending.push_front(token);
+                    }
+                    Ok(Step::Continue)
+                }
+                Ok(_) => {
+                    *out = candidate;
+                    Ok(Step::Continue)
+                }
+                Err(_) => {
+                    let must_exist = match self.mode {
+                        Mode::AllButLast => !last,
+                        Mode::Existing => true,
+                        Mode::Missing | Mode::Strip => false,
+                    };
+                    if must_exist {
+                        return Err(e);
+                    }
+                    *out = candidate;
+                    Ok(Step::Continue)
+                }
+            },
+        }
+    }
+}
+
+// Strip mode leaves symlinks unexpanded, but the kernel still reports ELOOP
+// while lstat()ing a component that is part of a symlink cycle. Missing
+// components remain acceptable, matching `realpath -s missing`.
+fn resolve_strip(path: &Path) -> io::Result<PathBuf> {
     let mut out = if path.is_absolute() {
         PathBuf::from("/")
     } else {
-        fs::canonicalize(".")?
+        env::current_dir()?
     };
-    let comps: Vec<_> = path.components().collect();
-    let last_normal = comps
-        .iter()
-        .rposition(|c| matches!(c, Component::Normal(_)))
-        .unwrap_or(0);
-
-    for (idx, c) in comps.into_iter().enumerate() {
-        match c {
+    for component in path.components() {
+        match component {
             Component::RootDir => out = PathBuf::from("/"),
             Component::CurDir => {}
             Component::ParentDir => {
                 out.pop();
             }
             Component::Normal(name) => {
-                // In the canonicalizing modes every component before the last
-                // must be an existing directory (GNU reports ENOTDIR otherwise).
-                if mode != Mode::Missing
-                    && out != Path::new("/")
-                    && fs::metadata(&out).map(|m| !m.is_dir()).unwrap_or(false)
-                {
-                    return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
-                }
                 let candidate = out.join(name);
-                match fs::canonicalize(&candidate) {
-                    Ok(resolved) => out = resolved,
-                    Err(e) => match fs::symlink_metadata(&candidate) {
-                        Ok(meta) if meta.file_type().is_symlink() => {
-                            let target = fs::read_link(&candidate)?;
-                            let next = if target.is_absolute() {
-                                target
-                            } else {
-                                out.join(target)
-                            };
-                            // A final symlink is resolved even when its target does
-                            // not exist (except with -e). Non-final symlinks must
-                            // resolve to an existing directory in canonicalizing modes.
-                            let target_mode = if mode == Mode::Missing || idx == last_normal {
-                                mode
-                            } else {
-                                Mode::Existing
-                            };
-                            out = match resolve(&next, target_mode) {
-                                Ok(resolved) => resolved,
-                                Err(_) if mode != Mode::Existing && idx == last_normal => next,
-                                Err(resolve_err) => return Err(resolve_err),
-                            };
-                        }
-                        Ok(_) => out = candidate,
-                        Err(_) => {
-                            let must_exist = match mode {
-                                Mode::AllButLast => idx != last_normal,
-                                Mode::Existing => true,
-                                Mode::Missing | Mode::Strip => false,
-                            };
-                            if must_exist {
-                                return Err(e);
-                            }
-                            out = candidate;
-                        }
-                    },
+                if let Err(e) = fs::metadata(&candidate) {
+                    if e.raw_os_error() == Some(ELOOP) {
+                        return Err(e);
+                    }
                 }
+                out = candidate;
             }
             Component::Prefix(_) => {}
         }
@@ -147,14 +232,18 @@ fn resolve(path: &Path, mode: Mode) -> io::Result<PathBuf> {
     Ok(out)
 }
 
+fn resolve(path: &Path, mode: Mode) -> io::Result<PathBuf> {
+    if mode == Mode::Strip {
+        resolve_strip(path)
+    } else {
+        Resolver::new(mode).resolve(path)
+    }
+}
+
 fn relative_path(path: &Path, base: &Path, only_below: bool) -> PathBuf {
     let a: Vec<_> = path.components().collect();
     let b: Vec<_> = base.components().collect();
-    let common = a
-        .iter()
-        .zip(b.iter())
-        .take_while(|(x, y)| x == y)
-        .count();
+    let common = a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count();
     if only_below && common != b.len() {
         return path.to_path_buf();
     }
@@ -261,9 +350,11 @@ fn main() -> ExitCode {
         return ExitCode::from(1);
     }
 
-    let relative = cfg.relative_to.as_ref().map(|p| (Path::new(p), false)).or_else(|| {
-        cfg.relative_base.as_ref().map(|p| (Path::new(p), true))
-    });
+    let relative = cfg
+        .relative_to
+        .as_ref()
+        .map(|p| (Path::new(p), false))
+        .or_else(|| cfg.relative_base.as_ref().map(|p| (Path::new(p), true)));
     let base = match relative {
         Some((p, below)) => match resolve(p, cfg.mode) {
             Ok(resolved) => Some((resolved, below)),
