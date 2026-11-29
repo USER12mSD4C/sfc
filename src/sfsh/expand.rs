@@ -1329,7 +1329,8 @@ fn glob_word(s: &str, vars: &mut ShellVars) -> Vec<String> {
     }
     let mut res = glob_path(s, vars);
     if res.is_empty() && vars.shopt("failglob") {
-        eprintln!("sfsh: no match: {}", s);
+        let line = vars.get("LINENO").unwrap_or_else(|| "1".to_string());
+        eprintln!("sfsh: line {}: no match: {}", line, s);
         vars.glob_error = true;
         Vec::new()
     } else if res.is_empty() && vars.shopt("nullglob") {
