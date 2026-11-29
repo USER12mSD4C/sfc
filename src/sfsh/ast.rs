@@ -18,6 +18,11 @@ pub enum ParamOp {
     UpperAll,
     LowerFirst,
     LowerAll,
+    /// Case modifiers with a pattern, applied to each matching character.
+    UpperFirstPat(String),
+    UpperAllPat(String),
+    LowerFirstPat(String),
+    LowerAllPat(String),
     Indirect,
     Indices,
     PrefixNames(char),

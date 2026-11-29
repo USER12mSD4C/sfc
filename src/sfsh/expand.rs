@@ -71,6 +71,24 @@ fn double_quote_value(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"").replace('$', "\\$").replace('`', "\\`"))
 }
 
+/// `${!name}` where `name` is a nameref expands to the name it points at.
+/// bash follows chains of namerefs to the final, non-nameref target name.
+fn nameref_target_name(name: &str, vars: &ShellVars) -> Option<String> {
+    if !vars.namerefs.contains_key(name) {
+        return None;
+    }
+    let mut current = name.to_string();
+    let mut seen: Vec<String> = Vec::new();
+    while let Some(next) = vars.namerefs.get(&current).cloned() {
+        if seen.contains(&next) {
+            break;
+        }
+        seen.push(next.clone());
+        current = next;
+    }
+    Some(current)
+}
+
 /// Resolve the target of `${!name}`; an array target expands to element 0.
 fn indirect_value(name: &str, vars: &ShellVars) -> String {
     if let Some(value) = vars.get(name) {
@@ -734,25 +752,49 @@ fn expand_dquote_fields(
     }
 
     if parts.len() == 1 {
-        if let WordPart::Param(name, Some(ParamOp::Transform(kind))) = &parts[0] {
-            if name == "@" {
-                let vals = vars.positional.clone();
-                return vals
-                    .iter()
-                    .map(|v| transform_parameter(v, *kind, name, vars))
-                    .collect();
-            }
-            if let Some((base, index)) = parse_array_subscript(name) {
-                if index == "@" {
-                    if *kind == 'A' {
-                        return vec![array_assignment_repr(base, vars)];
+        if let WordPart::Param(name, Some(op)) = &parts[0] {
+            match op {
+                ParamOp::Transform(kind) => {
+                    if name == "@" {
+                        let vals = vars.positional.clone();
+                        return vals
+                            .iter()
+                            .map(|v| transform_parameter(v, *kind, name, vars))
+                            .collect();
                     }
-                    let vals = vars.array_values(base);
-                    return vals
-                        .iter()
-                        .map(|v| transform_parameter(v, *kind, name, vars))
-                        .collect();
+                    if let Some((base, index)) = parse_array_subscript(name) {
+                        if index == "@" {
+                            if *kind == 'A' {
+                                return vec![array_assignment_repr(base, vars)];
+                            }
+                            let vals = vars.array_values(base);
+                            return vals
+                                .iter()
+                                .map(|v| transform_parameter(v, *kind, name, vars))
+                                .collect();
+                        }
+                    }
                 }
+                ParamOp::UpperFirst
+                | ParamOp::UpperAll
+                | ParamOp::LowerFirst
+                | ParamOp::LowerAll
+                | ParamOp::UpperFirstPat(_)
+                | ParamOp::UpperAllPat(_)
+                | ParamOp::LowerFirstPat(_)
+                | ParamOp::LowerAllPat(_) => {
+                    if let Some((base, index)) = parse_array_subscript(name) {
+                        if index == "@" {
+                            let pat = case_op_pattern(op, vars, aliases, funcs);
+                            let vals = vars.array_values(base);
+                            return vals
+                                .iter()
+                                .map(|v| case_op_transform(v, op, &pat, vars, aliases, funcs))
+                                .collect();
+                        }
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -1258,8 +1300,13 @@ fn expand_part(
                                 | ParamOp::UpperAll
                                 | ParamOp::LowerFirst
                                 | ParamOp::LowerAll
+                                | ParamOp::UpperFirstPat(_)
+                                | ParamOp::UpperAllPat(_)
+                                | ParamOp::LowerFirstPat(_)
+                                | ParamOp::LowerAllPat(_)
                                 | ParamOp::Transform(_)
                         ) {
+                            let case_pat = case_op_pattern(o, vars, aliases, funcs);
                             let mapped: Vec<String> = vars
                                 .array_values(base)
                                 .iter()
@@ -1283,10 +1330,16 @@ fn expand_part(
                                     ParamOp::RemLF(p) => remove_prefix(v, p, true),
                                     ParamOp::RemSB(p) => remove_suffix(v, p, false),
                                     ParamOp::RemLB(p) => remove_suffix(v, p, true),
-                                    ParamOp::UpperFirst => case_transform(v, true, false),
-                                    ParamOp::UpperAll => case_transform(v, true, true),
-                                    ParamOp::LowerFirst => case_transform(v, false, false),
-                                    ParamOp::LowerAll => case_transform(v, false, true),
+                                    ParamOp::UpperFirst
+                                    | ParamOp::UpperAll
+                                    | ParamOp::LowerFirst
+                                    | ParamOp::LowerAll
+                                    | ParamOp::UpperFirstPat(_)
+                                    | ParamOp::UpperAllPat(_)
+                                    | ParamOp::LowerFirstPat(_)
+                                    | ParamOp::LowerAllPat(_) => {
+                                        case_op_transform(v, o, &case_pat, vars, aliases, funcs)
+                                    }
                                     ParamOp::Transform(k) => {
                                         transform_parameter(v, *k, name, vars)
                                     }
@@ -1427,8 +1480,25 @@ fn expand_part(
                         ParamOp::LowerAll => {
                             val = case_transform(&val, false, true);
                         }
+                        ParamOp::UpperFirstPat(p) => {
+                            let pat = expand_param_word(p, vars, aliases, funcs);
+                            val = case_transform_pattern(&val, true, false, &pat, vars, aliases, funcs);
+                        }
+                        ParamOp::UpperAllPat(p) => {
+                            let pat = expand_param_word(p, vars, aliases, funcs);
+                            val = case_transform_pattern(&val, true, true, &pat, vars, aliases, funcs);
+                        }
+                        ParamOp::LowerFirstPat(p) => {
+                            let pat = expand_param_word(p, vars, aliases, funcs);
+                            val = case_transform_pattern(&val, false, false, &pat, vars, aliases, funcs);
+                        }
+                        ParamOp::LowerAllPat(p) => {
+                            let pat = expand_param_word(p, vars, aliases, funcs);
+                            val = case_transform_pattern(&val, false, true, &pat, vars, aliases, funcs);
+                        }
                         ParamOp::Indirect => {
-                            val = indirect_value(&val, vars);
+                            val = nameref_target_name(base, vars)
+                                .unwrap_or_else(|| indirect_value(&val, vars));
                         }
                         ParamOp::PrefixNames(_) => {
                             val = prefix_names(name, vars);
@@ -1682,8 +1752,25 @@ fn expand_part(
                     ParamOp::LowerAll => {
                         val = case_transform(&val, false, true);
                     }
+                    ParamOp::UpperFirstPat(p) => {
+                        let pat = expand_param_word(p, vars, aliases, funcs);
+                        val = case_transform_pattern(&val, true, false, &pat, vars, aliases, funcs);
+                    }
+                    ParamOp::UpperAllPat(p) => {
+                        let pat = expand_param_word(p, vars, aliases, funcs);
+                        val = case_transform_pattern(&val, true, true, &pat, vars, aliases, funcs);
+                    }
+                    ParamOp::LowerFirstPat(p) => {
+                        let pat = expand_param_word(p, vars, aliases, funcs);
+                        val = case_transform_pattern(&val, false, false, &pat, vars, aliases, funcs);
+                    }
+                    ParamOp::LowerAllPat(p) => {
+                        let pat = expand_param_word(p, vars, aliases, funcs);
+                        val = case_transform_pattern(&val, false, true, &pat, vars, aliases, funcs);
+                    }
                     ParamOp::Indirect => {
-                        val = indirect_value(&val, vars);
+                        val = nameref_target_name(clean_name, vars)
+                            .unwrap_or_else(|| indirect_value(&val, vars));
                     }
                     ParamOp::PrefixNames(_) => {
                         val = prefix_names(name, vars);
@@ -1949,6 +2036,88 @@ fn case_transform(s: &str, upper: bool, all: bool) -> String {
             }
             None => String::new(),
         }
+    }
+}
+
+/// `${var^^pattern}` / `${var,,pattern}`: bash matches the pattern against
+/// each character on its own, then changes the case of the matching ones.
+/// `${var^pattern}` / `${var,pattern}` change only the first match.
+fn case_transform_pattern(
+    s: &str,
+    upper: bool,
+    all: bool,
+    pat: &str,
+    vars: &mut ShellVars,
+    aliases: &HashMap<String, String>,
+    funcs: &HashMap<String, Command>,
+) -> String {
+    let expanded = expand_param_word(pat, vars, aliases, funcs);
+    let pc: Vec<char> = expanded.chars().collect();
+    let mut out = String::new();
+    let mut converted = false;
+
+    for c in s.chars() {
+        let matches = match_glob_chars(&pc, &[c]);
+        if matches && (all || !converted) {
+            if upper {
+                out.extend(c.to_uppercase());
+            } else {
+                out.extend(c.to_lowercase());
+            }
+            if !all {
+                converted = true;
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Expand the pattern carried by a case-modifying parameter operation (empty
+/// for the plain `${var^^}` / `${var,}` forms).
+fn case_op_pattern(
+    op: &ParamOp,
+    vars: &mut ShellVars,
+    aliases: &HashMap<String, String>,
+    funcs: &HashMap<String, Command>,
+) -> String {
+    match op {
+        ParamOp::UpperFirstPat(p)
+        | ParamOp::UpperAllPat(p)
+        | ParamOp::LowerFirstPat(p)
+        | ParamOp::LowerAllPat(p) => expand_param_word(p, vars, aliases, funcs),
+        _ => String::new(),
+    }
+}
+
+/// Apply a case-modifying parameter operation to one value.
+fn case_op_transform(
+    value: &str,
+    op: &ParamOp,
+    pat: &str,
+    vars: &mut ShellVars,
+    aliases: &HashMap<String, String>,
+    funcs: &HashMap<String, Command>,
+) -> String {
+    match op {
+        ParamOp::UpperFirst => case_transform(value, true, false),
+        ParamOp::UpperAll => case_transform(value, true, true),
+        ParamOp::LowerFirst => case_transform(value, false, false),
+        ParamOp::LowerAll => case_transform(value, false, true),
+        ParamOp::UpperFirstPat(_) => {
+            case_transform_pattern(value, true, false, pat, vars, aliases, funcs)
+        }
+        ParamOp::UpperAllPat(_) => {
+            case_transform_pattern(value, true, true, pat, vars, aliases, funcs)
+        }
+        ParamOp::LowerFirstPat(_) => {
+            case_transform_pattern(value, false, false, pat, vars, aliases, funcs)
+        }
+        ParamOp::LowerAllPat(_) => {
+            case_transform_pattern(value, false, true, pat, vars, aliases, funcs)
+        }
+        _ => value.to_string(),
     }
 }
 

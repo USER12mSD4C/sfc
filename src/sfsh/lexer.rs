@@ -1247,17 +1247,27 @@ fn parse_param_expansion(inner: &str) -> (String, Option<ParamOp>) {
             }
         }
         '^' => {
-            if rest.starts_with('^') {
-                Some(ParamOp::UpperAll)
-            } else {
-                Some(ParamOp::UpperFirst)
+            let (all, tail) = match rest.strip_prefix('^') {
+                Some(t) => (true, t),
+                None => (false, rest.as_str()),
+            };
+            match (all, tail.is_empty()) {
+                (false, true) => Some(ParamOp::UpperFirst),
+                (true, true) => Some(ParamOp::UpperAll),
+                (false, false) => Some(ParamOp::UpperFirstPat(tail.to_string())),
+                (true, false) => Some(ParamOp::UpperAllPat(tail.to_string())),
             }
         }
         ',' => {
-            if rest.starts_with(',') {
-                Some(ParamOp::LowerAll)
-            } else {
-                Some(ParamOp::LowerFirst)
+            let (all, tail) = match rest.strip_prefix(',') {
+                Some(t) => (true, t),
+                None => (false, rest.as_str()),
+            };
+            match (all, tail.is_empty()) {
+                (false, true) => Some(ParamOp::LowerFirst),
+                (true, true) => Some(ParamOp::LowerAll),
+                (false, false) => Some(ParamOp::LowerFirstPat(tail.to_string())),
+                (true, false) => Some(ParamOp::LowerAllPat(tail.to_string())),
             }
         }
         '@' => Some(ParamOp::Transform(rest.chars().next().unwrap_or('Q'))),
