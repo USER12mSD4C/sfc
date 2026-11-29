@@ -91,27 +91,98 @@ fn gnu_compl(n: u64) -> f64 {
     }
 }
 
+/// Convert a run of ASCII digits into an i64, saturating at the i64 bounds
+/// the way C's `strtol()` does when `errno == ERANGE`.
+fn digits_to_i64(digits: &[u8], negative: bool) -> i64 {
+    let mut value = 0u128;
+    let limit = if negative {
+        i64::MAX as u128 + 1
+    } else {
+        i64::MAX as u128
+    };
+    for &b in digits {
+        value = value.saturating_mul(10).saturating_add((b - b'0') as u128);
+        if value > limit {
+            return if negative { i64::MIN } else { i64::MAX };
+        }
+    }
+    if negative {
+        if value == limit {
+            i64::MIN
+        } else {
+            -(value as i64)
+        }
+    } else {
+        value as i64
+    }
+}
+
+/// gawk requires the whole token to be a signed decimal integer for the first
+/// five mktime fields; trailing junk and decimal points are rejected.
+fn strict_mktime_i64(token: &str) -> Option<i64> {
+    let bytes = token.as_bytes();
+    let (negative, digits) = match bytes.first() {
+        Some(b'+') => (false, &bytes[1..]),
+        Some(b'-') => (true, &bytes[1..]),
+        _ => (false, bytes),
+    };
+    if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    Some(digits_to_i64(digits, negative))
+}
+
+/// The seconds and DST fields are looser: gawk consumes a leading signed
+/// integer and ignores any trailing characters (`1x` -> 1, `0x1` -> 0).
+fn leading_mktime_i64(token: &str) -> Option<i64> {
+    let bytes = token.as_bytes();
+    let (negative, start) = match bytes.first() {
+        Some(b'+') => (false, 1),
+        Some(b'-') => (true, 1),
+        _ => (false, 0),
+    };
+    let mut end = start;
+    while end < bytes.len() && bytes[end].is_ascii_digit() {
+        end += 1;
+    }
+    if end == start {
+        return None;
+    }
+    Some(digits_to_i64(&bytes[start..end], negative))
+}
+
 fn parse_mktime(s: &str) -> i64 {
     let fields: Vec<&str> = s.split_whitespace().collect();
     if fields.len() < 6 {
         return -1;
     }
-    let get = |i: usize, base: i64| -> i64 {
-        if let Some(v) = fields.get(i).and_then(|x| x.parse::<i64>().ok()) {
-            v - base
-        } else {
-            0
-        }
-    };
-    let year = get(0, 1900);
+    let mut values = [0i64; 5];
+    for (i, value) in values.iter_mut().enumerate() {
+        let Some(parsed) = strict_mktime_i64(fields[i]) else {
+            return -1;
+        };
+        *value = parsed;
+    }
+    // gawk returns -1 when the year cannot be represented by mktime.
+    let year = values[0] - 1900;
+    if year < i32::MIN as i64 || year > i32::MAX as i64 {
+        return -1;
+    }
     let mut tm: Tm = unsafe { std::mem::zeroed() };
-    tm.tm_mon = get(1, 1) as i32;
-    tm.tm_mday = get(2, 0) as i32;
-    tm.tm_hour = get(3, 0) as i32;
-    tm.tm_min = get(4, 0) as i32;
-    tm.tm_sec = get(5, 0) as i32;
     tm.tm_year = year as i32;
-    tm.tm_isdst = fields.get(6).and_then(|x| x.parse::<i32>().ok()).unwrap_or(-1);
+    // The remaining fields are `int` in C: a saturated i64 wraps on cast.
+    tm.tm_mon = (values[1] as i32).wrapping_sub(1);
+    tm.tm_mday = values[2] as i32;
+    tm.tm_hour = values[3] as i32;
+    tm.tm_min = values[4] as i32;
+    match leading_mktime_i64(fields[5]) {
+        Some(seconds) => tm.tm_sec = seconds as i32,
+        None => return -1,
+    }
+    tm.tm_isdst = match fields.get(6) {
+        Some(spec) => leading_mktime_i64(spec).unwrap_or(0) as i32,
+        None => -1,
+    };
     unsafe { mktime(&mut tm) }
 }
 
@@ -1316,6 +1387,8 @@ enum Cell {
 }
 
 struct Interp {
+    /// Original program text, used to place fatal-error carets like gawk.
+    program: String,
     vars: HashMap<String, Cell>,
     /// Names assigned on the command line with numeric-looking values; awk
     /// gives these both string and numeric attributes (`strnum`).
@@ -1418,7 +1491,7 @@ fn is_builtin_function(name: &str) -> bool {
 }
 
 impl Interp {
-    fn new() -> Self {
+    fn new(program: &str) -> Self {
         let mut vars = HashMap::new();
         vars.insert("FS".into(), Cell::Scalar(Val::Str(" ".into())));
         vars.insert("OFS".into(), Cell::Scalar(Val::Str(" ".into())));
@@ -1437,6 +1510,7 @@ impl Interp {
         vars.insert("RSTART".into(), Cell::Scalar(Val::Num(0.0)));
         vars.insert("RLENGTH".into(), Cell::Scalar(Val::Num(0.0)));
         Self {
+            program: program.to_string(),
             vars,
             strnum_vars: HashSet::new(),
             fields: Vec::new(),
@@ -1637,6 +1711,64 @@ impl Interp {
         self.flush_output();
         eprintln!("awk: cmd. line:1: fatal: function '{name}' not defined");
         std::process::exit(2);
+    }
+
+    /// gawk reports a bad time-builtin argument count with two diagnostic
+    /// lines: the offending source line, then a caret under the closing
+    /// parenthesis of the call.
+    fn fatal_time_arity(&mut self, name: &str, argc: usize) -> ! {
+        self.flush_output();
+        let program = self.program.clone();
+        let needle = format!("{name}(");
+        let col = program.find(&needle).map_or(0, |start| {
+            let bytes = program.as_bytes();
+            let mut depth = 0i32;
+            let mut quote = false;
+            let mut i = start + name.len();
+            while i < bytes.len() {
+                if quote {
+                    if bytes[i] == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == b'"' {
+                        quote = false;
+                    }
+                    i += 1;
+                    continue;
+                }
+                match bytes[i] {
+                    b'"' => quote = true,
+                    b'(' => depth += 1,
+                    b')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return i;
+                        }
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            (start + name.len() + 1).min(program.len())
+        });
+        let line_start = program[..col].rfind('\n').map_or(0, |p| p + 1);
+        let line_end = program[col..]
+            .find('\n')
+            .map_or(program.len(), |p| col + p);
+        let line = &program[line_start..line_end];
+        let line_no = program[..line_start]
+            .bytes()
+            .filter(|&b| b == b'\n')
+            .count()
+            + 1;
+        let prefix = format!("awk: cmd. line:{line_no}: ");
+        eprintln!("{prefix}{line}");
+        eprintln!(
+            "{prefix}{}^ {argc} is invalid as number of arguments for {name}",
+            " ".repeat(col - line_start)
+        );
+        std::process::exit(1);
     }
 
     fn field(&mut self, index: usize) -> Val {
@@ -2049,6 +2181,12 @@ impl Interp {
         if !self.funcs.contains_key(name) && !is_builtin_function(name) {
             self.fatal_undefined_function(name);
         }
+        if name == "mktime" && args.is_empty() {
+            self.fatal_time_arity(name, 0);
+        }
+        if name == "systime" && !args.is_empty() {
+            self.fatal_time_arity(name, args.len());
+        }
         if name == "__printf" || name == "sprintf" {
             let mut vals = Vec::new();
             for a in args {
@@ -2362,7 +2500,10 @@ impl Interp {
             }
             "systime" => Val::Num(now_secs() as f64),
             "strftime" => {
-                let fmt = vals.first().map(|v| v.text()).unwrap_or_default();
+                let fmt = vals
+                    .first()
+                    .map(|v| v.text())
+                    .unwrap_or_else(|| "%a %b %e %H:%M:%S %Z %Y".to_string());
                 let secs = vals.get(1).map(|v| v.num() as i64).unwrap_or_else(now_secs);
                 Val::Str(format_time(&fmt, secs))
             }
@@ -3412,7 +3553,7 @@ fn main() {
             std::process::exit(2);
         }
     };
-    let mut interp = Interp::new();
+    let mut interp = Interp::new(&program);
     for rule in &rules {
         if let Rule::Function(name, params, body) = rule {
             interp.funcs.insert(name.clone(), (params.clone(), body.clone()));
