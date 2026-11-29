@@ -33,6 +33,7 @@ struct Config {
     megabytes: bool,
     all: bool,
     total: bool,
+    exclude: Vec<String>,
     output: Option<Vec<String>>,
     paths: Vec<OsString>,
 }
@@ -486,14 +487,17 @@ fn main() -> ExitCode {
         megabytes: false,
         all: false,
         total: false,
+        exclude: Vec::new(),
         output: None,
         paths: Vec::new(),
     };
     let mut only_paths = false;
-    for arg in args.iter().skip(1) {
-        let s = arg.to_string_lossy().into_owned();
+    let mut idx = 1;
+    while idx < args.len() {
+        let s = args[idx].to_string_lossy().into_owned();
+        idx += 1;
         if only_paths || !s.starts_with('-') || s == "-" {
-            cfg.paths.push(arg.clone());
+            cfg.paths.push(args[idx - 1].clone());
         } else if s == "--" {
             only_paths = true;
         } else if s == "--human-readable" {
@@ -513,6 +517,16 @@ fn main() -> ExitCode {
             cfg.megabytes = true;
         } else if s == "--total" {
             cfg.total = true;
+        } else if s == "--exclude-type" {
+            if idx >= args.len() {
+                eprintln!("df: option '--exclude-type' requires an argument");
+                eprintln!("Try 'df --help' for more information.");
+                return ExitCode::from(1);
+            }
+            cfg.exclude.push(args[idx].to_string_lossy().into_owned());
+            idx += 1;
+        } else if let Some(value) = s.strip_prefix("--exclude-type=") {
+            cfg.exclude.push(value.to_string());
         } else if s == "--output" {
             cfg.output = Some(
                 OUTPUT_FIELDS
@@ -533,8 +547,28 @@ fn main() -> ExitCode {
             eprintln!("df: unrecognized option '{s}'");
             return ExitCode::from(1);
         } else {
-            for c in s[1..].chars() {
+            // Short options may be clustered; -x consumes the rest of the
+            // cluster as its argument, or the following argv element.
+            let mut opts = s.char_indices().skip(1).peekable();
+            while let Some((_, c)) = opts.next() {
                 match c {
+                    'x' => {
+                        let value = match opts.peek() {
+                            Some(&(pos, _)) => s[pos..].to_string(),
+                            None => {
+                                if idx >= args.len() {
+                                    eprintln!("df: option requires an argument -- 'x'");
+                                    eprintln!("Try 'df --help' for more information.");
+                                    return ExitCode::from(1);
+                                }
+                                let value = args[idx].to_string_lossy().into_owned();
+                                idx += 1;
+                                value
+                            }
+                        };
+                        cfg.exclude.push(value);
+                        break;
+                    }
                     'h' => cfg.human = true,
                     'H' => {
                         cfg.human = true;
@@ -570,6 +604,7 @@ fn main() -> ExitCode {
     }
 
     let mounts = read_mounts();
+    let is_excluded = |m: &Mount| cfg.exclude.iter().any(|t| *t == m.fstype);
     let mut rows = Vec::new();
     let mut totals = Totals::default();
     let mut failed = false;
@@ -577,6 +612,9 @@ fn main() -> ExitCode {
     if cfg.paths.is_empty() {
         for m in &mounts {
             if !cfg.all && PSEUDO_FS.contains(&m.fstype.as_str()) {
+                continue;
+            }
+            if is_excluded(m) {
                 continue;
             }
             match statvfs_at(&m.point) {
@@ -614,6 +652,9 @@ fn main() -> ExitCode {
                     continue;
                 }
             };
+            if is_excluded(&m) {
+                continue;
+            }
             match statvfs_at(&path.to_string_lossy()) {
                 Ok(stats) => {
                     add_totals(&mut totals, stats);
@@ -628,6 +669,10 @@ fn main() -> ExitCode {
         }
     }
 
+    if rows.is_empty() && !cfg.exclude.is_empty() {
+        eprintln!("df: no file systems processed");
+        failed = true;
+    }
     if cfg.total && !rows.is_empty() {
         rows.push(total_row(&totals, &cfg));
     }

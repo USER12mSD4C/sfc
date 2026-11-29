@@ -1502,17 +1502,11 @@ fn operand_entry(path: &Path, opts: &Options) -> io::Result<Entry> {
     } else {
         None
     };
-    let raw = path.as_os_str().to_string_lossy().into_owned();
-    let (name, name_bytes) = if raw.ends_with('/') || raw == "." || raw == ".." {
-        (raw, path.as_os_str().as_bytes().to_vec())
-    } else if let Some(file_name) = path.file_name() {
-        (
-            file_name.to_string_lossy().into_owned(),
-            file_name.as_bytes().to_vec(),
-        )
-    } else {
-        (raw, path.as_os_str().as_bytes().to_vec())
-    };
+    // GNU ls prints each explicit command-line operand exactly as it was
+    // given, directory prefix included.  Bare names are only used for
+    // entries discovered while listing a directory.
+    let name = path.as_os_str().to_string_lossy().into_owned();
+    let name_bytes = path.as_os_str().as_bytes().to_vec();
     Ok(Entry {
         name,
         name_bytes,

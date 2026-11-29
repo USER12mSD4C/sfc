@@ -653,18 +653,13 @@ fn compare_lines(a: &[u8], b: &[u8], opts: &Options) -> Ordering {
     if cmp != Ordering::Equal || opts.unique || opts.stable {
         return cmp;
     }
-    // GNU's last-resort comparison is a bytewise comparison of whole lines,
-    // and is reversed along with the rest when -r is in effect.  It also
-    // applies to key-based comparisons unless -s or -u suppresses it.
-    let fold = |s: &[u8]| -> Vec<u8> {
-        let s = if opts.ignore_blanks { leading_blanks(s) } else { s };
-        if opts.ignore_case {
-            s.iter().map(u8::to_ascii_uppercase).collect()
-        } else {
-            s.to_vec()
-        }
-    };
-    let last = fold(a_content).cmp(&fold(b_content));
+    // GNU's last-resort comparison is a raw bytewise comparison of the whole
+    // lines; -f and -b only affect the primary (key) comparison.  With -f this
+    // breaks folded ties by the original bytes ("A" before "a" in the C
+    // locale), and with -b leading blanks still take part in the tie-break.
+    // It is reversed along with the rest when -r is in effect, and is skipped
+    // by -s and -u.
+    let last = a_content.cmp(b_content);
     if opts.reverse { last.reverse() } else { last }
 }
 
