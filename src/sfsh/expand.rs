@@ -3,6 +3,17 @@ use crate::sfsh::exec::execute_script_capture;
 use crate::sfsh::vars::ShellVars;
 use std::collections::HashMap;
 
+/// Bash counts bytes for `${#var}` in the C/POSIX locale and characters in a
+/// UTF-8 locale.
+fn string_display_len(value: &str) -> usize {
+    let locale = std::env::var("LC_ALL")
+        .or_else(|_| std::env::var("LC_CTYPE"))
+        .or_else(|_| std::env::var("LANG"))
+        .unwrap_or_default();
+    let bytes = locale.is_empty() || locale == "C" || locale == "POSIX";
+    if bytes { value.len() } else { value.chars().count() }
+}
+
 /// Marker used internally for an escaped `&` in a `${var/pat/repl}`
 /// replacement. The lexer strips the backslash from `\&`, so `exec.rs` swaps
 /// escaped ampersands for this character before tokenization and expansion
@@ -1165,7 +1176,7 @@ fn expand_part(
                             let idx = array_index(index, vars, base);
                             vars.get_array_elem(base, idx).unwrap_or_default()
                         };
-                        out.push_str(&elem.chars().count().to_string());
+                        out.push_str(&string_display_len(&elem).to_string());
                     }
 
                     return;
@@ -1554,8 +1565,7 @@ fn expand_part(
                         }
                     }
                     ParamOp::Len => {
-                        // Bash counts characters, not bytes, for ${#var}.
-                        val = vars.get(name).unwrap_or_default().chars().count().to_string();
+                        val = string_display_len(&vars.get(name).unwrap_or_default()).to_string();
                     }
                     ParamOp::Off(off) => {
                         let v = vars.get(name).unwrap_or_default();
