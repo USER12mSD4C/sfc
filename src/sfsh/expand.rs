@@ -1017,6 +1017,18 @@ fn match_glob_chars(pc: &[char], sc: &[char]) -> bool {
     let mut pi = 0;
     let mut si = 0;
     while pi < pc.len() {
+        // An unquoted backslash quotes the following glob character.
+        if pc[pi] == '\\' {
+            if pi + 1 >= pc.len() {
+                return si < sc.len() && sc[si] == '\\' && si + 1 == sc.len();
+            }
+            if si >= sc.len() || pc[pi + 1] != sc[si] {
+                return false;
+            }
+            pi += 2;
+            si += 1;
+            continue;
+        }
         if matches!(pc[pi], '@' | '!' | '?' | '*' | '+')
             && pc.get(pi + 1) == Some(&'(')
         {

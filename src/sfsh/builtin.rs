@@ -1794,95 +1794,239 @@ fn builtin_local(args: &[String], vars: &mut ShellVars) -> i32 {
 }
 
 fn builtin_test(args: &[String], vars: &ShellVars) -> i32 {
-    let test_args: Vec<String> = if args.get(0).map(|s| s == "[").unwrap_or(false) {
-        if args.last().map(|s| s == "]").unwrap_or(false) {
-            args[1..args.len() - 1].to_vec()
+    let (label, test_args): (&str, Vec<String>) =
+        if args.first().map(|s| s == "[").unwrap_or(false) {
+            if args.last().map(|s| s == "]").unwrap_or(false) {
+                ("[", args[1..args.len() - 1].to_vec())
+            } else {
+                eprintln!("[: missing ]");
+                return 2;
+            }
         } else {
-            eprintln!("[: missing ]");
-            return 2;
-        }
-    } else {
-        args[1..].to_vec()
-    };
+            ("test", args[1..].to_vec())
+        };
     if test_args.is_empty() {
         return 1;
     }
-    test_expr(vars, &test_args)
+    test_expr(vars, &test_args, label)
+}
+
+/// Test whether a variable or an addressed array element is set. Shared by
+/// `[ -v name ]` and `[[ -v name ]]` so both follow the same subscript rules.
+pub(crate) fn test_var_is_set(vars: &ShellVars, name: &str) -> bool {
+    if let Some((base, idx)) = name
+        .find('[')
+        .and_then(|start| name.ends_with(']').then(|| (&name[..start], &name[start + 1..name.len() - 1])))
+    {
+        if let Some(map) = vars.get_assoc(base) {
+            // Bash does not treat `name[@]` as an element test for associative
+            // arrays; only an explicit key is addressed.
+            return idx != "@" && idx != "*" && map.contains_key(idx);
+        }
+        if idx == "@" || idx == "*" {
+            return !vars.array_values(base).is_empty();
+        }
+        let n = {
+            let mut copy = vars.clone();
+            crate::sfsh::expand::eval_arith(idx, &mut copy)
+                .parse::<usize>()
+                .unwrap_or(usize::MAX)
+        };
+        return vars.get_array_elem(base, n).is_some();
+    }
+    if vars.get(name).is_some() {
+        return true;
+    }
+    // A bare indexed-array name addresses element zero in bash.
+    vars.get_array_elem(name, 0).is_some()
+}
+
+fn is_test_unary_op(s: &str) -> bool {
+    matches!(
+        s,
+        "-a" | "-b" | "-c" | "-d" | "-e" | "-f" | "-g" | "-h" | "-k" | "-L" | "-N" | "-n"
+            | "-O" | "-o" | "-p" | "-r" | "-R" | "-S" | "-s" | "-t" | "-u" | "-v" | "-w" | "-x"
+            | "-z" | "-G"
+    )
+}
+
+fn is_test_binary_op(s: &str) -> bool {
+    matches!(
+        s,
+        "=" | "==" | "!=" | "<" | ">" | "-eq" | "-ne" | "-gt" | "-ge" | "-lt" | "-le" | "-nt"
+            | "-ot" | "-ef"
+    )
+}
+
+/// Index just past one `test` primary, so `!` can negate only its operand.
+fn test_primary_end(args: &[String]) -> usize {
+    if args.is_empty() {
+        return 0;
+    }
+    if args[0] == "(" {
+        let mut depth = 0i32;
+        for (i, arg) in args.iter().enumerate() {
+            if arg == "(" {
+                depth += 1;
+            } else if arg == ")" {
+                depth -= 1;
+                if depth == 0 {
+                    return i + 1;
+                }
+            }
+        }
+        return args.len();
+    }
+    if args.len() >= 2 {
+        if is_test_binary_op(&args[1]) {
+            return 3;
+        }
+        if is_test_unary_op(&args[0]) {
+            return 2;
+        }
+    }
+    1
 }
 
 fn test_find_infix(args: &[String], op: &str) -> Option<usize> {
     let mut depth = 0i32;
-    for (i, arg) in args.iter().enumerate().skip(1) {
+    for (i, arg) in args.iter().enumerate() {
         match arg.as_str() {
             "(" => depth += 1,
-            ")" => depth -= 1,
-            s if depth == 0 && s == op => return Some(i),
+            ")" => {
+                if depth > 0 {
+                    depth -= 1;
+                }
+            }
+            // A leading -a/-o is a unary operator, not an infix conjunction.
+            s if depth == 0 && s == op => {
+                if i == 0 && args.len() > 1 && (op == "-a" || op == "-o") {
+                    continue;
+                }
+                return Some(i);
+            }
             _ => {}
         }
     }
     None
 }
 
-fn test_expr(vars: &ShellVars, args: &[String]) -> i32 {
+fn test_error(label: &str, detail: &str) -> i32 {
+    eprintln!("{}: {}", label, detail);
+    2
+}
+
+fn test_status(ok: bool) -> i32 {
+    if ok { 0 } else { 1 }
+}
+
+fn test_combine(vars: &ShellVars, lhs: i32, tail: &[String], label: &str) -> i32 {
+    if tail.len() < 2 {
+        return test_error(label, "argument expected");
+    }
+    let rhs = test_expr(vars, &tail[1..], label);
+    if lhs == 2 || rhs == 2 {
+        return 2;
+    }
+    match tail[0].as_str() {
+        "-a" => test_status(lhs == 0 && rhs == 0),
+        "-o" => test_status(lhs == 0 || rhs == 0),
+        _ => 1,
+    }
+}
+
+/// `[` numeric operands are decimal integers; invalid ones are diagnosed with
+/// the invoked command name and produce status 2.
+fn test_numeric_compare(label: &str, op: &str, x: &str, y: &str) -> i32 {
+    let lhs = match x.parse::<i64>() {
+        Ok(v) => v,
+        Err(_) => return test_error(label, &format!("{}: integer expected", x)),
+    };
+    let rhs = match y.parse::<i64>() {
+        Ok(v) => v,
+        Err(_) => return test_error(label, &format!("{}: integer expected", y)),
+    };
+    let ok = match op {
+        "-eq" => lhs == rhs,
+        "-ne" => lhs != rhs,
+        "-gt" => lhs > rhs,
+        "-ge" => lhs >= rhs,
+        "-lt" => lhs < rhs,
+        "-le" => lhs <= rhs,
+        _ => false,
+    };
+    if ok { 0 } else { 1 }
+}
+
+fn test_expr(vars: &ShellVars, args: &[String], label: &str) -> i32 {
     if args.is_empty() {
         return 1;
     }
 
+    // Bash binds `!` to the following primary, not to the whole -a/-o chain.
     if args[0] == "!" {
-        let r = test_expr(vars, &args[1..]);
-        return if r == 0 { 1 } else { 0 };
+        if args.len() == 1 {
+            return 0;
+        }
+        let end = test_primary_end(&args[1..]) + 1;
+        let r = test_expr(vars, &args[1..end], label);
+        let r = match r {
+            0 => 1,
+            1 => 0,
+            other => other,
+        };
+        if end < args.len() {
+            return test_combine(vars, r, &args[end..], label);
+        }
+        return r;
     }
 
     // -o binds more loosely than -a.
     if let Some(i) = test_find_infix(args, "-o") {
-        return if test_expr(vars, &args[..i]) == 0 || test_expr(vars, &args[i + 1..]) == 0 {
-            0
-        } else {
-            1
-        };
+        if i == 0 || i + 1 >= args.len() {
+            return test_error(label, "argument expected");
+        }
+        let lhs = test_expr(vars, &args[..i], label);
+        let rhs = test_expr(vars, &args[i + 1..], label);
+        if lhs == 2 || rhs == 2 {
+            return 2;
+        }
+        return if lhs == 0 || rhs == 0 { 0 } else { 1 };
     }
     if let Some(i) = test_find_infix(args, "-a") {
-        return if test_expr(vars, &args[..i]) == 0 && test_expr(vars, &args[i + 1..]) == 0 {
-            0
-        } else {
-            1
-        };
+        if i == 0 || i + 1 >= args.len() {
+            return test_error(label, "argument expected");
+        }
+        let lhs = test_expr(vars, &args[..i], label);
+        let rhs = test_expr(vars, &args[i + 1..], label);
+        if lhs == 2 || rhs == 2 {
+            return 2;
+        }
+        return if lhs == 0 && rhs == 0 { 0 } else { 1 };
     }
 
     if args[0] == "(" {
-        let mut depth = 1;
-        let mut end = 1;
-
-        while end < args.len() && depth > 0 {
-            if args[end] == "(" {
+        let mut depth = 0i32;
+        let mut close = None;
+        for (i, arg) in args.iter().enumerate() {
+            if arg == "(" {
                 depth += 1;
-            } else if args[end] == ")" {
+            } else if arg == ")" {
                 depth -= 1;
-            }
-            end += 1;
-        }
-
-        let r = test_expr(vars, &args[1..end - 1]);
-
-        if end < args.len() {
-            if args[end] == "-a" {
-                return if r == 0 && test_expr(vars, &args[end + 1..]) == 0 {
-                    0
-                } else {
-                    1
-                };
-            }
-
-            if args[end] == "-o" {
-                return if r == 0 || test_expr(vars, &args[end + 1..]) == 0 {
-                    0
-                } else {
-                    1
-                };
+                if depth == 0 {
+                    close = Some(i);
+                    break;
+                }
             }
         }
-
-        return r;
+        let Some(close) = close else {
+            return test_error(label, "`)' expected, found ]");
+        };
+        let inner = test_expr(vars, &args[1..close], label);
+        if close + 1 < args.len() {
+            return test_combine(vars, inner, &args[close + 1..], label);
+        }
+        return inner;
     }
 
     if args.len() == 1 {
@@ -1901,26 +2045,18 @@ fn test_expr(vars: &ShellVars, args: &[String]) -> i32 {
         match args[0].as_str() {
             "-z" => return if a.is_empty() { 0 } else { 1 },
             "-n" => return if a.is_empty() { 1 } else { 0 },
-            "-v" => {
-                let base = a.split('[').next().unwrap_or(a);
-                let set = vars.get(a).is_some()
-                    || vars.get(base).is_some()
-                    || vars.get_array(base).is_some()
-                    || vars.get_assoc(base).is_some();
-                return if set { 0 } else { 1 };
+            "-v" => return if test_var_is_set(vars, a) { 0 } else { 1 },
+            "-R" => {
+                return if vars.namerefs.contains_key(a) { 0 } else { 1 }
             }
             "-o" => {
                 return match set_option_char(a) {
-                    Some(c) if c == 'n' => {
-                        if vars.noexec { 0 } else { 1 }
-                    }
-                    Some(c) => {
-                        if vars.opts.get(&c).copied().unwrap_or(false) { 0 } else { 1 }
-                    }
-                    None => 2,
+                    Some('n') => test_status(vars.noexec),
+                    Some(c) => test_status(vars.opts.get(&c).copied().unwrap_or(false)),
+                    None => 1,
                 }
             }
-            "-e" => {
+            "-a" | "-e" => {
                 return if std::path::Path::new(a).exists() {
                     0
                 } else {
@@ -2123,8 +2259,6 @@ fn test_expr(vars: &ShellVars, args: &[String]) -> i32 {
             }
         };
 
-        let parse_int = |s: &str| -> Option<i64> { s.parse::<i64>().ok() };
-
         let (x, op, y) = (&args[0], &args[1], &args[2]);
 
         match op.as_str() {
@@ -2135,67 +2269,10 @@ fn test_expr(vars: &ShellVars, args: &[String]) -> i32 {
             "-nt" => return if file_newer(x, y) { 0 } else { 1 },
             "-ot" => return if file_newer(y, x) { 0 } else { 1 },
             "-ef" => return if same_file(x, y) { 0 } else { 1 },
-            "-eq" => {
-                return match (parse_int(x), parse_int(y)) {
-                    (Some(a), Some(b)) if a == b => 0,
-                    (Some(_), Some(_)) => 1,
-                    _ => 2,
-                }
-            }
-            "-ne" => {
-                return match (parse_int(x), parse_int(y)) {
-                    (Some(a), Some(b)) if a != b => 0,
-                    (Some(_), Some(_)) => 1,
-                    _ => 2,
-                }
-            }
-            "-gt" => {
-                return match (parse_int(x), parse_int(y)) {
-                    (Some(a), Some(b)) if a > b => 0,
-                    (Some(_), Some(_)) => 1,
-                    _ => 2,
-                }
-            }
-            "-ge" => {
-                return match (parse_int(x), parse_int(y)) {
-                    (Some(a), Some(b)) if a >= b => 0,
-                    (Some(_), Some(_)) => 1,
-                    _ => 2,
-                }
-            }
-            "-lt" => {
-                return match (parse_int(x), parse_int(y)) {
-                    (Some(a), Some(b)) if a < b => 0,
-                    (Some(_), Some(_)) => 1,
-                    _ => 2,
-                }
-            }
-            "-le" => {
-                return match (parse_int(x), parse_int(y)) {
-                    (Some(a), Some(b)) if a <= b => 0,
-                    (Some(_), Some(_)) => 1,
-                    _ => 2,
-                }
+            "-eq" | "-ne" | "-gt" | "-ge" | "-lt" | "-le" => {
+                return test_numeric_compare(label, op, x, y)
             }
             _ => {}
-        }
-    }
-
-    if args.len() >= 3 {
-        if args[1] == "-a" {
-            return if test_expr(vars, &args[0..1]) == 0 && test_expr(vars, &args[2..]) == 0 {
-                0
-            } else {
-                1
-            };
-        }
-
-        if args[1] == "-o" {
-            return if test_expr(vars, &args[0..1]) == 0 || test_expr(vars, &args[2..]) == 0 {
-                0
-            } else {
-                1
-            };
         }
     }
 
