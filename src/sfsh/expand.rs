@@ -4016,6 +4016,7 @@ impl<'a> ArithParser<'a> {
             self.next();
             let (exp, _) = self.parse_power()?;
             if exp < 0 {
+                self.vars.arith_exponent_error = Some(exp.unsigned_abs().to_string());
                 return Err(());
             }
             let val = base.0.wrapping_pow(exp as u32);
@@ -4246,6 +4247,11 @@ fn arith_syntax_error(expr: &str, vars: &mut ShellVars) -> String {
         if let Some(token) = vars.arith_div_zero.take() {
             eprintln!(
                 "sfsh: line {}: {}: division by 0 (error token is \"{}\")",
+                line, expr, token
+            );
+        } else if let Some(token) = vars.arith_exponent_error.take() {
+            eprintln!(
+                "sfsh: line {}: {}: exponent less than 0 (error token is \"{}\")",
                 line, expr, token
             );
         } else {
