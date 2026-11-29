@@ -91,6 +91,9 @@ struct Options {
     with_filename: Option<bool>,
     before: usize,
     after: usize,
+    // GNU emits group separators whenever a context option was given, even
+    // when its value is zero; `before`/`after` alone cannot distinguish that.
+    context_requested: bool,
     group_separator: Option<String>,
     recursive: bool,
     follow_links: bool,
@@ -125,6 +128,7 @@ impl Default for Options {
             with_filename: None,
             before: 0,
             after: 0,
+            context_requested: false,
             group_separator: Some("--".to_string()),
             recursive: false,
             follow_links: false,
@@ -222,15 +226,18 @@ fn parse_args() -> Options {
             "-A" | "--after-context" => {
                 let v = val!();
                 o.after = v.parse().unwrap_or_else(|_| usage("invalid context length"));
+                o.context_requested = true;
             }
             "-B" | "--before-context" => {
                 let v = val!();
                 o.before = v.parse().unwrap_or_else(|_| usage("invalid context length"));
+                o.context_requested = true;
             }
             "-C" | "--context" => {
                 let v = val!();
                 o.before = v.parse().unwrap_or_else(|_| usage("invalid context length"));
                 o.after = o.before;
+                o.context_requested = true;
             }
             "--group-separator" => o.group_separator = Some(val!()),
             "--no-group-separator" => o.group_separator = None,
@@ -327,6 +334,7 @@ fn parse_args() -> Options {
                                     o.before = n;
                                     o.after = n;
                                 }
+                                o.context_requested = true;
                             }
                             break;
                         }
@@ -589,7 +597,10 @@ fn scan<R: Read>(reader: R, matcher: &Matcher, delim: u8) -> io::Result<Vec<Hit>
     Ok(hits)
 }
 
-fn prefix(opts: &Options, name: &str, hit: &Hit, multi: bool) -> String {
+fn prefix(opts: &Options, name: &str, hit: &Hit, multi: bool, is_context: bool) -> String {
+    // GNU uses '-' between prefix fields of context lines, but ':' on the
+    // lines that actually matched (e.g. "g2:1:m" vs "g2-2-1").
+    let field_sep = if is_context { '-' } else { ':' };
     let mut p = String::new();
     if opts.with_filename.unwrap_or(multi) && !name.is_empty() {
         if opts.null_filename {
@@ -597,27 +608,31 @@ fn prefix(opts: &Options, name: &str, hit: &Hit, multi: bool) -> String {
             p.push('\0');
         } else {
             p.push_str(name);
-            p.push(':');
+            p.push(field_sep);
         }
     }
     if opts.line_number {
         p.push_str(&hit.line.to_string());
-        p.push(':');
+        p.push(field_sep);
     }
     if opts.byte_offset {
         p.push_str(&hit.offset.to_string());
-        p.push(':');
+        p.push(field_sep);
     }
     p
 }
 
+/// Writes the selected lines for one input.  `separator_before` requests a
+/// group separator when this input's first group follows output from an
+/// earlier input.  Returns whether anything was written.
 fn emit_hits<W: Write>(
     out: &mut W,
     opts: &Options,
     name: &str,
     all: &[Hit],
     multi: bool,
-) -> io::Result<()> {
+    separator_before: bool,
+) -> io::Result<bool> {
     let matched = all.iter().filter(|h| !h.ranges.is_empty()).count();
     if opts.count {
         writeln!(
@@ -634,10 +649,10 @@ fn emit_hits<W: Write>(
             },
             matched
         )?;
-        return Ok(());
+        return Ok(true);
     }
     let sep = if opts.null_data { 0 } else { b'\n' };
-    let has_ctx = opts.before > 0 || opts.after > 0;
+    let has_ctx = opts.context_requested;
     let matches: Vec<usize> = all
         .iter()
         .enumerate()
@@ -645,6 +660,14 @@ fn emit_hits<W: Write>(
         .take(opts.max_count.unwrap_or(usize::MAX))
         .collect();
     let mut printed: Vec<usize> = Vec::new();
+    let mut wrote = false;
+    if separator_before && has_ctx && !matches.is_empty() {
+        if let Some(separator) = &opts.group_separator {
+            out.write_all(separator.as_bytes())?;
+            out.write_all(&[sep])?;
+            wrote = true;
+        }
+    }
     for &idx in &matches {
         let from = idx.saturating_sub(opts.before);
         let to = (idx + opts.after + 1).min(all.len());
@@ -652,6 +675,7 @@ fn emit_hits<W: Write>(
             if let Some(separator) = &opts.group_separator {
                 out.write_all(separator.as_bytes())?;
                 out.write_all(&[sep])?;
+                wrote = true;
             }
         }
         for k in from..to {
@@ -659,22 +683,30 @@ fn emit_hits<W: Write>(
                 continue;
             }
             let h = &all[k];
-            let p = prefix(opts, name, h, multi);
-            if opts.only_matching && !h.ranges.is_empty() {
-                for &(a, b) in &h.ranges {
-                    out.write_all(p.as_bytes())?;
-                    out.write_all(&h.text[a..b])?;
-                    out.write_all(&[sep])?;
+            let is_context = h.ranges.is_empty();
+            let p = prefix(opts, name, h, multi, is_context);
+            if opts.only_matching {
+                // With -o GNU prints only the matching ranges; context lines
+                // are suppressed but still occupy `printed` so that gaps
+                // between groups are detected.
+                if !is_context {
+                    for &(a, b) in &h.ranges {
+                        out.write_all(p.as_bytes())?;
+                        out.write_all(&h.text[a..b])?;
+                        out.write_all(&[sep])?;
+                        wrote = true;
+                    }
                 }
             } else {
                 out.write_all(p.as_bytes())?;
                 out.write_all(&h.text)?;
                 out.write_all(&[sep])?;
+                wrote = true;
             }
             printed.push(k);
         }
     }
-    Ok(())
+    Ok(wrote)
 }
 
 fn is_binary(data: &[u8]) -> bool {
@@ -761,6 +793,9 @@ fn main() -> ExitCode {
     let mut out = io::BufWriter::new(stdout.lock());
     let mut any = false;
     let mut had_error = false;
+    // Whether a previous input already produced normal output; used to place
+    // a group separator before the first group of a later input.
+    let mut any_output = false;
 
     if files.is_empty() && had_file_args {
         // Explicit operands were filtered out by --include/--exclude; GNU
@@ -800,7 +835,7 @@ fn main() -> ExitCode {
         } else if binary && matched {
             eprintln!("grep: (standard input): binary file matches");
         } else {
-            emit_hits(&mut out, &opts, name, &hits, multi).ok();
+            emit_hits(&mut out, &opts, name, &hits, multi, false).ok();
         }
     } else {
         for path in &files {
@@ -859,7 +894,16 @@ fn main() -> ExitCode {
             } else if binary && matched {
                 eprintln!("grep: {name}: binary file matches");
             } else {
-                emit_hits(&mut out, &opts, &name, &hits, multi).ok();
+                let wrote = emit_hits(
+                    &mut out,
+                    &opts,
+                    &name,
+                    &hits,
+                    multi,
+                    opts.context_requested && any_output,
+                )
+                .unwrap_or(false);
+                any_output |= wrote;
             }
         }
     }
