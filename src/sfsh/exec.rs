@@ -198,7 +198,10 @@ fn run_hook_trap(
         return;
     }
     let saved_status = vars.last_status;
+    let saved_in_trap = vars.in_trap_body;
+    vars.in_trap_body = true;
     let _ = execute_script(&cmd, vars, aliases, funcs, jobs, shell_pgid);
+    vars.in_trap_body = saved_in_trap;
     vars.last_status = saved_status;
     guard.store(false, Ordering::SeqCst);
 }
@@ -227,8 +230,11 @@ fn maybe_run_err_trap(
         return;
     }
     let saved_status = vars.last_status;
+    let saved_in_trap = vars.in_trap_body;
     vars.last_status = status;
+    vars.in_trap_body = true;
     let _ = execute_script(&cmd, vars, aliases, funcs, jobs, shell_pgid);
+    vars.in_trap_body = saved_in_trap;
     vars.last_status = saved_status;
     ERR_TRAP_RUNNING.store(false, Ordering::SeqCst);
 }
@@ -245,7 +251,10 @@ pub fn run_exit_trap_once(
         return;
     }
     if let Some(cmd) = crate::sfsh::builtin::get_trap_command("EXIT") {
+        let saved_in_trap = vars.in_trap_body;
+        vars.in_trap_body = true;
         let _ = execute_script(&cmd, vars, aliases, funcs, jobs, shell_pgid);
+        vars.in_trap_body = saved_in_trap;
     }
 }
 
@@ -262,12 +271,15 @@ pub fn run_pending_traps(
         return;
     }
     let saved_status = vars.last_status;
+    let saved_in_trap = vars.in_trap_body;
+    vars.in_trap_body = true;
     for sig in crate::sfsh::signal::take_pending_traps() {
         let name = crate::sfsh::builtin::trap_signal_name(sig);
         if let Some(cmd) = crate::sfsh::builtin::get_trap_command(&name) {
             let _ = execute_script(&cmd, vars, aliases, funcs, jobs, shell_pgid);
         }
     }
+    vars.in_trap_body = saved_in_trap;
     vars.last_status = saved_status;
 }
 
@@ -1172,6 +1184,13 @@ fn execute_simple_scoped(
     background: bool,
     pgid: Option<Pid>,
 ) -> ExecResult {
+    // `$BASH_COMMAND` is the unexpanded source of the command being run. It
+    // must be in place before the DEBUG trap and before word expansion so a
+    // double-quoted trap argument sees the same text. Trap bodies keep the
+    // command that triggered them, so do not overwrite it while one runs.
+    if !vars.in_trap_body {
+        vars.bash_command = crate::sfsh::ast::simple_command_source(assignments, words, redirs);
+    }
     run_hook_trap(
         "DEBUG",
         None,
