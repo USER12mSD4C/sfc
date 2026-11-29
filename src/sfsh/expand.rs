@@ -3364,6 +3364,14 @@ enum ArithToken {
     Eof,
 }
 
+fn arith_token_source(token: &ArithToken) -> String {
+    match token {
+        ArithToken::Num(n) => n.to_string(),
+        ArithToken::Ident(s) => s.clone(),
+        _ => String::new(),
+    }
+}
+
 fn tokenize_arith(s: &str) -> Result<Vec<ArithToken>, ()> {
     let mut tokens = Vec::new();
     let mut chars = s.chars().peekable();
@@ -4030,8 +4038,11 @@ impl<'a> ArithParser<'a> {
                 }
                 ArithToken::Slash => {
                     self.next();
+                    let token = arith_token_source(self.peek());
                     let right = self.parse_power()?;
                     if right.0 == 0 {
+                        self.vars.arith_div_zero =
+                            Some(if token.is_empty() { right.0.to_string() } else { token });
                         return Err(());
                     }
                     let val = left.0 / right.0;
@@ -4039,8 +4050,11 @@ impl<'a> ArithParser<'a> {
                 }
                 ArithToken::Percent => {
                     self.next();
+                    let token = arith_token_source(self.peek());
                     let right = self.parse_power()?;
                     if right.0 == 0 {
+                        self.vars.arith_div_zero =
+                            Some(if token.is_empty() { right.0.to_string() } else { token });
                         return Err(());
                     }
                     let val = left.0 % right.0;
@@ -4228,7 +4242,15 @@ fn arith_syntax_error(expr: &str, vars: &mut ShellVars) -> String {
         return String::new();
     }
     if !vars.arith_error {
-        eprintln!("sfsh: {}: arithmetic syntax error", expr);
+        let line = vars.get("LINENO").unwrap_or_else(|| "1".to_string());
+        if let Some(token) = vars.arith_div_zero.take() {
+            eprintln!(
+                "sfsh: line {}: {}: division by 0 (error token is \"{}\")",
+                line, expr, token
+            );
+        } else {
+            eprintln!("sfsh: {}: arithmetic syntax error", expr);
+        }
         vars.arith_error = true;
     }
     String::new()
