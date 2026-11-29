@@ -608,24 +608,83 @@ fn split_into_fields_quoted(s: &str, ifs: &str, fields: &mut Vec<(String, bool)>
         return;
     }
 
-    let mut prev_was_ifs_ws = false;
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = 0;
+    let is_ifs_ws =
+        |c: char| -> bool { (c == ' ' || c == '\t' || c == '\n') && ifs.contains(c) };
+    let is_ifs_nonws = |c: char| -> bool { ifs.contains(c) && !is_ifs_ws(c) };
 
-    for c in s.chars() {
-        if ifs.contains(c) {
-            let is_ws = c == ' ' || c == '\t' || c == '\n';
+    // Skip leading IFS whitespace.
+    while i < chars.len() && is_ifs_ws(chars[i]) {
+        i += 1;
+    }
+    // A leading non-whitespace IFS delimiter produces an empty field.
+    if i < chars.len() && is_ifs_nonws(chars[i]) {
+        // Keep current (empty) field as first empty field, delimiter handled in loop.
+    }
 
-            if is_ws && prev_was_ifs_ws {
-                continue;
-            }
-
-            if !fields.last().unwrap().0.is_empty() {
-                fields.push((String::new(), false));
-            }
-
-            prev_was_ifs_ws = is_ws;
-        } else {
+    while i < chars.len() {
+        let c = chars[i];
+        if !ifs.contains(c) {
             fields.last_mut().unwrap().0.push(c);
-            prev_was_ifs_ws = false;
+            i += 1;
+            continue;
+        }
+
+        if is_ifs_ws(c) {
+            while i < chars.len() && is_ifs_ws(chars[i]) {
+                i += 1;
+            }
+            if i >= chars.len() {
+                break; // trailing whitespace ignored
+            }
+            if is_ifs_nonws(chars[i]) {
+                // whitespace + nonws (+ ws) forms one delimiter
+                i += 1;
+                while i < chars.len() && is_ifs_ws(chars[i]) {
+                    i += 1;
+                }
+                if i >= chars.len() {
+                    break;
+                }
+                fields.push((String::new(), true));
+                while i < chars.len() && is_ifs_nonws(chars[i]) {
+                    i += 1;
+                    while i < chars.len() && is_ifs_ws(chars[i]) {
+                        i += 1;
+                    }
+                    if i >= chars.len() {
+                        return;
+                    }
+                    fields.push((String::new(), true));
+                }
+            } else {
+                // pure whitespace delimiter
+                fields.push((String::new(), true));
+            }
+        } else {
+            // non-whitespace IFS delimiter
+            i += 1;
+            while i < chars.len() && is_ifs_ws(chars[i]) {
+                i += 1;
+            }
+            if i >= chars.len() {
+                break;
+            }
+            if fields.last().unwrap().0.is_empty() {
+                fields.last_mut().unwrap().1 = true;
+            }
+            fields.push((String::new(), true));
+            while i < chars.len() && is_ifs_nonws(chars[i]) {
+                i += 1;
+                while i < chars.len() && is_ifs_ws(chars[i]) {
+                    i += 1;
+                }
+                if i >= chars.len() {
+                    return;
+                }
+                fields.push((String::new(), true));
+            }
         }
     }
 }
@@ -2292,7 +2351,27 @@ impl<'a> ArithParser<'a> {
         t
     }
 
-    fn get_var(&self, name: &str) -> i64 {
+    fn get_var(&mut self, name: &str) -> i64 {
+        // Bare name: check nounset if completely unset (not in vars/exported/arrays/specials).
+        let base = name.split('[').next().unwrap_or(name);
+        let exists = self.vars.get(base).is_some()
+            || self.vars.get_array(base).is_some()
+            || self.vars.get_assoc(base).is_some()
+            || self.vars.special_array_values(base).is_some()
+            || matches!(
+                base,
+                "?" | "$" | "!" | "#" | "-" | "0" | "@" | "*"
+                    | "RANDOM" | "LINENO" | "SECONDS" | "BASH_SUBSHELL"
+                    | "BASH_VERSINFO" | "BASH_VERSION" | "BASH"
+                    | "EUID" | "UID" | "PPID" | "OPTIND" | "IFS"
+            );
+        if !exists && self.vars.opts.get(&'u').copied().unwrap_or(false) {
+            if !self.vars.nounset_error {
+                eprintln!("sfsh: {}: unbound variable", base);
+            }
+            self.vars.nounset_error = true;
+            return 0;
+        }
         match self.vars.get(name).and_then(|s| s.parse::<i64>().ok()) {
             Some(v) => v,
             None => {
@@ -2302,7 +2381,11 @@ impl<'a> ArithParser<'a> {
                         && indirect.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
                         && indirect != name
                     {
-                        return self.vars.get(&indirect).and_then(|s| s.parse().ok()).unwrap_or(0);
+                        return self
+                            .vars
+                            .get(&indirect)
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or(0);
                     }
                 }
                 0
