@@ -8,6 +8,7 @@ const VERSION: &str = "sed (sfc coreutils) 1.6.0";
 /// Internal marker for script errors that GNU reports as
 /// `-e expression #N, char P: MESSAGE` (no "Try ..." line).
 const EXPR_ERR_PREFIX: &str = "\u{1}EXPR:";
+const MISSING_FILENAME: &str = "missing filename in r/R/w/W commands";
 const HELP: &str = "Usage: sed [OPTION]... {script} [input-file]...\n\
   -n, --quiet, --silent     suppress automatic printing of pattern space\n\
   -e script, --expression=script\n\
@@ -54,6 +55,8 @@ enum Command {
         print: bool,
         /// `s///e`: execute the substituted pattern space as a command.
         exec: bool,
+        /// `s///w FILE`: append successful substitutions to FILE.
+        write_file: Option<String>,
         nth: usize,
         /// An empty pattern `//` reuses the most recent regular expression.
         reuse_last: bool,
@@ -467,12 +470,22 @@ fn skip_fields(script: &[u8], from: usize, delim: u8, fields: usize, plain: bool
 
 /// Keep the original script offset of each command so parse errors can report
 /// GNU's character position.
-fn push_part(out: &mut Vec<(String, usize)>, raw: &str, start: usize) {
-    let trimmed = raw.trim();
+fn push_part_inner(out: &mut Vec<(String, usize)>, raw: &str, start: usize, keep_trailing: bool) {
+    let trimmed = if keep_trailing { raw.trim_start() } else { raw.trim() };
     if !trimmed.is_empty() {
         let base = start + (raw.len() - raw.trim_start().len());
         out.push((trimmed.to_string(), base));
     }
+}
+
+fn push_part(out: &mut Vec<(String, usize)>, raw: &str, start: usize) {
+    push_part_inner(out, raw, start, false);
+}
+
+/// `w`/`W`/`s///w` filenames may end in blanks, so only leading blanks are
+/// removed from their script part.
+fn push_write_part(out: &mut Vec<(String, usize)>, raw: &str, start: usize) {
+    push_part_inner(out, raw, start, true);
 }
 
 fn split_script(script: &str) -> Vec<(String, usize)> {
@@ -484,19 +497,23 @@ fn split_script(script: &str) -> Vec<(String, usize)> {
     // (e.g. `e` or `g`) must not be mistaken for the start of another
     // delimited command and swallow a following `;`.
     let mut skipped_sy = false;
+    // True while scanning the flags of an `s///...` command.
+    let mut sub_flags = false;
     while i < bytes.len() {
-        // GNU sed reads the argument of `e` up to the end of the script line:
-        // semicolons in it belong to the shell command, not to the sed
-        // script. This must be checked before the `;` arm below can split it.
-        if leading_command(&bytes[start..=i]) == Some(b'e') {
+        let leading = leading_command(&bytes[start..=i]);
+        // GNU sed reads the argument of `e`, `w`, `W` and `s///w` up to the
+        // end of the script line: semicolons and braces in it belong to the
+        // argument, not to another sed command.
+        if matches!(leading, Some(b'e' | b'w' | b'W')) || (sub_flags && bytes[i] == b'w') {
             let (part_end, next_start) = match bytes[i..].iter().position(|&b| b == b'\n') {
                 Some(off) => (i + off, i + off + 1),
                 None => (bytes.len(), bytes.len()),
             };
-            push_part(&mut out, &script[start..part_end], start);
+            push_write_part(&mut out, &script[start..part_end], start);
             start = next_start;
             i = start;
             skipped_sy = false;
+            sub_flags = false;
             continue;
         }
         match bytes[i] {
@@ -507,6 +524,7 @@ fn split_script(script: &str) -> Vec<(String, usize)> {
                 push_part(&mut out, &script[start..=i], start);
                 start = i + 1;
                 skipped_sy = false;
+                sub_flags = false;
                 i += 1;
             }
             b'\n' | b';' | b'}' => {
@@ -516,6 +534,7 @@ fn split_script(script: &str) -> Vec<(String, usize)> {
                 }
                 start = i + 1;
                 skipped_sy = false;
+                sub_flags = false;
                 i += 1;
             }
             _ => {
@@ -527,6 +546,7 @@ fn split_script(script: &str) -> Vec<(String, usize)> {
                     // brackets literally, not as regex bracket expressions.
                     Some(b's') if !skipped_sy => {
                         skipped_sy = true;
+                        sub_flags = true;
                         (2, false)
                     }
                     Some(b'y') if !skipped_sy => {
@@ -554,6 +574,18 @@ fn split_script(script: &str) -> Vec<(String, usize)> {
 /// `end_offset` is the offset just past the offending token within the part.
 fn expr_error(origin: usize, end_offset: usize, msg: &str) -> String {
     format!("{EXPR_ERR_PREFIX}char {}: {}", origin + end_offset + 1, msg)
+}
+
+/// `w`/`W` take the rest of the script part as their filename. Only leading
+/// blanks are stripped; trailing blanks are part of the name. GNU reports
+/// the first blank after the command (or the command itself) on an empty name.
+fn parse_write_filename(origin: usize, cmd_pos: usize, rest: &str) -> Result<String, String> {
+    let leading = rest.len() - rest.trim_start().len();
+    let name = rest.trim_start();
+    if name.is_empty() {
+        return Err(expr_error(origin, cmd_pos + leading, MISSING_FILENAME));
+    }
+    Ok(name.to_string())
 }
 
 /// Skip blanks between an address and the following comma or command.
@@ -818,7 +850,9 @@ fn parse_regex_at(s: &str, pos: usize, mode: Mode) -> Result<Option<(Address, us
 }
 
 fn parse_instruction(raw: &str, mode: Mode, origin: usize) -> Result<Instruction, String> {
-    let mut s = raw.trim();
+    // Keep trailing blanks: they belong to a `w`/`W`/`s///w` filename.
+    // Non-writing commands already ignore the trailing part of their token.
+    let mut s = raw.trim_start();
     let mut negated = false;
     while s.starts_with('!') {
         negated = !negated;
@@ -932,19 +966,33 @@ fn parse_instruction(raw: &str, mode: Mode, origin: usize) -> Result<Instruction
             };
             let repl = &after[..rep_end];
             let flags = &after[rep_end + 1..];
+            // Index of `flags` within `s`, used for GNU-style diagnostics.
+            let flags_pos = pos + pat_end + rep_end + 4;
             let mut global = false;
             let mut print = false;
             let mut exec = false;
             let mut ignore_case = false;
             let mut nth = 0usize;
-            let mut fchars = flags.chars();
-            while let Some(f) = fchars.next() {
+            let mut write_file = None;
+            for (offset, f) in flags.char_indices() {
                 match f {
                     'g' => global = true,
                     'p' => print = true,
                     'e' => exec = true,
                     'i' | 'I' => ignore_case = true,
                     '1'..='9' => nth = f as usize - '0' as usize,
+                    'w' => {
+                        let rest = &flags[offset + f.len_utf8()..];
+                        let leading = rest.len() - rest.trim_start().len();
+                        if rest.trim_start().is_empty() {
+                            return Err(expr_error(origin, flags_pos + offset + leading, MISSING_FILENAME));
+                        }
+                        // The filename is the rest of the script part: only
+                        // leading blanks are stripped, trailing blanks belong
+                        // to the name.
+                        write_file = Some(rest.trim_start().to_string());
+                        break;
+                    }
                     _ => {}
                 }
             }
@@ -956,6 +1004,7 @@ fn parse_instruction(raw: &str, mode: Mode, origin: usize) -> Result<Instruction
                 global,
                 print,
                 exec,
+                write_file,
                 nth,
                 reuse_last: pat.is_empty(),
             }
@@ -969,8 +1018,8 @@ fn parse_instruction(raw: &str, mode: Mode, origin: usize) -> Result<Instruction
         b'c' => Command::Change(unescape_text(rest.trim_start_matches('\\').trim_start())),
         b'e' => Command::Execute(if rest.trim().is_empty() { None } else { Some(rest.trim().to_string()) }),
         b'r' => Command::ReadFile(rest.trim_start().to_string()),
-        b'w' => Command::WriteFile(rest.trim_start().to_string()),
-        b'W' => Command::WriteFirst(rest.trim_start().to_string()),
+        b'w' => Command::WriteFile(parse_write_filename(origin, pos, rest)?),
+        b'W' => Command::WriteFirst(parse_write_filename(origin, pos, rest)?),
         b'y' => {
             if rest.len() < 3 {
                 return Err("missing y source".to_string());
@@ -1425,7 +1474,7 @@ fn run_script<W: Write>(
         }
         if run {
             match inst.cmd.clone() {
-                Command::Substitute { re, repl, global, print, exec, nth, reuse_last } => {
+                Command::Substitute { re, repl, global, print, exec, write_file, nth, reuse_last } => {
                     let re = if reuse_last {
                         state.last_re.clone().unwrap_or(re)
                     } else {
@@ -1469,6 +1518,12 @@ fn run_script<W: Write>(
                         result.push_str(&text[from.min(text.len())..]);
                         state.pattern = result;
                         state.substituted = true;
+                        if let Some(path) = write_file {
+                            let pattern = state.pattern.clone();
+                            let f = open_write_file(state, &path)?;
+                            f.write_all(pattern.as_bytes())?;
+                            f.write_all(&[delim])?;
+                        }
                         if exec {
                             // GNU builds the command from the fully
                             // substituted pattern space, then replaces that
@@ -1792,6 +1847,38 @@ fn new_state() -> SedState {
     }
 }
 
+/// GNU sed reports the strerror text without Rust's ` (os error N)` suffix.
+fn io_error_text(err: &io::Error) -> String {
+    let text = err.to_string();
+    match text.rfind(" (os error ") {
+        Some(i) if text.ends_with(')') => text[..i].to_string(),
+        _ => text,
+    }
+}
+
+/// Compile-time open of every `w`/`W`/`s///w` target. The file is truncated
+/// even when no line selects it, and all commands naming the same path share
+/// one handle. This must happen before any input file is read.
+fn preopen_write_files(
+    instructions: &[Instruction],
+) -> Result<HashMap<String, File>, (String, io::Error)> {
+    let mut files = HashMap::new();
+    for inst in instructions {
+        let path = match &inst.cmd {
+            Command::WriteFile(path) | Command::WriteFirst(path) => Some(path),
+            Command::Substitute { write_file: Some(path), .. } => Some(path),
+            _ => None,
+        };
+        if let Some(path) = path {
+            if !files.contains_key(path) {
+                let file = File::create(path).map_err(|e| (path.clone(), e))?;
+                files.insert(path.clone(), file);
+            }
+        }
+    }
+    Ok(files)
+}
+
 fn process<W: Write>(
     instructions: &mut [Instruction],
     lines: &[String],
@@ -1860,6 +1947,15 @@ fn main() {
             }
         }
     }
+    // Open and truncate w/W/s///w targets while compiling the script, before
+    // any input file is touched. An open failure is fatal with status 4.
+    let write_files = match preopen_write_files(&instructions) {
+        Ok(files) => files,
+        Err((path, err)) => {
+            eprintln!("sed: couldn't open file {path}: {}", io_error_text(&err));
+            std::process::exit(4);
+        }
+    };
     let delim = if opts.null_data { 0 } else { b'\n' };
     // GNU sed treats multiple files as one stream unless -s is given. -i
     // implies -s.
@@ -1895,13 +1991,18 @@ fn main() {
     let stdout = io::stdout();
     let mut out = OutputSink::new(io::BufWriter::new(stdout.lock()), hold_nul);
     let mut state = new_state();
+    state.write_files = write_files;
     let mut base = 0usize;
     for ((name, input), lines) in inputs.iter().zip(file_lines.iter()) {
         if state.quit {
             break;
         }
         if separate {
+            // The write-file handles belong to the whole invocation, not to
+            // one input file: keep them across the per-file state reset.
+            let write_files = std::mem::take(&mut state.write_files);
             state = new_state();
+            state.write_files = write_files;
             reset_address_state(&mut instructions);
         }
         let last = if separate { lines.len() } else { total_lines };
