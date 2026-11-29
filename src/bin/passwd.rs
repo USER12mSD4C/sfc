@@ -130,22 +130,56 @@ fn crypt_hash(password: &str, salt: &str) -> Option<String> {
 
 #[cfg(target_feature = "crt-static")]
 fn crypt_hash(password: &str, salt: &str) -> Option<String> {
+    use std::io::Write;
     use std::process::{Command, Stdio};
-    // Static builds cannot link glibc libcrypt.a reliably; fall back to python3 crypt.
+    // Static builds cannot link glibc libcrypt.a reliably. Try python3 crypt,
+    // then openssl passwd as a fallback (python3.13 removed crypt).
     let script = "import crypt,sys; print(crypt.crypt(sys.argv[1], sys.argv[2]))";
-    let out = Command::new("python3")
+    if let Ok(out) = Command::new("python3")
         .arg("-c")
         .arg(script)
         .arg(password)
         .arg(salt)
         .stdin(Stdio::null())
         .output()
-        .ok()?;
-    if !out.status.success() { return None; }
-    let s = String::from_utf8(out.stdout).ok()?;
-    let s = s.trim_end_matches(&['\n', '\r'][..]).to_string();
-    if s.is_empty() || s == "*" { return None; }
-    Some(s)
+    {
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout)
+                .trim_end_matches(&['\n', '\r'][..])
+                .to_string();
+            if !s.is_empty() && s != "*" {
+                return Some(s);
+            }
+        }
+    }
+    let raw_salt = salt
+        .strip_prefix("$6$")
+        .unwrap_or(salt)
+        .split('$')
+        .next()
+        .unwrap_or(salt);
+    if let Ok(mut child) = Command::new("openssl")
+        .args(["passwd", "-6", "-stdin", "-salt", raw_salt])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        if let Some(mut sin) = child.stdin.take() {
+            let _ = sin.write_all(password.as_bytes());
+        }
+        if let Ok(out) = child.wait_with_output() {
+            if out.status.success() {
+                let s = String::from_utf8_lossy(&out.stdout)
+                    .trim_end_matches(&['\n', '\r'][..])
+                    .to_string();
+                if s.starts_with("$6$") {
+                    return Some(s);
+                }
+            }
+        }
+    }
+    None
 }
 
 fn generate_hash(password: &str) -> Option<String> {
