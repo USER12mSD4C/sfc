@@ -33,7 +33,12 @@ fn eval_num_expr(
     eval_arith(&expanded, vars).trim().parse::<i64>().unwrap_or(0)
 }
 
-fn offset_from_expr(
+fn report_substring_error(n: i64, vars: &mut ShellVars) {
+    eprintln!("sfsh: {}: substring expression < 0", n);
+    vars.bad_subst_error = true;
+}
+
+fn scalar_offset_from_expr(
     text: &str,
     len: usize,
     vars: &mut ShellVars,
@@ -42,25 +47,72 @@ fn offset_from_expr(
 ) -> usize {
     let n = eval_num_expr(text, vars, aliases, funcs);
     if n < 0 {
-        len.saturating_sub(n.unsigned_abs() as usize)
+        let mag = n.unsigned_abs() as usize;
+        if mag > len {
+            len
+        } else {
+            len - mag
+        }
     } else {
         n as usize
     }
 }
 
-fn length_from_expr(
+fn scalar_length_from_expr(
     text: &str,
     start: usize,
     total: usize,
     vars: &mut ShellVars,
     aliases: &HashMap<String, String>,
     funcs: &HashMap<String, Command>,
-) -> usize {
+) -> Option<usize> {
     let n = eval_num_expr(text, vars, aliases, funcs);
     if n < 0 {
-        total.saturating_sub(n.unsigned_abs() as usize).saturating_sub(start)
+        let end = (total as i64) + n;
+        if end < start as i64 {
+            report_substring_error(n, vars);
+            return None;
+        }
+        Some((end as usize) - start)
     } else {
-        n as usize
+        Some(n as usize)
+    }
+}
+
+fn slice_offset_from_expr(
+    text: &str,
+    len: usize,
+    vars: &mut ShellVars,
+    aliases: &HashMap<String, String>,
+    funcs: &HashMap<String, Command>,
+) -> Option<usize> {
+    let n = eval_num_expr(text, vars, aliases, funcs);
+    if n < 0 {
+        let mag = n.unsigned_abs() as usize;
+        if mag > len {
+            None
+        } else {
+            Some(len - mag)
+        }
+    } else {
+        Some(n as usize)
+    }
+}
+
+fn slice_length_from_expr(
+    text: &str,
+    _start: usize,
+    _total: usize,
+    vars: &mut ShellVars,
+    aliases: &HashMap<String, String>,
+    funcs: &HashMap<String, Command>,
+) -> Option<usize> {
+    let n = eval_num_expr(text, vars, aliases, funcs);
+    if n < 0 {
+        report_substring_error(n, vars);
+        None
+    } else {
+        Some(n as usize)
     }
 }
 
@@ -1505,13 +1557,28 @@ fn expand_part(
                     if let Some(o) = op {
                         match o {
                             ParamOp::Off(off) => {
-                                let start = offset_from_expr(off, arr.len(), vars, aliases, funcs);
+                                let Some(start) =
+                                    slice_offset_from_expr(off, arr.len(), vars, aliases, funcs)
+                                else {
+                                    arr.clear();
+                                    out.push_str("");
+                                    return;
+                                };
                                 arr = arr.into_iter().skip(start).collect();
                             }
                             ParamOp::OffLen(off, len) => {
-                                let start = offset_from_expr(off, arr.len(), vars, aliases, funcs);
-                                let length =
-                                    length_from_expr(len, start, arr.len(), vars, aliases, funcs);
+                                let Some(start) =
+                                    slice_offset_from_expr(off, arr.len(), vars, aliases, funcs)
+                                else {
+                                    arr.clear();
+                                    out.push_str("");
+                                    return;
+                                };
+                                let Some(length) =
+                                    slice_length_from_expr(len, start, arr.len(), vars, aliases, funcs)
+                                else {
+                                    return;
+                                };
                                 arr = arr.into_iter().skip(start).take(length).collect();
                             }
                             _ => {}
@@ -1579,15 +1646,22 @@ fn expand_part(
                             }
                         }
                         ParamOp::Off(off) => {
-                            let start = offset_from_expr(off, val.chars().count(), vars, aliases, funcs);
+                            let total = val.chars().count();
+                            let start =
+                                scalar_offset_from_expr(off, total, vars, aliases, funcs);
                             val = val.chars().skip(start).collect();
                         }
                         ParamOp::OffLen(off, len) => {
                             let total = val.chars().count();
-                            let start = offset_from_expr(off, total, vars, aliases, funcs);
-                            let length =
-                                length_from_expr(len, start, total, vars, aliases, funcs);
-                            val = val.chars().skip(start).take(length).collect();
+                            let start =
+                                scalar_offset_from_expr(off, total, vars, aliases, funcs);
+                            if let Some(length) =
+                                scalar_length_from_expr(len, start, total, vars, aliases, funcs)
+                            {
+                                val = val.chars().skip(start).take(length).collect();
+                            } else {
+                                val = String::new();
+                            }
                         }
                         ParamOp::RemSF(pat) => {
                             val = remove_prefix(&val, pat, false);
@@ -1694,17 +1768,28 @@ fn expand_part(
                         }
                         ParamOp::Off(off) => {
                             let n = eval_num_expr(off, vars, aliases, funcs);
-                            let start: usize = if n < 0 {
-                                (vals.len() as i64 + n + 1).max(0) as usize
-                            } else {
-                                n as usize
-                            };
-                            let sliced = if start > 0 && start <= vals.len() {
-                                vals[start - 1..].to_vec()
-                            } else if start == 0 {
+                            let total = vals.len() as i64;
+                            let sliced: Vec<String> = if n < 0 {
+                                let mag = n.unsigned_abs() as i64;
+                                if mag > total + 1 {
+                                    Vec::new()
+                                } else if mag == total + 1 {
+                                    let mut v = vec![vars.get("0").unwrap_or_default()];
+                                    v.extend(vals.clone());
+                                    v
+                                } else {
+                                    let start = (total - mag) as usize;
+                                    vals[start..].to_vec()
+                                }
+                            } else if n == 0 {
                                 vals.clone()
                             } else {
-                                Vec::new()
+                                let start = n as usize;
+                                if start > 0 && start <= vals.len() {
+                                    vals[start - 1..].to_vec()
+                                } else {
+                                    Vec::new()
+                                }
                             };
                             let sep = if name == "*" {
                                 vars.get("IFS")
@@ -1721,30 +1806,35 @@ fn expand_part(
                         }
                         ParamOp::OffLen(off, len) => {
                             let n = eval_num_expr(off, vars, aliases, funcs);
-                            let start: usize = if n < 0 {
-                                (vals.len() as i64 + n + 1).max(0) as usize
+                            let total = vals.len() as i64;
+                            let source: Vec<String> = if n < 0 {
+                                let mag = n.unsigned_abs() as i64;
+                                if mag > total + 1 {
+                                    Vec::new()
+                                } else if mag == total + 1 {
+                                    let mut v = vec![vars.get("0").unwrap_or_default()];
+                                    v.extend(vals.clone());
+                                    v
+                                } else {
+                                    let start = (total - mag) as usize;
+                                    vals[start..].to_vec()
+                                }
+                            } else if n == 0 {
+                                vals.clone()
                             } else {
-                                n as usize
+                                let start = n as usize;
+                                if start > 0 && start <= vals.len() {
+                                    vals[start - 1..].to_vec()
+                                } else {
+                                    Vec::new()
+                                }
                             };
-                            let length = length_from_expr(
-                                len,
-                                start.saturating_sub(1),
-                                vals.len(),
-                                vars,
-                                aliases,
-                                funcs,
-                            );
-                            let sliced = if start > 0 && start <= vals.len() {
-                                vals[start - 1..]
-                                    .iter()
-                                    .take(length)
-                                    .cloned()
-                                    .collect::<Vec<_>>()
-                            } else if start == 0 {
-                                vals.iter().take(length).cloned().collect::<Vec<_>>()
-                            } else {
-                                Vec::new()
+                            let Some(length) =
+                                slice_length_from_expr(len, 0, source.len(), vars, aliases, funcs)
+                            else {
+                                return;
                             };
+                            let sliced = source.into_iter().take(length).collect::<Vec<_>>();
                             let sep = if name == "*" {
                                 vars.get("IFS")
                                     .unwrap_or_else(|| " \t\n".to_string())
@@ -1848,15 +1938,23 @@ fn expand_part(
                     }
                     ParamOp::Off(off) => {
                         let v = vars.get(name).unwrap_or_default();
-                        let start = offset_from_expr(off, v.chars().count(), vars, aliases, funcs);
+                        let total = v.chars().count();
+                        let start =
+                            scalar_offset_from_expr(off, total, vars, aliases, funcs);
                         val = v.chars().skip(start).collect();
                     }
                     ParamOp::OffLen(off, len) => {
                         let v = vars.get(name).unwrap_or_default();
                         let total = v.chars().count();
-                        let start = offset_from_expr(off, total, vars, aliases, funcs);
-                        let length = length_from_expr(len, start, total, vars, aliases, funcs);
-                        val = v.chars().skip(start).take(length).collect();
+                        let start =
+                            scalar_offset_from_expr(off, total, vars, aliases, funcs);
+                        if let Some(length) =
+                            scalar_length_from_expr(len, start, total, vars, aliases, funcs)
+                        {
+                            val = v.chars().skip(start).take(length).collect();
+                        } else {
+                            val = String::new();
+                        }
                     }
                     ParamOp::RemSF(pat) => {
                         let v = vars.get(name).unwrap_or_default();
