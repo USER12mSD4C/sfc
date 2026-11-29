@@ -300,6 +300,20 @@ fn find_delim(s: &[u8], from: usize, delim: u8) -> Option<usize> {
     None
 }
 
+/// Like `find_delim`, but `y` lists have no bracket expressions: `[` and `]`
+/// are ordinary characters there.
+fn find_delim_plain(s: &[u8], from: usize, delim: u8) -> Option<usize> {
+    let mut i = from;
+    while i < s.len() {
+        match s[i] {
+            b'\\' => i += 2,
+            c if c == delim => return Some(i),
+            _ => i += 1,
+        }
+    }
+    None
+}
+
 fn unescape_text(s: &str) -> String {
     let mut out = String::new();
     let mut chars = s.chars();
@@ -314,6 +328,66 @@ fn unescape_text(s: &str) -> String {
             }
         } else {
             out.push(c);
+        }
+    }
+    out
+}
+
+/// Decode one GNU escape beginning at `chars[i] == '\\'`. Returns the decoded
+/// characters and the index just past the escape. Unknown escapes simply lose
+/// the backslash (e.g. `\q` is `q`), and numeric escapes with no digits produce
+/// their letter, matching GNU.
+fn decode_escape(chars: &[char], i: usize) -> (Vec<char>, usize) {
+    let e = chars[i + 1];
+    match e {
+        'n' => (vec!['\n'], i + 2),
+        't' => (vec!['\t'], i + 2),
+        'r' => (vec!['\r'], i + 2),
+        'a' => (vec!['\u{7}'], i + 2),
+        'f' => (vec!['\u{c}'], i + 2),
+        'v' => (vec!['\u{b}'], i + 2),
+        '\\' => (vec!['\\'], i + 2),
+        'o' | 'd' | 'x' => {
+            let (radix, max_digits) = match e { 'o' => (8, 3), 'd' => (10, 3), _ => (16, 2) };
+            let mut value = 0u32;
+            let mut j = i + 2;
+            let mut digits = 0usize;
+            while j < chars.len() && digits < max_digits {
+                match chars[j].to_digit(radix) {
+                    Some(d) => { value = value * radix + d; digits += 1; j += 1; }
+                    None => break,
+                }
+            }
+            if digits == 0 {
+                (vec![e], i + 2)
+            } else {
+                (vec![char::from_u32(value).unwrap_or('\u{fffd}')], j)
+            }
+        }
+        'c' if i + 2 < chars.len() => {
+            let x = chars[i + 2].to_ascii_uppercase();
+            (vec![char::from_u32((x as u32) ^ 0x40).unwrap_or('\u{fffd}')], i + 3)
+        }
+        other => (vec![other], i + 2),
+    }
+}
+
+/// Decode the escape sequences GNU sed accepts in `y/SOURCE/DEST/` lists.
+fn unescape_translation(s: &str) -> Vec<char> {
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] != '\\' {
+            out.push(chars[i]);
+            i += 1;
+        } else if i + 1 == chars.len() {
+            out.push('\\');
+            break;
+        } else {
+            let (decoded, next) = decode_escape(&chars, i);
+            out.extend(decoded);
+            i = next;
         }
     }
     out
@@ -372,10 +446,15 @@ fn leading_command(token: &[u8]) -> Option<u8> {
 
 /// Skip `fields` closing delimiters of a delimited construct, starting at
 /// its opening delimiter. Returns the position just past the last one.
-fn skip_fields(script: &[u8], from: usize, delim: u8, fields: usize) -> usize {
+fn skip_fields(script: &[u8], from: usize, delim: u8, fields: usize, plain: bool) -> usize {
     let mut pos = from;
     for _ in 0..fields {
-        match find_delim(script, pos + 1, delim) {
+        let found = if plain {
+            find_delim_plain(script, pos + 1, delim)
+        } else {
+            find_delim(script, pos + 1, delim)
+        };
+        match found {
             Some(end) => pos = end,
             None => return script.len(),
         }
@@ -383,7 +462,17 @@ fn skip_fields(script: &[u8], from: usize, delim: u8, fields: usize) -> usize {
     pos + 1
 }
 
-fn split_script(script: &str) -> Vec<String> {
+/// Keep the original script offset of each command so parse errors can report
+/// GNU's character position.
+fn push_part(out: &mut Vec<(String, usize)>, raw: &str, start: usize) {
+    let trimmed = raw.trim();
+    if !trimmed.is_empty() {
+        let base = start + (raw.len() - raw.trim_start().len());
+        out.push((trimmed.to_string(), base));
+    }
+}
+
+fn split_script(script: &str) -> Vec<(String, usize)> {
     let bytes = script.as_bytes();
     let mut out = Vec::new();
     let mut start = 0;
@@ -398,21 +487,15 @@ fn split_script(script: &str) -> Vec<String> {
             b'{' => {
                 // `{` terminates the command carrying the group's address;
                 // include it in that token.
-                let part = &script[start..=i];
-                if !part.trim().is_empty() {
-                    out.push(part.trim().to_string());
-                }
+                push_part(&mut out, &script[start..=i], start);
                 start = i + 1;
                 skipped_sy = false;
                 i += 1;
             }
             b'\n' | b';' | b'}' => {
-                let part = &script[start..i];
-                if !part.trim().is_empty() {
-                    out.push(part.trim().to_string());
-                }
+                push_part(&mut out, &script[start..i], start);
                 if bytes[i] == b'}' {
-                    out.push("}".to_string());
+                    out.push(("}".to_string(), i));
                 }
                 start = i + 1;
                 skipped_sy = false;
@@ -431,39 +514,38 @@ fn split_script(script: &str) -> Vec<String> {
                         Some(off) => (i + off, i + off + 1),
                         None => (bytes.len(), bytes.len()),
                     };
-                    let part = &script[start..part_end];
-                    if !part.trim().is_empty() {
-                        out.push(part.trim().to_string());
-                    }
+                    push_part(&mut out, &script[start..part_end], start);
                     start = next_start;
                     i = start;
                     skipped_sy = false;
                     continue;
                 }
-                let fields = match leading_command(&bytes[start..i]) {
+                let (fields, plain) = match leading_command(&bytes[start..i]) {
                     // `s/pat/repl/flags` and `y/src/dst/` each have two
-                    // more delimiters after the opening one.
-                    Some(b's') | Some(b'y') if !skipped_sy => {
+                    // more delimiters after the opening one. `y` lists treat
+                    // brackets literally, not as regex bracket expressions.
+                    Some(b's') if !skipped_sy => {
                         skipped_sy = true;
-                        2
+                        (2, false)
+                    }
+                    Some(b'y') if !skipped_sy => {
+                        skipped_sy = true;
+                        (2, true)
                     }
                     // A regex address (including the second half of a
                     // range) has one closing delimiter.
-                    None if bytes[i] == b'/' => 1,
-                    _ => 0,
+                    None if bytes[i] == b'/' => (1, false),
+                    _ => (0, false),
                 };
                 if fields > 0 {
-                    i = skip_fields(bytes, i, bytes[i], fields);
+                    i = skip_fields(bytes, i, bytes[i], fields, plain);
                 } else {
                     i += 1;
                 }
             }
         }
     }
-    let part = &script[start..];
-    if !part.trim().is_empty() {
-        out.push(part.trim().to_string());
-    }
+    push_part(&mut out, &script[start..], start);
     out
 }
 
@@ -503,61 +585,63 @@ fn parse_replacement(spec: &str, re: &Regex, text: &str, whole: (usize, usize)) 
     let chars: Vec<char> = spec.chars().collect();
     let mut out = String::new();
     let mut i = 0;
-    let mut transform: Option<char> = None;
+    // `\U`/`\L` set a running mode; `\u`/`\l` override it for exactly one
+    // character (including the first character of a `&` or `\N` expansion).
+    let mut mode: Option<char> = None;
+    let mut one_shot: Option<char> = None;
     while i < chars.len() {
         let c = chars[i];
         if c == '\\' && i + 1 < chars.len() {
             i += 1;
             let e = chars[i];
             match e {
-                '&' | '\\' => out.push(e),
-                'n' => out.push('\n'),
-                't' => out.push('\t'),
-                'r' => out.push('\r'),
+                'U' | 'L' => {
+                    // GNU drops a pending one-shot conversion when the new
+                    // running mode goes the opposite way.
+                    if one_shot == Some(if e == 'U' { 'l' } else { 'u' }) {
+                        one_shot = None;
+                    }
+                    mode = Some(e);
+                }
+                'u' | 'l' => one_shot = Some(e),
+                'E' => { mode = None; one_shot = None; }
+                '&' => emit_case("&", &mut out, &mut mode, &mut one_shot),
+                '0' => emit_case(&text[whole.0..whole.1], &mut out, &mut mode, &mut one_shot),
                 '1'..='9' => {
                     let caps = re.find_at(text, whole.0).unwrap_or_default();
                     let ranges = char_ranges_to_bytes(text, &caps);
                     if let Some(Some((a, b))) = ranges.get(e as usize - '0' as usize) {
-                        let piece = &text[*a..*b];
-                        out.push_str(&apply_case(piece, &mut transform));
+                        emit_case(&text[*a..*b], &mut out, &mut mode, &mut one_shot);
                     }
                 }
-                'U' => transform = Some('U'),
-                'L' => transform = Some('L'),
-                'u' => {
-                    let mut it = out.chars();
-                    if let Some(last) = it.next_back() {
-                        let rest: String = it.collect();
-                        out = rest;
-                        out.extend(last.to_uppercase());
-                    }
+                _ => {
+                    let (decoded, next) = decode_escape(&chars, i - 1);
+                    let piece: String = decoded.iter().collect();
+                    emit_case(&piece, &mut out, &mut mode, &mut one_shot);
+                    i = next - 1;
                 }
-                'l' => {
-                    let mut it = out.chars();
-                    if let Some(last) = it.next_back() {
-                        let rest: String = it.collect();
-                        out = rest;
-                        out.extend(last.to_lowercase());
-                    }
-                }
-                'E' => transform = None,
-                other => out.push(other),
             }
         } else if c == '&' {
-            out.push_str(&apply_case(&text[whole.0..whole.1], &mut transform));
+            emit_case(&text[whole.0..whole.1], &mut out, &mut mode, &mut one_shot);
         } else {
-            out.push_str(&apply_case(&c.to_string(), &mut transform));
+            emit_case(&c.to_string(), &mut out, &mut mode, &mut one_shot);
         }
         i += 1;
     }
     out
 }
 
-fn apply_case(s: &str, transform: &mut Option<char>) -> String {
-    match transform {
-        Some('U') => s.to_uppercase(),
-        Some('L') => s.to_lowercase(),
-        _ => s.to_string(),
+/// Append a replacement fragment, consuming a pending `\u`/`\l` on its first
+/// character and applying the running `\U`/`\L` mode to every character.
+fn emit_case(s: &str, out: &mut String, mode: &mut Option<char>, one_shot: &mut Option<char>) {
+    for ch in s.chars() {
+        // The differential baseline is the C locale, where only ASCII letters
+        // have a case mapping (GNU leaves other bytes alone).
+        match one_shot.take().or(*mode) {
+            Some('u') | Some('U') => out.push(ch.to_ascii_uppercase()),
+            Some('l') | Some('L') => out.push(ch.to_ascii_lowercase()),
+            _ => out.push(ch),
+        }
     }
 }
 
@@ -704,7 +788,7 @@ fn parse_regex_at(s: &str, pos: usize, mode: Mode) -> Result<Option<(Address, us
     Ok(Some((addr, next)))
 }
 
-fn parse_instruction(raw: &str, mode: Mode) -> Result<Instruction, String> {
+fn parse_instruction(raw: &str, mode: Mode, origin: usize) -> Result<Instruction, String> {
     let mut s = raw.trim();
     let mut negated = false;
     while s.starts_with('!') {
@@ -852,16 +936,22 @@ fn parse_instruction(raw: &str, mode: Mode) -> Result<Instruction, String> {
             }
             let delim = rest.as_bytes()[0];
             let body = &rest[1..];
-            let Some(aend) = find_delim(body.as_bytes(), 0, delim) else {
+            let Some(aend) = find_delim_plain(body.as_bytes(), 0, delim) else {
                 return Err("unterminated y source".to_string());
             };
             let src = &body[..aend];
             let after = &body[aend + 1..];
-            let Some(bend) = find_delim(after.as_bytes(), 0, delim) else {
+            let Some(bend) = find_delim_plain(after.as_bytes(), 0, delim) else {
                 return Err("unterminated y dest".to_string());
             };
             let dst = &after[..bend];
-            Command::Transliterate(src.chars().collect(), dst.chars().collect())
+            let src = unescape_translation(src);
+            let dst = unescape_translation(dst);
+            if src.len() != dst.len() {
+                // GNU points at the closing delimiter of the `y` command.
+                return Err(format!("\u{1}Y_LEN:{}", origin + pos + aend + bend + 4));
+            }
+            Command::Transliterate(src, dst)
         }
         b'z' if rest.trim().is_empty() => Command::Clear,
         b'=' => Command::Number,
@@ -897,14 +987,21 @@ fn parse_instruction(raw: &str, mode: Mode) -> Result<Instruction, String> {
     ))
 }
 
-fn parse_script(script: &str, mode: Mode) -> Result<Vec<Instruction>, String> {
+fn parse_script(script: &str, mode: Mode, expr_index: usize) -> Result<Vec<Instruction>, String> {
+    const Y_LEN_PREFIX: &str = "\u{1}Y_LEN:";
     let mut out: Vec<Instruction> = Vec::new();
     let mut groups: Vec<usize> = Vec::new();
-    for part in split_script(script) {
+    for (part, origin) in split_script(script) {
         if part.is_empty() {
             continue;
         }
-        let mut inst = parse_instruction(&part, mode)?;
+        let mut inst = match parse_instruction(&part, mode, origin) {
+            Ok(inst) => inst,
+            Err(e) if e.starts_with(Y_LEN_PREFIX) => {
+                return Err(format!("{Y_LEN_PREFIX}{expr_index}:{}", &e[Y_LEN_PREFIX.len()..]));
+            }
+            Err(e) => return Err(e),
+        };
         match &mut inst.cmd {
             Command::GroupStart(_) => groups.push(out.len()),
             Command::GroupEnd => {
@@ -1543,10 +1640,22 @@ fn main() {
     let opts = parse_args();
     let mode = if opts.extended { Mode::Ere } else { Mode::Bre };
     let mut instructions = Vec::new();
-    for script in &opts.scripts {
-        match parse_script(script, mode) {
+    for (expr_index, script) in opts.scripts.iter().enumerate() {
+        match parse_script(script, mode, expr_index + 1) {
             Ok(mut ins) => instructions.append(&mut ins),
-            Err(e) => usage(&e),
+            Err(e) => {
+                const Y_LEN_PREFIX: &str = "\u{1}Y_LEN:";
+                if let Some(rest) = e.strip_prefix(Y_LEN_PREFIX) {
+                    let mut fields = rest.splitn(2, ':');
+                    let expr = fields.next().unwrap_or("1");
+                    let pos = fields.next().unwrap_or("0");
+                    eprintln!(
+                        "sed: -e expression #{expr}, char {pos}: 'y' command strings have different lengths"
+                    );
+                    std::process::exit(1);
+                }
+                usage(&e);
+            }
         }
     }
     let delim = if opts.null_data { 0 } else { b'\n' };
