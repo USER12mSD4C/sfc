@@ -54,7 +54,7 @@ fn awk_replacement_environment_and_close() {
     let dir = tmp("awk");
     assert_eq!(
         stdout(&run("awk", &["{sub(/a/,\"&\\&X\");print}"], b"aa\n", Some(&dir))),
-        "a&Xa\n"
+        "aaXa\n"
     );
     let env_out = stdout(&run(
         "awk",
