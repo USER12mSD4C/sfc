@@ -5,6 +5,9 @@ use std::io::{self, Read, Write};
 use std::path::PathBuf;
 
 const VERSION: &str = "sed (sfc coreutils) 1.6.0";
+/// Internal marker for script errors that GNU reports as
+/// `-e expression #N, char P: MESSAGE` (no "Try ..." line).
+const EXPR_ERR_PREFIX: &str = "\u{1}EXPR:";
 const HELP: &str = "Usage: sed [OPTION]... {script} [input-file]...\n\
   -n, --quiet, --silent     suppress automatic printing of pattern space\n\
   -e script, --expression=script\n\
@@ -547,6 +550,20 @@ fn split_script(script: &str) -> Vec<(String, usize)> {
     out
 }
 
+/// Build an error carrying the GNU-style character position of a bad address.
+/// `end_offset` is the offset just past the offending token within the part.
+fn expr_error(origin: usize, end_offset: usize, msg: &str) -> String {
+    format!("{EXPR_ERR_PREFIX}char {}: {}", origin + end_offset + 1, msg)
+}
+
+/// Skip blanks between an address and the following comma or command.
+fn skip_address_ws(bytes: &[u8], mut i: usize) -> usize {
+    while matches!(bytes.get(i), Some(b' ' | b'\t')) {
+        i += 1;
+    }
+    i
+}
+
 fn parse_address(s: &str, mode: Mode) -> Result<Address, String> {
     let s = s.trim();
     if s == "$" {
@@ -554,12 +571,18 @@ fn parse_address(s: &str, mode: Mode) -> Result<Address, String> {
     }
     if let Some(n) = s.strip_prefix('~') {
         let step: usize = n.parse().map_err(|_| "invalid address".to_string())?;
-        return Ok(Address::StepTo(step.max(1)));
+        // A zero step closes a range on its start line; see `range_end_matches`.
+        return Ok(Address::StepTo(step));
     }
     if let Some((a, b)) = s.split_once('~') {
         let first: usize = a.parse().map_err(|_| "invalid address".to_string())?;
         let step: usize = b.parse().map_err(|_| "invalid address".to_string())?;
-        return Ok(Address::Step(first, step.max(1)));
+        // GNU treats `N~0` (N > 0) as just line N; `0~0` is handled by
+        // `parse_instruction` so it can report the character position.
+        if step == 0 && first > 0 {
+            return Ok(Address::Line(first));
+        }
+        return Ok(Address::Step(first, step));
     }
     if let Some(n) = s.strip_prefix('+') {
         let n: usize = n.parse().map_err(|_| "invalid address".to_string())?;
@@ -690,8 +713,16 @@ fn case_insensitive_pattern(pat: &str) -> String {
                         let rest: String = chars[i..].iter().collect();
                         if let Some(end) = rest.find(":]") {
                             let len = rest[..end + 2].chars().count();
-                            for &c in &chars[i..i + len] {
-                                out.push(c);
+                            // POSIX classes are case-sensitive to the regex
+                            // engine, so add the complementary case class.
+                            match &rest[2..end] {
+                                "upper" => out.push_str("[:upper:][:lower:]"),
+                                "lower" => out.push_str("[:lower:][:upper:]"),
+                                _ => {
+                                    for &c in &chars[i..i + len] {
+                                        out.push(c);
+                                    }
+                                }
                             }
                             i += len;
                             continue;
@@ -798,58 +829,70 @@ fn parse_instruction(raw: &str, mode: Mode, origin: usize) -> Result<Instruction
     let mut start_addr: Option<Address> = None;
     let mut end_addr: Option<Address> = None;
 
-    if bytes.first() == Some(&b'/') {
-        if let Some((addr, next)) = parse_regex_at(s, 0, mode)? {
-            start_addr = Some(addr);
-            pos = next;
+    match bytes.first() {
+        Some(b'/') => {
+            if let Some((addr, next)) = parse_regex_at(s, 0, mode)? {
+                start_addr = Some(addr);
+                pos = next;
+            }
         }
-    } else if bytes.first() == Some(&b'$') {
-        start_addr = Some(Address::Last);
-        pos = 1;
-    } else {
-        let mut j = 0;
-        while j < bytes.len() && (bytes[j].is_ascii_digit() || bytes[j] == b'~') {
-            j += 1;
+        Some(b'$') => {
+            start_addr = Some(Address::Last);
+            pos = 1;
         }
-        if j > 0 {
-            start_addr = Some(parse_address(&s[..j], mode)?);
-            pos = j;
+        Some(b'+' | b'~') => {
+            // GNU rejects relative and step-to addresses as a first address.
+            return Err(expr_error(origin, 1, "invalid usage of +N or ~N as first address"));
+        }
+        _ => {
+            let mut j = 0;
+            while j < bytes.len() && (bytes[j].is_ascii_digit() || bytes[j] == b'~') {
+                j += 1;
+            }
+            if j > 0 {
+                start_addr = Some(parse_address(&s[..j], mode)?);
+                pos = j;
+            }
         }
     }
+    pos = skip_address_ws(bytes, pos);
     if bytes.get(pos) == Some(&b',') {
-        pos += 1;
-        let rest = &s[pos..];
-        if rest.starts_with('/') {
-            if let Some((addr, next)) = parse_regex_at(rest, 0, mode)? {
+        pos = skip_address_ws(bytes, pos + 1);
+        let rest_start = pos;
+        if bytes.get(pos) == Some(&b'/') {
+            if let Some((addr, next)) = parse_regex_at(&s[rest_start..], 0, mode)? {
                 end_addr = Some(addr);
-                pos += next;
+                pos = rest_start + next;
             }
-        } else if rest.starts_with('$') {
+        } else if bytes.get(pos) == Some(&b'$') {
             end_addr = Some(Address::Last);
             pos += 1;
         } else {
             // A second address may be a line number, a step address, or `+N`
             // (a line relative to the one that started the range).
-            let mut j = if rest.starts_with('+') { 1 } else { 0 };
-            while j < rest.len() && (rest.as_bytes()[j].is_ascii_digit() || rest.as_bytes()[j] == b'~') {
+            let mut j = if bytes.get(pos) == Some(&b'+') { 1 } else { 0 };
+            while pos + j < bytes.len()
+                && (bytes[pos + j].is_ascii_digit() || bytes[pos + j] == b'~')
+            {
                 j += 1;
             }
-            if j == 0 || (rest.starts_with('+') && j == 1) {
+            if j == 0 || (bytes.get(pos) == Some(&b'+') && j == 1) {
                 return Err("expected address after ','".to_string());
             }
-            end_addr = Some(parse_address(&rest[..j], mode)?);
+            end_addr = Some(parse_address(&s[pos..pos + j], mode)?);
             pos += j;
         }
     }
-    if matches!(start_addr, Some(Address::Line(0))) {
-        // `0` is only valid as the start of a range ending in a regexp: it
-        // denotes a virtual line before the first input line.
+    if matches!(start_addr, Some(Address::Line(0)) | Some(Address::Step(0, 0))) {
+        // `0` (including `0~0`) is only valid as the start of a range ending
+        // in a regexp: it denotes a virtual line before the first input line.
         if matches!(end_addr, Some(Address::Regex(_)) | Some(Address::Reuse)) {
             start_addr = Some(Address::Zero);
         } else {
-            return Err("invalid usage of line address 0".to_string());
+            return Err(expr_error(origin, pos, "invalid usage of line address 0"));
         }
     }
+    pos = skip_address_ws(bytes, pos);
     while bytes.get(pos) == Some(&b';') || bytes.get(pos) == Some(&b' ') {
         pos += 1;
     }
@@ -998,6 +1041,9 @@ fn parse_script(script: &str, mode: Mode, expr_index: usize) -> Result<Vec<Instr
             Err(e) if e.starts_with(Y_LEN_PREFIX) => {
                 return Err(format!("{Y_LEN_PREFIX}{expr_index}:{}", &e[Y_LEN_PREFIX.len()..]));
             }
+            Err(e) if e.starts_with(EXPR_ERR_PREFIX) => {
+                return Err(format!("{EXPR_ERR_PREFIX}{expr_index}:{}", &e[EXPR_ERR_PREFIX.len()..]));
+            }
             Err(e) => return Err(e),
         };
         match &mut inst.cmd {
@@ -1053,7 +1099,9 @@ fn address_matches(
         // `N~M` starts at N and then advances by M.  `0~M` selects every
         // multiple of M.
         Address::Step(first, step) => {
-            if *first == 0 {
+            if *step == 0 {
+                line == *first
+            } else if *first == 0 {
                 line % step == 0
             } else {
                 line >= *first && (line - first) % step == 0
@@ -1074,6 +1122,7 @@ fn range_end_matches(
 ) -> Result<bool, String> {
     match addr {
         Address::Relative(n) => Ok(start_line.is_some_and(|start| line == start + n)),
+        Address::StepTo(0) => Ok(start_line.is_some_and(|start| line == start)),
         Address::StepTo(step) => Ok(start_line.is_some_and(|start| line > start && line % step == 0)),
         _ => address_matches(addr, line, text, last, last_re),
     }
@@ -1317,27 +1366,38 @@ fn run_script<W: Write>(
                             }
                         };
                     if start_hit {
-                        // A `0,/re/` range begins before the first line, so
-                        // its end address is tested against that line too.
                         inst.range_start_line = Some(if zero_start {
                             state.line.saturating_sub(1)
                         } else {
                             state.line
                         });
-                        let end_hit = match range_end_matches(
-                            end,
-                            state.line,
-                            &state.pattern,
-                            last,
-                            inst.range_start_line,
-                            &state.last_re,
-                        ) {
-                            Ok(v) => v,
-                            Err(e) => {
-                                eprintln!("sed: {e}");
-                                state.exit_code = 1;
-                                state.quit = true;
-                                return Ok(());
+                        // GNU does not test the end address on the line that
+                        // starts a range. `0,/re/` starts at a virtual line 0,
+                        // so its end is tested against the real first line.
+                        // `+0` and `~0` select just the start line, as does a
+                        // numeric end that is not ahead of the start.
+                        let end_hit = if zero_start {
+                            match range_end_matches(
+                                end,
+                                state.line,
+                                &state.pattern,
+                                last,
+                                inst.range_start_line,
+                                &state.last_re,
+                            ) {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    eprintln!("sed: {e}");
+                                    state.exit_code = 1;
+                                    state.quit = true;
+                                    return Ok(());
+                                }
+                            }
+                        } else {
+                            match end {
+                                Address::StepTo(0) | Address::Relative(0) => true,
+                                Address::Line(n) if *n <= state.line => true,
+                                _ => false,
                             }
                         };
                         if end_hit {
@@ -1347,8 +1407,7 @@ fn run_script<W: Write>(
                             inst.active = true;
                         }
                         range_final = end_hit;
-                        // The line that starts the range is also selected, even
-                        // when the end address matches it as well.
+                        // The line that starts the range is always selected.
                         true
                     } else {
                         false
@@ -1788,6 +1847,13 @@ fn main() {
                     eprintln!(
                         "sed: -e expression #{expr}, char {pos}: 'y' command strings have different lengths"
                     );
+                    std::process::exit(1);
+                }
+                if let Some(rest) = e.strip_prefix(EXPR_ERR_PREFIX) {
+                    let mut fields = rest.splitn(2, ':');
+                    let expr = fields.next().unwrap_or("1");
+                    let msg = fields.next().unwrap_or("");
+                    eprintln!("sed: -e expression #{expr}, {msg}");
                     std::process::exit(1);
                 }
                 usage(&e);
