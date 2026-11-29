@@ -2689,28 +2689,36 @@ fn next_record(text: &str, pos: usize, rs: &str, ignorecase: bool) -> Option<(St
     Some((text[pos..].to_string(), text.len()))
 }
 
-fn apply_repl(repl: &str, text: &str, a: usize, b: usize, ranges: &[Option<(usize,usize)>]) -> String {
+fn apply_repl(
+    repl: &str,
+    text: &str,
+    a: usize,
+    b: usize,
+    ranges: &[Option<(usize, usize)>],
+    gensub_mode: bool,
+) -> String {
     let mut rep = String::new();
     let mut chars = repl.chars().peekable();
     while let Some(c) = chars.next() {
         if c == '&' {
             rep.push_str(&text[a..b]);
         } else if c == '\\' {
-            match chars.peek().copied() {
-                Some('&') => {
-                    chars.next();
-                    // gawk treats \& in replacement as plain & (whole match)
-                    rep.push_str(&text[a..b]);
-                }
-                Some('0') => { chars.next(); rep.push_str(&text[a..b]); }
+            match chars.next() {
+                Some('&') => rep.push('&'),
+                Some('\\') => rep.push('\\'),
+                Some('0') => rep.push_str(&text[a..b]),
                 Some(d) if d.is_ascii_digit() => {
-                    chars.next();
                     let idx = d.to_digit(10).unwrap() as usize;
                     if let Some(Some((ga, gb))) = ranges.get(idx).copied() {
                         rep.push_str(&text[ga..gb]);
                     }
                 }
-                Some(other) => { chars.next(); rep.push(other); }
+                Some('n') if gensub_mode => rep.push('\n'),
+                Some('t') if gensub_mode => rep.push('\t'),
+                Some(other) => {
+                    rep.push('\\');
+                    rep.push(other);
+                }
                 None => rep.push('\\'),
             }
         } else {
@@ -2729,7 +2737,7 @@ fn substitute_all(re: &Regex, text: &str, repl: &str, global: bool) -> (String, 
         let ranges = char_ranges_to_bytes(text, &caps);
         let Some(Some((a, b))) = ranges.first().copied() else { break };
         out.push_str(&text[from..a]);
-        out.push_str(&apply_repl(repl, text, a, b, &ranges));
+        out.push_str(&apply_repl(repl, text, a, b, &ranges, false));
         count += 1;
         from = b;
         if !global || b == a {
@@ -2764,7 +2772,7 @@ fn gensub_all(re: &Regex, text: &str, repl: &str, how: &str) -> (String, usize) 
         match_idx += 1;
         let do_rep = if global { true } else { Some(match_idx) == nth };
         if do_rep {
-            out.push_str(&apply_repl(repl, text, a, b, &ranges));
+            out.push_str(&apply_repl(repl, text, a, b, &ranges, true));
             count += 1;
         } else {
             out.push_str(&text[a..b]);
