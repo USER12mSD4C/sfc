@@ -29,7 +29,10 @@ pub enum ParamOp {
     IndirectOp(Box<ParamOp>),
     /// An invalid braced parameter expansion; carries the original expression.
     BadSubstitution(String),
+    /// `${!name[@]}`: array keys as separate words.
     Indices,
+    /// `${!name[*]}`: array keys joined with the first IFS character.
+    IndicesStar,
     PrefixNames(char),
     Transform(char),
 }
@@ -232,6 +235,7 @@ fn param_op_source(op: &ParamOp) -> String {
         ParamOp::LowerFirstPat(p) => format!(",{}", word_parts_source(p)),
         ParamOp::LowerAllPat(p) => format!(",,{}", word_parts_source(p)),
         ParamOp::Indices => "[@]".to_string(),
+        ParamOp::IndicesStar => "[*]".to_string(),
         ParamOp::PrefixNames(c) => c.to_string(),
         ParamOp::Transform(c) => format!("@{}", c),
         ParamOp::Indirect => "!".to_string(),
@@ -248,7 +252,10 @@ fn param_source(name: &str, op: &Option<ParamOp>) -> String {
         return format!("${}", name);
     }
     let prefix = match op {
-        Some(ParamOp::Indirect) | Some(ParamOp::IndirectOp(_)) => "!",
+        Some(ParamOp::Indirect)
+        | Some(ParamOp::IndirectOp(_))
+        | Some(ParamOp::Indices)
+        | Some(ParamOp::IndicesStar) => "!",
         _ => "",
     };
     let mut out = format!("${{{}{}", prefix, name);

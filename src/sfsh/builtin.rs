@@ -10,6 +10,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 fn traps() -> &'static Mutex<HashMap<String, String>> {
     static TRAPS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
@@ -4151,73 +4152,178 @@ pub(crate) fn printf_interpret_escapes(s: &str) -> String {
     out
 }
 
-/// Interpret the ANSI-C escapes used by `${parameter@P}`, in the same way as
-/// `$'...'` strings.
+fn prompt_effective_uid() -> Option<String> {
+    fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("Uid:"))
+                .and_then(|l| l.split_whitespace().nth(2))
+                .map(|v| v.to_string())
+        })
+}
+
+fn prompt_user() -> String {
+    let uid = prompt_effective_uid();
+    if let Some(ref uid) = uid {
+        if let Ok(passwd) = fs::read_to_string("/etc/passwd") {
+            for line in passwd.lines() {
+                let fields: Vec<&str> = line.split(':').collect();
+                if fields.len() > 2 && fields[2] == uid {
+                    return fields[0].to_string();
+                }
+            }
+        }
+    }
+    env::var("USER")
+        .or_else(|_| env::var("LOGNAME"))
+        .unwrap_or_else(|_| uid.unwrap_or_default())
+}
+
+fn prompt_hostname(full: bool) -> String {
+    let host = fs::read_to_string("/etc/hostname")
+        .map(|s| s.trim().to_string())
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| env::var("HOSTNAME").ok())
+        .unwrap_or_else(|| "localhost".to_string());
+    if full {
+        host
+    } else {
+        host.split('.').next().unwrap_or(&host).to_string()
+    }
+}
+
+fn prompt_pwd(basename_only: bool) -> String {
+    let path = env::current_dir()
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned())
+        .or_else(|| env::var("PWD").ok())
+        .unwrap_or_default();
+    if basename_only {
+        return Path::new(&path)
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or(path);
+    }
+    let home = env::var("HOME").unwrap_or_default();
+    let home = home.trim_end_matches('/');
+    if !home.is_empty() {
+        if path == home {
+            return "~".to_string();
+        }
+        if let Some(rest) = path.strip_prefix(home) {
+            if rest.starts_with('/') {
+                return format!("~{rest}");
+            }
+        }
+    }
+    path
+}
+
+fn prompt_shell_name() -> String {
+    env::args()
+        .next()
+        .and_then(|p| {
+            Path::new(&p)
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+        })
+        .unwrap_or_else(|| "sfsh".to_string())
+}
+
+fn prompt_version(full: bool) -> String {
+    let version = env::var("BASH_VERSION").unwrap_or_else(|_| "5.3.15".to_string());
+    if full {
+        version
+    } else {
+        version.split('.').take(2).collect::<Vec<_>>().join(".")
+    }
+}
+
+fn prompt_strftime(fmt: &str) -> String {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    unsafe {
+        libc::localtime_r(&now, &mut tm);
+    }
+    let Ok(cformat) = std::ffi::CString::new(fmt) else {
+        return String::new();
+    };
+    let mut buf = [0i8; 512];
+    let n = unsafe {
+        libc::strftime(
+            buf.as_mut_ptr(),
+            buf.len(),
+            cformat.as_ptr(),
+            &tm as *const libc::tm,
+        )
+    };
+    if n == 0 {
+        String::new()
+    } else {
+        String::from_utf8_lossy(
+            &buf[..n]
+                .iter()
+                .map(|b| *b as u8)
+                .collect::<Vec<_>>(),
+        )
+        .into_owned()
+    }
+}
+
+/// Interpret the prompt escapes used by `${parameter@P}`.
 pub(crate) fn prompt_interpret_escapes(s: &str) -> String {
     let mut out = String::new();
     let mut chars = s.chars().peekable();
+    let user = prompt_user();
     while let Some(c) = chars.next() {
         if c != '\\' {
             out.push(c);
             continue;
         }
         match chars.next() {
+            Some('[') | Some(']') => {}
             Some('a') => out.push('\x07'),
-            Some('b') => out.push('\x08'),
             Some('e') | Some('E') => out.push('\x1b'),
-            Some('f') => out.push('\x0c'),
             Some('n') => out.push('\n'),
             Some('r') => out.push('\r'),
-            Some('t') => out.push('\t'),
-            Some('v') => out.push('\x0b'),
-            Some(x @ ('\\' | '\'' | '"')) => out.push(x),
-            Some('\n') => {}
-            Some(d @ '0'..='7') => {
-                let mut digits = String::from(d);
-                while digits.len() < 3 {
-                    match chars.peek() {
-                        Some(next) if ('0'..='7').contains(next) => {
-                            digits.push(*next);
-                            chars.next();
-                        }
-                        _ => break,
-                    }
-                }
-                if let Ok(byte) = u8::from_str_radix(&digits, 8) {
-                    out.push(byte as char);
-                }
+            Some('\\') => out.push('\\'),
+            Some('u') => out.push_str(&user),
+            Some('h') => out.push_str(&prompt_hostname(false)),
+            Some('H') => out.push_str(&prompt_hostname(true)),
+            Some('w') => out.push_str(&prompt_pwd(false)),
+            Some('W') => out.push_str(&prompt_pwd(true)),
+            Some('s') => out.push_str(&prompt_shell_name()),
+            Some('v') => out.push_str(&prompt_version(false)),
+            Some('V') => out.push_str(&prompt_version(true)),
+            Some('!') | Some('#') => {
+                out.push_str(&env::var("HISTCMD").unwrap_or_else(|_| "1".to_string()))
             }
-            Some('x') => {
-                let mut digits = String::new();
-                while digits.len() < 2 {
-                    match chars.peek().and_then(|d| d.to_digit(16)) {
-                        Some(d) => {
-                            digits.push(char::from_digit(d, 16).unwrap());
-                            chars.next();
+            Some('$') => out.push_str(if user == "root" { "#" } else { "$" }),
+            Some('j') => out.push('0'),
+            Some('l') => out.push_str("tty"),
+            Some('d') => out.push_str(&prompt_strftime("%a %b %e")),
+            Some('t') => out.push_str(&prompt_strftime("%H:%M:%S")),
+            Some('T') => out.push_str(&prompt_strftime("%I:%M:%S %p")),
+            Some('@') => out.push_str(&prompt_strftime("%I:%M %p")),
+            Some('D') => {
+                if chars.peek() == Some(&'{') {
+                    chars.next();
+                    let mut fmt = String::new();
+                    while let Some(&ch) = chars.peek() {
+                        chars.next();
+                        if ch == '}' {
+                            break;
                         }
-                        None => break,
+                        fmt.push(ch);
                     }
-                }
-                if let Ok(byte) = u8::from_str_radix(&digits, 16) {
-                    out.push(byte as char);
-                }
-            }
-            Some(u @ ('u' | 'U')) => {
-                let count = if u == 'u' { 4 } else { 8 };
-                let mut digits = String::new();
-                for _ in 0..count {
-                    match chars.peek().and_then(|d| d.to_digit(16)) {
-                        Some(d) => {
-                            digits.push(char::from_digit(d, 16).unwrap());
-                            chars.next();
-                        }
-                        None => break,
-                    }
-                }
-                if let Ok(value) = u32::from_str_radix(&digits, 16) {
-                    if let Some(ch) = char::from_u32(value) {
-                        out.push(ch);
-                    }
+                    out.push_str(&prompt_strftime(&fmt));
+                } else {
+                    out.push_str("\\D");
                 }
             }
             Some(other) => {

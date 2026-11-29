@@ -1157,10 +1157,11 @@ fn parse_param_expansion(inner: &str) -> (String, Option<ParamOp>) {
     }
 
     if let Some(rest) = inner.strip_prefix('!') {
-        for suffix in ["[@]", "[*]"] {
-            if let Some(base) = rest.strip_suffix(suffix) {
-                return (base.to_string(), Some(ParamOp::Indices));
-            }
+        if let Some(base) = rest.strip_suffix("[@]") {
+            return (base.to_string(), Some(ParamOp::Indices));
+        }
+        if let Some(base) = rest.strip_suffix("[*]") {
+            return (base.to_string(), Some(ParamOp::IndicesStar));
         }
         if let Some(prefix) = rest.strip_suffix('*') {
             return (prefix.to_string(), Some(ParamOp::PrefixNames('*')));

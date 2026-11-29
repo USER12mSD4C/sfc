@@ -278,6 +278,15 @@ fn prefix_names(prefix: &str, vars: &ShellVars) -> String {
     names.join(" ")
 }
 
+fn ifs_separator(vars: &ShellVars) -> String {
+    vars.get("IFS")
+        .unwrap_or_else(|| " \t\n".to_string())
+        .chars()
+        .next()
+        .unwrap_or(' ')
+        .to_string()
+}
+
 fn array_indices(base: &str, vars: &ShellVars) -> Vec<String> {
     if let Some(len) = vars.special_array_len(base) {
         return (0..len).map(|i| i.to_string()).collect();
@@ -397,23 +406,40 @@ pub fn expand_word(
     let ifs = vars.get("IFS").unwrap_or_else(|| " \t\n".to_string());
 
     if w.0.len() == 1 {
-        if let WordPart::Param(name, None) = &w.0[0] {
-            if let Some((base, index)) = parse_array_subscript(name) {
-                if index == "@" {
-                    let arr = vars.array_values(base);
-                    let noglob = vars.opts.get(&'f').copied().unwrap_or(false);
+        if let WordPart::Param(name, op) = &w.0[0] {
+            let indices = match op {
+                Some(ParamOp::Indices) | Some(ParamOp::IndicesStar) => Some(array_indices(name, vars)),
+                _ => None,
+            };
+            if let Some(arr) = indices {
+                let noglob = vars.opts.get(&'f').copied().unwrap_or(false);
+                if noglob {
+                    return arr;
+                }
+                let mut result = Vec::new();
+                for item in arr {
+                    result.extend(glob_word(&item, vars));
+                }
+                return result;
+            }
+            if op.is_none() {
+                if let Some((base, index)) = parse_array_subscript(name) {
+                    if index == "@" {
+                        let arr = vars.array_values(base);
+                        let noglob = vars.opts.get(&'f').copied().unwrap_or(false);
 
-                    if noglob {
-                        return arr;
+                        if noglob {
+                            return arr;
+                        }
+
+                        let mut result = Vec::new();
+
+                        for item in arr {
+                            result.extend(glob_word(&item, vars));
+                        }
+
+                        return result;
                     }
-
-                    let mut result = Vec::new();
-
-                    for item in arr {
-                        result.extend(glob_word(&item, vars));
-                    }
-
-                    return result;
                 }
             }
         }
@@ -804,6 +830,18 @@ fn expand_dquote_fields(
     aliases: &HashMap<String, String>,
     funcs: &HashMap<String, Command>,
 ) -> Vec<String> {
+    if parts.len() == 1 {
+        if let WordPart::Param(name, Some(op)) = &parts[0] {
+            match op {
+                ParamOp::Indices => return array_indices(name, vars),
+                ParamOp::IndicesStar => {
+                    return vec![array_indices(name, vars).join(&ifs_separator(vars))];
+                }
+                _ => {}
+            }
+        }
+    }
+
     if parts.len() == 1 {
         if let WordPart::Param(name, None) = &parts[0] {
             if let Some((base, index)) = parse_array_subscript(name) {
@@ -1360,22 +1398,26 @@ pub fn expand_part_text(
 
 static INDIRECT_TEMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
-/// Apply an operator to the value reached through `${!name<op>}`. The existing
-/// operator logic works on a variable name, so the resolved indirect value is
-/// staged in a temporary variable and restored afterwards.
-fn expand_indirect_op(
-    name: &str,
+fn valid_indirect_parameter_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Apply an operator to a resolved indirect target. The existing operator logic
+/// works on a variable name, so the resolved value is staged in a temporary
+/// variable and restored afterwards.
+fn apply_indirect_op(
+    base_value: String,
+    nameref_target: Option<String>,
+    resolved: String,
     inner: &ParamOp,
     vars: &mut ShellVars,
     aliases: &HashMap<String, String>,
     funcs: &HashMap<String, Command>,
     out: &mut String,
 ) {
-    let base_value = vars.get(name).unwrap_or_default();
-    let nameref_target = nameref_target_name(name, vars);
-    let resolved = nameref_target
-        .clone()
-        .unwrap_or_else(|| indirect_value(&base_value, vars));
     if let ParamOp::Transform('A') = inner {
         let target = nameref_target.unwrap_or(base_value);
         out.push_str(&transform_parameter(&resolved, 'A', &target, vars));
@@ -1410,6 +1452,66 @@ fn expand_indirect_op(
     }
 }
 
+/// Apply an operator to the value reached through `${!name<op>}`.
+fn expand_indirect_op(
+    name: &str,
+    inner: &ParamOp,
+    vars: &mut ShellVars,
+    aliases: &HashMap<String, String>,
+    funcs: &HashMap<String, Command>,
+    out: &mut String,
+) {
+    // With an operator present, `${!a[@]...}` treats the array values (not the
+    // keys) as the indirect parameter name. Joining multiple values usually
+    // produces an invalid name, which bash reports as a fatal expansion error.
+    if let Some((base, index)) = parse_array_subscript(name) {
+        if index == "@" || index == "*" {
+            let values = vars.array_values(base);
+            let sep = if index == "*" {
+                ifs_separator(vars)
+            } else {
+                " ".to_string()
+            };
+            let target = values.join(&sep);
+            if !values.is_empty() && !valid_indirect_parameter_name(&target) {
+                let line = vars.get("LINENO").unwrap_or_else(|| "1".to_string());
+                eprintln!("sfsh: line {line}: {target}: invalid variable name");
+                vars.bad_subst_error = true;
+                return;
+            }
+            let nameref_target = nameref_target_name(base, vars);
+            let resolved = indirect_value(&target, vars);
+            apply_indirect_op(
+                target,
+                nameref_target,
+                resolved,
+                inner,
+                vars,
+                aliases,
+                funcs,
+                out,
+            );
+            return;
+        }
+    }
+
+    let base_value = vars.get(name).unwrap_or_default();
+    let nameref_target = nameref_target_name(name, vars);
+    let resolved = nameref_target
+        .clone()
+        .unwrap_or_else(|| indirect_value(&base_value, vars));
+    apply_indirect_op(
+        base_value,
+        nameref_target,
+        resolved,
+        inner,
+        vars,
+        aliases,
+        funcs,
+        out,
+    );
+}
+
 fn expand_part(
     p: &WordPart,
     vars: &mut ShellVars,
@@ -1442,9 +1544,14 @@ fn expand_part(
                 expand_indirect_op(name, inner, vars, aliases, funcs, out);
                 return;
             }
-            if matches!(op, Some(ParamOp::Indices)) {
-                let base = name.split('[').next().unwrap_or(name);
-                out.push_str(&array_indices(base, vars).join(" "));
+            if matches!(op, Some(ParamOp::Indices | ParamOp::IndicesStar)) {
+                let keys = array_indices(name, vars);
+                let sep = if matches!(op, Some(ParamOp::IndicesStar)) {
+                    ifs_separator(vars)
+                } else {
+                    " ".to_string()
+                };
+                out.push_str(&keys.join(&sep));
                 return;
             }
             if let Some((base, index)) = parse_array_subscript(name) {
@@ -1722,8 +1829,10 @@ fn expand_part(
                             val = prefix_names(name, vars);
                         }
                         ParamOp::Indices => {
-                            let base = name.split('[').next().unwrap_or(name);
-                            val = array_indices(base, vars).join(" ");
+                            val = array_indices(name, vars).join(" ");
+                        }
+                        ParamOp::IndicesStar => {
+                            val = array_indices(name, vars).join(&ifs_separator(vars));
                         }
                         ParamOp::Transform(kind) => {
                             val = transform_parameter(&val, *kind, name, vars);
@@ -2015,15 +2124,10 @@ fn expand_part(
                         val = prefix_names(name, vars);
                     }
                     ParamOp::Indices => {
-                        let base = name.split('[').next().unwrap_or(name);
-                        let keys: Vec<String> = if let Some(map) = vars.get_assoc(base) {
-                            let mut keys: Vec<String> = map.keys().cloned().collect();
-                            keys.sort();
-                            keys
-                        } else {
-                            (0..vars.get_array_len(base)).map(|i| i.to_string()).collect()
-                        };
-                        val = keys.join(" ");
+                        val = array_indices(name, vars).join(" ");
+                    }
+                    ParamOp::IndicesStar => {
+                        val = array_indices(name, vars).join(&ifs_separator(vars));
                     }
                     ParamOp::Transform(kind) => {
                         val = transform_parameter(&val, *kind, name, vars);
