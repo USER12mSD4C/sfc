@@ -70,6 +70,19 @@ impl ShellVars {
         for (k, v) in env::vars() {
             exported.insert(k, v);
         }
+        // A child process started with an explicit working directory can
+        // inherit a stale $PWD. Shells initialize PWD to the real directory
+        // unless the inherited value still names it.
+        if let Ok(current) = env::current_dir() {
+            let inherited_ok = env::var("PWD").ok().is_some_and(|pwd| {
+                std::path::Path::new(&pwd).is_absolute()
+                    && std::fs::canonicalize(&pwd).ok()
+                        == std::fs::canonicalize(&current).ok()
+            });
+            if !inherited_ok {
+                exported.insert("PWD".to_string(), current.to_string_lossy().into_owned());
+            }
+        }
 
         let mut opts = HashMap::new();
         opts.insert('e', false);
