@@ -11,6 +11,21 @@ struct Options {
     files: Vec<PathBuf>,
 }
 
+fn parse_width(val: &str) -> Result<usize, String> {
+    match val.parse::<usize>() {
+        Ok(0) => Err(format!("invalid number of columns: '{}': Numerical result out of range", val)),
+        Ok(n) => Ok(n),
+        Err(_) => {
+            let digits = val.strip_prefix('+').unwrap_or(val);
+            if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                Err(format!("invalid number of columns: '{}': Numerical result out of range", val))
+            } else {
+                Err(format!("invalid number of columns: '{}'", val))
+            }
+        }
+    }
+}
+
 fn parse_args() -> Result<Options, String> {
     let mut width: usize = 80;
     let mut break_spaces = false;
@@ -25,12 +40,12 @@ fn parse_args() -> Result<Options, String> {
             break;
         } else if arg == "-w" || arg == "--width" {
             let val = args.next().ok_or("option requires an argument -- 'w'")?;
-            width = val.to_string_lossy().parse().map_err(|_| "invalid number of columns")?;
+            width = parse_width(&val.to_string_lossy())?;
         } else if let Some(rest) = arg.strip_prefix("-w") {
             if rest.is_empty() { return Err("option requires an argument -- 'w'".to_string()); }
-            width = rest.parse().map_err(|_| "invalid number of columns")?;
+            width = parse_width(rest)?;
         } else if let Some(val) = arg.strip_prefix("--width=") {
-            width = val.parse().map_err(|_| "invalid number of columns")?;
+            width = parse_width(val)?;
         } else if arg == "-s" || arg == "--spaces" {
             break_spaces = true;
         } else if arg == "-b" || arg == "--bytes" {
@@ -52,7 +67,15 @@ fn parse_args() -> Result<Options, String> {
                     'w' => {
                         let rest: String = chars.collect();
                         let val = if rest.is_empty() { args.next().ok_or("option requires an argument -- 'w'")?.to_string_lossy().to_string() } else { rest };
-                        width = val.parse().map_err(|_| "invalid number of columns")?;
+                        width = parse_width(&val)?;
+                        break;
+                    }
+                    // GNU accepts the obsolete bare-number width syntax in
+                    // short-option clusters too: -N, -bN, -sN, -bsN, ...
+                    // Everything from the first digit on is the width value.
+                    '0'..='9' => {
+                        let val: String = std::iter::once(c).chain(chars).collect();
+                        width = parse_width(&val)?;
                         break;
                     }
                     _ => return Err(format!("invalid option -- '{}'", c)),
@@ -61,9 +84,6 @@ fn parse_args() -> Result<Options, String> {
         } else {
             files.push(PathBuf::from(arg_os));
         }
-    }
-    if width == 0 {
-        return Err("invalid number of columns: '0': Numerical result out of range".to_string());
     }
     Ok(Options { width, break_spaces, bytes_mode, files })
 }
