@@ -49,6 +49,10 @@ pub enum Token {
 }
 
 pub fn lex(input: &str) -> Vec<Token> {
+    lex_with_extglob(input, true)
+}
+
+pub fn lex_with_extglob(input: &str, extglob: bool) -> Vec<Token> {
     let mut t = Vec::new();
     let mut cs = Scanner::new(input);
     let mut pending_heredocs: Vec<(bool, String)> = Vec::new();
@@ -100,7 +104,7 @@ pub fn lex(input: &str) -> Vec<Token> {
             continue;
         }
         if starts_with_procsub(&mut cs) {
-            let w = read_word(&mut cs);
+            let w = read_word(&mut cs, extglob);
             if !w.is_empty() {
                 if let Some(strip) = expect_heredoc.take() {
                     let (delim, _quoted) = parse_heredoc_delim(&w);
@@ -132,7 +136,7 @@ pub fn lex(input: &str) -> Vec<Token> {
             continue;
         }
 
-        let w = read_word(&mut cs);
+        let w = read_word(&mut cs, extglob);
 
         if !w.is_empty() {
             if let Some(strip) = expect_heredoc.take() {
@@ -225,7 +229,7 @@ fn read_extglob(cs: &mut Scanner<'_>) -> String {
     out
 }
 
-fn read_word(cs: &mut Scanner<'_>) -> String {
+fn read_word(cs: &mut Scanner<'_>, extglob: bool) -> String {
     let mut s = String::new();
 
     while let Some(c) = cs.peek() {
@@ -246,7 +250,8 @@ fn read_word(cs: &mut Scanner<'_>) -> String {
                 continue;
             }
         }
-        if matches!(c, '@' | '!' | '+' | '?' | '*')
+        if extglob
+            && matches!(c, '@' | '!' | '+' | '?' | '*')
             && cs.as_str().as_bytes().get(1) == Some(&b'(')
         {
             s.push_str(&read_extglob(cs));
