@@ -2280,18 +2280,18 @@ fn expand_part_impl(
                             val = remove_suffix(&val, pat, true);
                         }
                         ParamOp::Replace(pat, rep, all) => {
-                            let pat = expand_param_word_ctx(pat, vars, aliases, funcs, quoted);
-                            let rep = expand_param_word_ctx(rep, vars, aliases, funcs, quoted);
+                            let pat = expand_param_word_quoted(pat, vars, aliases, funcs);
+                            let rep = expand_param_word_quoted(rep, vars, aliases, funcs);
                             val = replace_pattern(&val, &pat, &rep, *all, false, false);
                         }
                         ParamOp::ReplacePrefix(pat, rep) => {
-                            let pat = expand_param_word_ctx(pat, vars, aliases, funcs, quoted);
-                            let rep = expand_param_word_ctx(rep, vars, aliases, funcs, quoted);
+                            let pat = expand_param_word_quoted(pat, vars, aliases, funcs);
+                            let rep = expand_param_word_quoted(rep, vars, aliases, funcs);
                             val = replace_pattern(&val, &pat, &rep, false, true, false);
                         }
                         ParamOp::ReplaceSuffix(pat, rep) => {
-                            let pat = expand_param_word_ctx(pat, vars, aliases, funcs, quoted);
-                            let rep = expand_param_word_ctx(rep, vars, aliases, funcs, quoted);
+                            let pat = expand_param_word_quoted(pat, vars, aliases, funcs);
+                            let rep = expand_param_word_quoted(rep, vars, aliases, funcs);
                             val = replace_pattern(&val, &pat, &rep, false, false, true);
                         }
                         ParamOp::UpperFirst => {
@@ -2519,18 +2519,18 @@ fn expand_part_impl(
                         val = remove_suffix(&v, pat, true);
                     }
                     ParamOp::Replace(pat, rep, all) => {
-                        let pat = expand_param_word_ctx(pat, vars, aliases, funcs, quoted);
-                        let rep = expand_param_word_ctx(rep, vars, aliases, funcs, quoted);
+                        let pat = expand_param_word_quoted(pat, vars, aliases, funcs);
+                        let rep = expand_param_word_quoted(rep, vars, aliases, funcs);
                         val = replace_pattern(&val, &pat, &rep, *all, false, false);
                     }
                     ParamOp::ReplacePrefix(pat, rep) => {
-                        let pat = expand_param_word_ctx(pat, vars, aliases, funcs, quoted);
-                        let rep = expand_param_word_ctx(rep, vars, aliases, funcs, quoted);
+                        let pat = expand_param_word_quoted(pat, vars, aliases, funcs);
+                        let rep = expand_param_word_quoted(rep, vars, aliases, funcs);
                         val = replace_pattern(&val, &pat, &rep, false, true, false);
                     }
                     ParamOp::ReplaceSuffix(pat, rep) => {
-                        let pat = expand_param_word_ctx(pat, vars, aliases, funcs, quoted);
-                        let rep = expand_param_word_ctx(rep, vars, aliases, funcs, quoted);
+                        let pat = expand_param_word_quoted(pat, vars, aliases, funcs);
+                        let rep = expand_param_word_quoted(rep, vars, aliases, funcs);
                         val = replace_pattern(&val, &pat, &rep, false, false, true);
                     }
                     ParamOp::UpperFirst => {
