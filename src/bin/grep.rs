@@ -510,7 +510,7 @@ fn collect_files(opts: &Options) -> Vec<PathBuf> {
             } else {
                 let ft = entry.file_type();
                 // GNU grep -r skips symlinks discovered during traversal.
-                if ft.map(|t| t.is_symlink()).unwrap_or(false) {
+                if ft.as_ref().map(|t| t.is_symlink()).unwrap_or(false) {
                     continue;
                 }
                 ft.map(|t| t.is_dir()).unwrap_or(false)
