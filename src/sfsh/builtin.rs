@@ -1248,6 +1248,21 @@ fn builtin_read(args: &[String], vars: &mut ShellVars) -> i32 {
     status
 }
 
+/// Follow nameref chains the same way array expansion does, so assignments
+/// made by `mapfile` land in the referenced array.
+fn resolve_mapfile_target(vars: &ShellVars, name: &str) -> String {
+    let mut current = name.to_string();
+    let mut seen: Vec<String> = Vec::new();
+    while let Some(next) = vars.namerefs.get(&current).cloned() {
+        if seen.contains(&next) {
+            break;
+        }
+        seen.push(next.clone());
+        current = next;
+    }
+    current
+}
+
 fn builtin_mapfile(
     args: &[String],
     vars: &mut ShellVars,
@@ -1256,14 +1271,16 @@ fn builtin_mapfile(
     jobs: &mut JobTable,
     shell_pgid: i32,
 ) -> i32 {
+    let prog = args.first().map(String::as_str).unwrap_or("mapfile");
     let mut strip_trailing_delim = false;
     let mut delim = b'\n';
     let mut max: Option<usize> = None;
     let mut origin = 0usize;
     let mut skip = 0usize;
     let mut name = "MAPFILE".to_string();
+    // Bash only invokes the callback when an explicit quantum was given.
+    let mut quantum = 0usize;
     let mut callback: Option<String> = None;
-    let mut quantum = 1usize;
     let mut input_fd: i32 = 0;
     let mut i = 1usize;
 
@@ -1294,18 +1311,56 @@ fn builtin_mapfile(
                                 // Bash uses NUL as the delimiter for `-d ''`.
                                 delim = value.as_bytes().first().copied().unwrap_or(0);
                             }
-                            'n' => max = value.parse().ok(),
-                            'O' => origin = value.parse().unwrap_or(0),
-                            's' => skip = value.parse().unwrap_or(0),
+                            'n' => match value.parse::<usize>() {
+                                Ok(0) => max = None, // `-n 0` means unlimited.
+                                Ok(n) => max = Some(n),
+                                Err(_) => {
+                                    eprintln!("{}: {}: invalid line count", prog, value);
+                                    return 1;
+                                }
+                            },
+                            'O' => match value.parse::<usize>() {
+                                Ok(v) => origin = v,
+                                Err(_) => {
+                                    eprintln!("{}: {}: invalid array origin", prog, value);
+                                    return 1;
+                                }
+                            },
+                            's' => match value.parse::<usize>() {
+                                Ok(v) => skip = v,
+                                Err(_) => {
+                                    eprintln!("{}: {}: invalid line count", prog, value);
+                                    return 1;
+                                }
+                            },
                             'C' => callback = Some(value),
-                            'c' => quantum = value.parse().unwrap_or(1).max(1),
-                            'u' => input_fd = value.parse().unwrap_or(0),
+                            'c' => match value.parse::<usize>() {
+                                Ok(v) if v > 0 => quantum = v,
+                                _ => {
+                                    eprintln!("{}: {}: invalid callback quantum", prog, value);
+                                    return 1;
+                                }
+                            },
+                            'u' => match value.parse::<i32>() {
+                                Ok(v) if v >= 0 => input_fd = v,
+                                _ => {
+                                    eprintln!(
+                                        "{}: {}: invalid file descriptor specification",
+                                        prog, value
+                                    );
+                                    return 1;
+                                }
+                            },
                             _ => {}
                         }
                         break;
                     }
                     _ => {
-                        eprintln!("mapfile: invalid option: -{}", c);
+                        eprintln!("{}: -{}: invalid option", prog, c);
+                        eprintln!(
+                            "{}: usage: {} [-d delim] [-n count] [-O origin] [-s count] [-t] [-u fd] [-C callback] [-c quantum] [array]",
+                            prog, prog
+                        );
                         return 2;
                     }
                 }
@@ -1317,12 +1372,26 @@ fn builtin_mapfile(
         break;
     }
 
+    // Each call replaces the array from `origin` onward; elements before it
+    // survive. With the default origin the whole array is cleared, even when
+    // the input is empty.
+    let target = resolve_mapfile_target(vars, &name);
+    match vars.arrays.get_mut(&target) {
+        Some(arr) => arr.truncate(origin),
+        None => {
+            vars.arrays.insert(target.clone(), Vec::new());
+        }
+    }
+
     let mut lines = Vec::new();
     // Duplicate the descriptor so closing the reader leaves the shell's fd open
     // (bash's `mapfile -u` does not consume the descriptor).
     let dup_fd = unsafe { libc::dup(input_fd) };
     if dup_fd < 0 {
-        eprintln!("mapfile: {}: invalid file descriptor", input_fd);
+        eprintln!(
+            "{}: {}: invalid file descriptor: Bad file descriptor",
+            prog, input_fd
+        );
         return 1;
     }
     let mut reader = std::io::BufReader::new(unsafe {
@@ -1359,11 +1428,10 @@ fn builtin_mapfile(
     drop(reader);
 
     for (offset, line) in lines.into_iter().enumerate() {
-        vars.set_array_elem(&name, origin + offset, &line);
         if let Some(ref cb) = callback {
-            // Bash invokes the callback after every `quantum` lines, with the
-            // index and text of the last line read in that group.
-            if (offset + 1) % quantum == 0 {
+            // Bash calls back with the index and text of the current line
+            // before that line is appended to the array.
+            if quantum > 0 && (offset + 1) % quantum == 0 {
                 if let Some(func) = funcs.get(cb).cloned() {
                     let old_pos = vars.positional.clone();
                     vars.push_local();
@@ -1383,12 +1451,7 @@ fn builtin_mapfile(
                 }
             }
         }
-    }
-    if name != "MAPFILE" {
-        if vars.get_array(&name).is_some() {
-            let values = vars.array_values(&name);
-            vars.set_array("MAPFILE", values);
-        }
+        vars.set_array_elem(&target, origin + offset, &line);
     }
     0
 }
