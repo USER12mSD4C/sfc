@@ -95,6 +95,8 @@ pub struct ShellVars {
     pub glob_error: bool,
     /// Set when an arithmetic expression has invalid syntax.
     pub arith_error: bool,
+    /// Set when an invalid braced parameter expansion is encountered.
+    pub bad_subst_error: bool,
     pub last_bg_pid: u32,
     pub shell_pid: u32,
     pub opts: HashMap<char, bool>,
@@ -180,6 +182,7 @@ impl ShellVars {
             nounset_error: false,
             glob_error: false,
             arith_error: false,
+            bad_subst_error: false,
             last_bg_pid: 0,
             shell_pid: std::process::id(),
             opts,

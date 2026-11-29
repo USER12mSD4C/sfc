@@ -494,6 +494,11 @@ pub fn execute_script(
         run_exit_trap_once(vars, aliases, funcs, jobs, shell_pgid);
         shell_exit(127);
     }
+    if vars.bad_subst_error {
+        vars.bad_subst_error = false;
+        run_exit_trap_once(vars, aliases, funcs, jobs, shell_pgid);
+        shell_exit(1);
+    }
     if vars.glob_error {
         vars.glob_error = false;
         run_exit_trap_once(vars, aliases, funcs, jobs, shell_pgid);
@@ -1439,6 +1444,10 @@ fn execute_simple_inner(
     }
     if vars.nounset_error {
         return ExecResult::Exit(127);
+    }
+    if vars.bad_subst_error {
+        vars.bad_subst_error = false;
+        return ExecResult::Exit(1);
     }
     if vars.glob_error {
         return ExecResult::Value(1);

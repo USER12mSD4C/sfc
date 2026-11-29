@@ -1128,6 +1128,10 @@ fn read_braced_param(cs: &mut Scanner<'_>) -> String {
 
 fn parse_param_expansion(inner: &str) -> (String, Option<ParamOp>) {
     if let Some(name) = inner.strip_prefix('#') {
+        if name.starts_with('!') {
+            let expr = format!("${{{}}}", inner);
+            return (name.to_string(), Some(ParamOp::BadSubstitution(expr)));
+        }
         return (name.to_string(), Some(ParamOp::Len));
     }
 
@@ -1143,7 +1147,11 @@ fn parse_param_expansion(inner: &str) -> (String, Option<ParamOp>) {
         if let Some(prefix) = rest.strip_suffix('@') {
             return (prefix.to_string(), Some(ParamOp::PrefixNames('@')));
         }
-        return (rest.to_string(), Some(ParamOp::Indirect));
+        let (name, op) = parse_param_expansion(rest);
+        return match op {
+            None => (name, Some(ParamOp::Indirect)),
+            Some(op) => (name, Some(ParamOp::IndirectOp(Box::new(op)))),
+        };
     }
 
     let chars: Vec<char> = inner.chars().collect();

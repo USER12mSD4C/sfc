@@ -2,6 +2,7 @@ use crate::sfsh::ast::*;
 use crate::sfsh::exec::execute_script_capture;
 use crate::sfsh::vars::ShellVars;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Bash counts bytes for `${#var}` in the C/POSIX locale and characters in a
 /// UTF-8 locale.
@@ -1249,6 +1250,58 @@ pub fn expand_part_text(
     out
 }
 
+static INDIRECT_TEMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+/// Apply an operator to the value reached through `${!name<op>}`. The existing
+/// operator logic works on a variable name, so the resolved indirect value is
+/// staged in a temporary variable and restored afterwards.
+fn expand_indirect_op(
+    name: &str,
+    inner: &ParamOp,
+    vars: &mut ShellVars,
+    aliases: &HashMap<String, String>,
+    funcs: &HashMap<String, Command>,
+    out: &mut String,
+) {
+    let base_value = vars.get(name).unwrap_or_default();
+    let nameref_target = nameref_target_name(name, vars);
+    let resolved = nameref_target
+        .clone()
+        .unwrap_or_else(|| indirect_value(&base_value, vars));
+    if let ParamOp::Transform('A') = inner {
+        let target = nameref_target.unwrap_or(base_value);
+        out.push_str(&transform_parameter(&resolved, 'A', &target, vars));
+        return;
+    }
+    let temp = format!(
+        "__SFSH_INDIRECT_{}_{}",
+        std::process::id(),
+        INDIRECT_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+    );
+    let previous = vars.get(&temp);
+    let was_exported = vars.exported.contains_key(&temp);
+    vars.set_force(&temp, &resolved, false);
+
+    out.push_str(&expand_part_text(
+        &WordPart::Param(temp.clone(), Some(inner.clone())),
+        vars,
+        aliases,
+        funcs,
+    ));
+
+    if matches!(inner, ParamOp::Assign(..)) {
+        let assigned = vars.get(&temp).unwrap_or_default();
+        let target = nameref_target.unwrap_or(base_value);
+        if !target.is_empty() {
+            vars.set(&target, &assigned, false);
+        }
+    }
+    match previous {
+        Some(value) => vars.set_force(&temp, &value, was_exported),
+        None => vars.unset(&temp),
+    }
+}
+
 fn expand_part(
     p: &WordPart,
     vars: &mut ShellVars,
@@ -1271,6 +1324,16 @@ fn expand_part(
             }
         }
         WordPart::Param(name, op) => {
+            if let Some(ParamOp::BadSubstitution(expr)) = op {
+                let line = vars.get("LINENO").unwrap_or_else(|| "1".to_string());
+                eprintln!("sfsh: line {}: {}: bad substitution", line, expr);
+                vars.bad_subst_error = true;
+                return;
+            }
+            if let Some(ParamOp::IndirectOp(inner)) = op {
+                expand_indirect_op(name, inner, vars, aliases, funcs, out);
+                return;
+            }
             if matches!(op, Some(ParamOp::Indices)) {
                 let base = name.split('[').next().unwrap_or(name);
                 out.push_str(&array_indices(base, vars).join(" "));
@@ -1409,6 +1472,7 @@ fn expand_part(
 
                 if let Some(o) = op {
                     match o {
+                        ParamOp::IndirectOp(_) | ParamOp::BadSubstitution(_) => {}
                         ParamOp::Def(def, col) => {
                             if val.is_empty() {
                                 let _ = col;
@@ -1670,6 +1734,7 @@ fn expand_part(
 
             if let Some(ref o) = op {
                 match o {
+                    ParamOp::IndirectOp(_) | ParamOp::BadSubstitution(_) => {}
                     ParamOp::Def(def, col) => {
                         let col = *col;
                         if (col && val.is_empty()) || (!col && unset) {

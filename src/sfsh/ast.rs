@@ -24,6 +24,10 @@ pub enum ParamOp {
     LowerFirstPat(String),
     LowerAllPat(String),
     Indirect,
+    /// `${!name<op>}`: apply `<op>` to the value reached by indirect expansion.
+    IndirectOp(Box<ParamOp>),
+    /// An invalid braced parameter expansion; carries the original expression.
+    BadSubstitution(String),
     Indices,
     PrefixNames(char),
     Transform(char),
