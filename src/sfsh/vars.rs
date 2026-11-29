@@ -130,6 +130,12 @@ pub struct ShellVars {
     pub current_line: usize,
     /// State of the self-contained PRNG behind `$RANDOM`.
     pub random_state: Cell<u64>,
+    /// Byte offset of the next option character in the current `getopts`
+    /// argument (one-based, after the leading dash).
+    pub getopts_pos: usize,
+    /// Last `OPTIND` value written by `getopts`. An assignment outside the
+    /// builtin clears this so an explicit reset restarts the current argument.
+    pub getopts_optind_written: Option<usize>,
     /// Right-hand side of the assignment most recently expanded. Used to
     /// recognise `name+=value` when applying the integer attribute.
     pub pending_assignment_rhs: Option<String>,
@@ -173,6 +179,11 @@ impl ShellVars {
             }
         }
 
+        // bash starts every shell with OPTIND=1 even when the inherited
+        // environment does not export it.
+        let mut initial_vars = HashMap::new();
+        initial_vars.insert("OPTIND".to_string(), "1".to_string());
+
         let mut opts = HashMap::new();
         opts.insert('B', true);
         opts.insert('C', false);
@@ -186,7 +197,7 @@ impl ShellVars {
         opts.insert('x', false);
 
         Self {
-            vars: HashMap::new(),
+            vars: initial_vars,
             exported,
             arrays: HashMap::new(),
             assoc: HashMap::new(),
@@ -214,6 +225,8 @@ impl ShellVars {
             bash_linenos: Vec::new(),
             current_line: 1,
             random_state: Cell::new(Self::random_seed()),
+            getopts_pos: 1,
+            getopts_optind_written: None,
             pending_assignment_rhs: None,
             noexec: false,
             noexec_stop: false,
@@ -418,6 +431,11 @@ impl ShellVars {
 
     pub fn set(&mut self, name: &str, val: &str, export: bool) {
         self.pending_assignment_rhs = None;
+        if name == "OPTIND" {
+            // Assigning OPTIND outside `getopts` restarts option scanning.
+            self.getopts_pos = 1;
+            self.getopts_optind_written = None;
+        }
         if name == "RANDOM" {
             // Bash treats an assignment to RANDOM as seeding the generator.
             let seed = val.parse::<u64>().unwrap_or_else(|_| Self::random_seed());
@@ -506,6 +524,10 @@ impl ShellVars {
         if self.is_readonly(name) {
             eprintln!("sfsh: {}: readonly variable", name);
             return;
+        }
+        if name == "OPTIND" {
+            self.getopts_pos = 1;
+            self.getopts_optind_written = None;
         }
 
         // Unsetting a local variable must leave an unset marker in that frame
@@ -645,6 +667,10 @@ impl ShellVars {
 
     /// Declare `name` in the innermost frame without giving it a value.
     pub fn declare_local_unset(&mut self, name: &str) {
+        if name == "OPTIND" {
+            self.getopts_pos = 1;
+            self.getopts_optind_written = None;
+        }
         if let (Some(frame), Some(unset)) = (
             self.local_stack.last_mut(),
             self.local_unset.last_mut(),
@@ -657,6 +683,10 @@ impl ShellVars {
     }
 
     pub fn local_set(&mut self, name: &str, val: &str) {
+        if name == "OPTIND" {
+            self.getopts_pos = 1;
+            self.getopts_optind_written = None;
+        }
         if let (Some(frame), Some(unset)) = (
             self.local_stack.last_mut(),
             self.local_unset.last_mut(),

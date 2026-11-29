@@ -5371,13 +5371,70 @@ fn builtin_getopt(args: &[String]) -> i32 {
     0
 }
 
+/// Bash accepts only shell identifiers as the `getopts` destination; array
+/// subscripts and non-identifier strings are rejected with a diagnostic.
+fn is_getopts_identifier(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if bytes.is_empty()
+        || !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
+    {
+        return false;
+    }
+    bytes[1..]
+        .iter()
+        .all(|c| c.is_ascii_alphanumeric() || *c == b'_')
+}
+
+fn getopts_diagnostic(kind: &str, c: u8) -> Vec<u8> {
+    let mut msg = format!("sfsh: {kind} -- ").into_bytes();
+    msg.push(c);
+    msg.push(b'\n');
+    msg
+}
+
+/// Publish one `getopts` result and return its status. Parsing state is
+/// recorded after the `OPTIND` assignment, which deliberately resets it.
+#[allow(clippy::too_many_arguments)]
+fn finish_getopts(
+    vars: &mut ShellVars,
+    varname: &str,
+    name: String,
+    optarg: Option<String>,
+    optind: usize,
+    pos: usize,
+    status: i32,
+    diagnostic: Option<Vec<u8>>,
+) -> i32 {
+    match optarg {
+        Some(value) => vars.set("OPTARG", &value, false),
+        None => vars.unset("OPTARG"),
+    }
+    vars.set(varname, &name, false);
+    vars.set("OPTIND", &optind.to_string(), false);
+    vars.getopts_pos = pos;
+    vars.getopts_optind_written = Some(optind);
+    if let Some(msg) = diagnostic {
+        let _ = std::io::Write::write_all(&mut std::io::stderr(), &msg);
+    }
+    status
+}
+
 fn builtin_getopts(args: &[String], vars: &mut ShellVars) -> i32 {
     if args.len() < 3 {
-        return 1;
+        eprintln!("getopts: usage: getopts optstring name [arg ...]");
+        return 2;
     }
 
     let optstring = args[1].clone();
     let varname = args[2].clone();
+    if !is_getopts_identifier(&varname) {
+        eprintln!("sfsh: getopts: `{varname}': not a valid identifier");
+        return 1;
+    }
+    if vars.is_readonly(&varname) {
+        eprintln!("sfsh: {varname}: readonly variable");
+        return 2;
+    }
 
     let params: Vec<String> = if args.len() > 3 {
         args[3..].to_vec()
@@ -5385,145 +5442,114 @@ fn builtin_getopts(args: &[String], vars: &mut ShellVars) -> i32 {
         vars.positional.clone()
     };
 
-    let mut optind: usize = vars.get("OPTIND").and_then(|s| s.parse().ok()).unwrap_or(1);
-
-    if optind < 1 {
+    let opt_bytes = optstring.as_bytes();
+    let silent = opt_bytes.first() == Some(&b':');
+    let mut optind = vars
+        .get("OPTIND")
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(1);
+    if optind == 0 {
         optind = 1;
     }
+    // An explicit OPTIND assignment restarts the current argument.
+    if vars.getopts_optind_written != Some(optind) {
+        vars.getopts_pos = 1;
+    }
+    let mut pos = vars.getopts_pos.max(1);
 
-    let mut pos: usize = vars
-        .get("__SFSH_OPTPOS")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(1);
+    if optind > params.len() + 1 {
+        return finish_getopts(vars, &varname, "?".to_string(), None, params.len() + 1, 1, 1, None);
+    }
 
-    loop {
-        let idx = optind.saturating_sub(1);
-
+    let result = loop {
+        let idx = optind - 1;
         if idx >= params.len() {
-            vars.set(&varname, "?", false);
-            vars.set("OPTIND", &optind.to_string(), false);
-            vars.set("__SFSH_OPTPOS", "1", false);
-            return 1;
+            break ("?".to_string(), None, optind, 1, 1, None);
         }
 
-        let arg = params[idx].clone();
-
-        if pos == 1 {
-            if !arg.starts_with('-') || arg == "-" || arg == "--" {
-                if arg == "--" {
-                    optind += 1;
-                    vars.set("OPTIND", &optind.to_string(), false);
-                }
-
-                vars.set(&varname, "?", false);
-                vars.set("__SFSH_OPTPOS", "1", false);
-                return 1;
+        let arg = params[idx].as_bytes();
+        if pos == 1 && (!arg.starts_with(b"-") || arg == b"-" || arg == b"--") {
+            if arg == b"--" {
+                optind += 1;
             }
-
-            if arg.len() <= 1 {
-                vars.set(&varname, "?", false);
-                vars.set("__SFSH_OPTPOS", "1", false);
-                return 1;
-            }
+            break ("?".to_string(), None, optind, 1, 1, None);
         }
-
-        let chars: Vec<char> = arg.chars().collect();
-
-        if pos >= chars.len() {
+        if pos >= arg.len() {
             optind += 1;
             pos = 1;
             continue;
         }
 
-        let opt = chars[pos];
-        let opt_str = opt.to_string();
-
-        let opt_chars: Vec<char> = optstring.chars().collect();
+        // Option letters are bytes: in the C locale bash reports the first
+        // byte of a multi-byte character as the offending option.
+        let c = arg[pos];
+        let opt_name = String::from_utf8_lossy(&[c]).into_owned();
         let mut found = false;
         let mut has_arg = false;
-
-        for (idx2, c) in opt_chars.iter().enumerate() {
-            if *c == opt {
+        for (i, &letter) in opt_bytes.iter().enumerate() {
+            if letter == c && letter != b':' {
                 found = true;
-
-                if idx2 + 1 < opt_chars.len() && opt_chars[idx2 + 1] == ':' {
-                    has_arg = true;
-                }
-
+                has_arg = opt_bytes.get(i + 1) == Some(&b':');
                 break;
             }
         }
 
         if !found {
-            vars.set(&varname, "?", false);
-
-            if optstring.starts_with(':') {
-                vars.set("OPTARG", &opt_str, false);
+            let (name, value, diagnostic) = if silent {
+                ("?", Some(opt_name), None)
             } else {
-                vars.unset("OPTARG");
-            }
-
-            if pos + 1 < chars.len() {
+                ("?", None, Some(getopts_diagnostic("illegal option", c)))
+            };
+            if pos + 1 < arg.len() {
                 pos += 1;
             } else {
                 optind += 1;
                 pos = 1;
             }
-
-            vars.set("OPTIND", &optind.to_string(), false);
-            vars.set("__SFSH_OPTPOS", &pos.to_string(), false);
-            return 0;
+            break (name.to_string(), value, optind, pos, 0, diagnostic);
         }
 
         if has_arg {
-            let val: String;
-
-            if pos + 1 < chars.len() {
-                val = chars[pos + 1..].iter().collect();
+            if pos + 1 < arg.len() {
+                let value = String::from_utf8_lossy(&arg[pos + 1..]).into_owned();
                 optind += 1;
                 pos = 1;
-            } else {
-                optind += 1;
-                pos = 1;
-
-                let next_idx = optind.saturating_sub(1);
-
-                if next_idx < params.len() {
-                    val = params[next_idx].clone();
-                    optind += 1;
-                } else {
-                    if optstring.starts_with(':') {
-                        vars.set(&varname, ":", false);
-                        vars.set("OPTARG", &opt_str, false);
-                    } else {
-                        vars.set(&varname, "?", false);
-                        vars.unset("OPTARG");
-                    }
-
-                    vars.set("OPTIND", &optind.to_string(), false);
-                    vars.set("__SFSH_OPTPOS", "1", false);
-                    return 0;
-                }
+                break (opt_name, Some(value), optind, pos, 0, None);
             }
 
-            vars.set("OPTARG", &val, false);
-        } else {
-            vars.unset("OPTARG");
-
-            if pos + 1 < chars.len() {
-                pos += 1;
-            } else {
+            optind += 1;
+            pos = 1;
+            if optind - 1 < params.len() {
+                let value = params[optind - 1].clone();
                 optind += 1;
-                pos = 1;
+                break (opt_name, Some(value), optind, pos, 0, None);
             }
+            if silent {
+                break (":".to_string(), Some(opt_name), optind, pos, 0, None);
+            }
+            break (
+                "?".to_string(),
+                None,
+                optind,
+                pos,
+                0,
+                Some(getopts_diagnostic("option requires an argument", c)),
+            );
         }
 
-        vars.set(&varname, &opt_str, false);
-        vars.set("OPTIND", &optind.to_string(), false);
-        vars.set("__SFSH_OPTPOS", &pos.to_string(), false);
+        if pos + 1 < arg.len() {
+            pos += 1;
+        } else {
+            optind += 1;
+            pos = 1;
+        }
+        break (opt_name, None, optind, pos, 0, None);
+    };
 
-        return 0;
-    }
+    let (name, value, optind, pos, status, diagnostic) = result;
+    finish_getopts(
+        vars, &varname, name, value, optind, pos, status, diagnostic,
+    )
 }
 
 fn builtin_lem(args: &[String]) -> i32 {
