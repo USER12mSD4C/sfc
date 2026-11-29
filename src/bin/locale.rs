@@ -215,10 +215,18 @@ fn usage(program: &str) {
     eprintln!("Usage: {} [OPTION...] [NAME...]\nGet locale-specific information.", program);
 }
 
-fn main() -> io::Result<()> {
+fn emit(out: &[u8]) -> io::Result<()> {
+    match io::stdout().write_all(out) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+fn run() -> io::Result<i32> {
     let args: Vec<String> = env::args().collect();
     let program = args.first().map(String::as_str).unwrap_or("locale");
-    let mut out = io::stdout().lock();
+    let mut out: Vec<u8> = Vec::new();
     let mut mode = "all";
     let mut names: Vec<String> = Vec::new();
     let mut i = 1;
@@ -231,11 +239,13 @@ fn main() -> io::Result<()> {
             "-v" | "--verbose" => mode = "verbose",
             "-h" | "--help" => {
                 usage(program);
-                return Ok(());
+                emit(&out)?;
+                return Ok(0);
             }
             "--version" => {
-                println!("locale (sfc coreutils) 1.6.0");
-                return Ok(());
+                writeln!(out, "locale (sfc coreutils) 1.6.0")?;
+                emit(&out)?;
+                return Ok(0);
             }
             "--" => {
                 names.extend(args[i + 1..].iter().cloned());
@@ -244,14 +254,16 @@ fn main() -> io::Result<()> {
             _ if arg.starts_with('-') => {
                 eprintln!("{}: unrecognized option '{}'", program, arg);
                 usage(program);
-                std::process::exit(1);
+                emit(&out)?;
+                return Ok(1);
             }
             _ => names.push(arg.clone()),
         }
         i += 1;
     }
 
-    let result = match mode {
+    let mut rc = 0;
+    match mode {
         "all-locales" => {
             let mut seen = std::collections::HashSet::new();
             for name in KNOWN_LOCALES {
@@ -259,30 +271,23 @@ fn main() -> io::Result<()> {
                     writeln!(out, "{}", name)?;
                 }
             }
-            Ok(())
         }
-        "charmaps" => list_charmaps(&mut out),
+        "charmaps" => list_charmaps(&mut out)?,
         "keywords" => {
-            let mut failed = false;
             for name in &names {
                 if CATEGORIES.contains(&name.as_str()) || name == "LC_ALL" {
                     print_keyword(name, true, &mut out)?;
                 } else {
                     eprintln!("{}: unknown name \"{}\"", program, name);
-                    failed = true;
+                    rc = 1;
                 }
             }
-            if failed {
-                std::process::exit(1);
-            }
-            Ok(())
         }
-        "verbose" => print_all(&mut out),
+        "verbose" => print_all(&mut out)?,
         _ => {
             if names.is_empty() {
-                print_all(&mut out)
+                print_all(&mut out)?;
             } else {
-                let mut failed = false;
                 for name in &names {
                     match name.as_str() {
                         "charmap" => writeln!(out, "{}", codeset())?,
@@ -291,19 +296,24 @@ fn main() -> io::Result<()> {
                         }
                         _ => {
                             eprintln!("{}: unknown name \"{}\"", program, name);
-                            failed = true;
+                            rc = 1;
                         }
                     }
                 }
-                if failed {
-                    std::process::exit(1);
-                }
-                Ok(())
             }
         }
-    };
-    match result {
-        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
-        other => other,
+    }
+    emit(&out)?;
+    Ok(rc)
+}
+
+fn main() {
+    match run() {
+        Ok(0) => {}
+        Ok(rc) => std::process::exit(rc),
+        Err(e) => {
+            eprintln!("locale: {}", e);
+            std::process::exit(1);
+        }
     }
 }
