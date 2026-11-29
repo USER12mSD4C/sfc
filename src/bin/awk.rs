@@ -3400,15 +3400,22 @@ fn main() {
                 _ => None,
             };
             let Some(v) = v else { continue };
-            argv_files.push(v.text());
+            let path = v.text();
+            // gawk skips empty ARGV entries; if none remain, the implicit
+            // stdin pass below supplies FILENAME "-" and ARGIND 0.
+            if path.is_empty() {
+                continue;
+            }
+            argv_files.push(path);
         }
     }
     if !begin_exited {
         if argv_files.is_empty() {
             let mut input = String::new();
             io::stdin().read_to_string(&mut input).ok();
-            interp.set("ARGIND", Val::Num(1.0));
-            let _ = process_input(&mut interp, &rules, &input, "");
+            // Implicit stdin is not an ARGV file: ARGIND keeps its initial
+            // value (or a BEGIN assignment), and FILENAME is "-".
+            let _ = process_input(&mut interp, &rules, &input, "-", false);
         } else {
             for (argi, path) in argv_files.iter().enumerate() {
                 interp.set("ARGIND", Val::Num((argi + 1) as f64));
@@ -3426,7 +3433,7 @@ fn main() {
                         }
                     }
                 };
-                let flow = process_input(&mut interp, &rules, &input, &name);
+                let flow = process_input(&mut interp, &rules, &input, &name, true);
                 match flow {
                     Flow::Exit(_) => break,
                     Flow::Nextfile => continue,
@@ -3457,17 +3464,25 @@ fn main() {
     std::process::exit(interp.exit_code);
 }
 
-fn process_input(interp: &mut Interp, rules: &[Rule], input: &str, name: &str) -> Flow {
+fn process_input(
+    interp: &mut Interp,
+    rules: &[Rule],
+    input: &str,
+    name: &str,
+    is_file_argument: bool,
+) -> Flow {
     interp.input_text = input.to_string();
     interp.input_pos = 0;
     interp.input_name = name.to_string();
-    // FNR restarts for every named input file (BEGINFILE sees zero).  Implicit
-    // stdin is not a file argument in gawk: an FNR assigned in BEGIN carries
-    // through to its records.
-    if !name.is_empty() {
+    // FNR restarts for every ARGV file (BEGINFILE sees zero).  Implicit stdin
+    // is not a file argument in gawk: an FNR assigned in BEGIN carries through
+    // to its records.
+    if is_file_argument {
         interp.set("FNR", Val::Num(0.0));
     }
-    // FILENAME is set before BEGINFILE so that the rule sees the current file.
+    // FILENAME is set once, when the input is opened, before BEGINFILE.  It is
+    // not refreshed per record: awk programs may assign to it and the value
+    // persists until the next input is opened.
     interp.vars.insert("FILENAME".to_string(), Cell::Scalar(Val::Str(name.to_string())));
 
     let mut flow = Flow::Normal;
@@ -3494,7 +3509,6 @@ fn process_input(interp: &mut Interp, rules: &[Rule], input: &str, name: &str) -
             let Some((line, next_pos)) = next_record(&interp.input_text, interp.input_pos, &rs, interp.ignorecase()) else { break };
             interp.input_pos = next_pos;
             interp.advance_record_counters();
-            interp.vars.insert("FILENAME".to_string(), Cell::Scalar(Val::Str(name.to_string())));
             interp.set_record(&line);
             for (idx, rule) in rules.iter().enumerate() {
                 let (pattern, body) = match rule {
