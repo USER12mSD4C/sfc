@@ -64,8 +64,9 @@ fn eval_num_expr(
     eval_arith(&expanded, vars).trim().parse::<i64>().unwrap_or(0)
 }
 
-fn report_substring_error(n: i64, vars: &mut ShellVars) {
-    eprintln!("sfsh: {}: substring expression < 0", n);
+fn report_substring_error(expr: &str, vars: &mut ShellVars) {
+    let line = vars.get("LINENO").unwrap_or_else(|| "1".to_string());
+    eprintln!("sfsh: line {}: {}: substring expression < 0", line, expr);
     vars.bad_subst_error = true;
 }
 
@@ -101,7 +102,7 @@ fn scalar_length_from_expr(
     if n < 0 {
         let end = (total as i64) + n;
         if end < start as i64 {
-            report_substring_error(n, vars);
+            report_substring_error(text, vars);
             return None;
         }
         Some((end as usize) - start)
@@ -140,7 +141,7 @@ fn slice_length_from_expr(
 ) -> Option<usize> {
     let n = eval_num_expr(text, vars, aliases, funcs);
     if n < 0 {
-        report_substring_error(n, vars);
+        report_substring_error(text, vars);
         None
     } else {
         Some(n as usize)

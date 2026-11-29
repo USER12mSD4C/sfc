@@ -202,9 +202,8 @@ impl Parser {
                     bodies.push(body.clone());
                     self.next();
                 }
-                Token::Newline if !bodies.is_empty() => {
-                    self.next();
-                }
+                // Leave the line-ending newline for `parse_list` so it can
+                // separate this pipeline from the following command.
                 _ => break,
             }
         }
