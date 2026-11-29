@@ -121,6 +121,8 @@ fn decode(data: &[u8], ignore_garbage: bool) -> (Vec<u8>, bool) {
             }
             None => {
                 let leftover = push_symbols(chunk, &map, &mut out);
+                // GNU emits the decoded prefix even when the final quantum is
+                // incomplete, then reports "invalid input" with rc=1.
                 if n != 8 && (!matches!(n, 2 | 4 | 5 | 7) || leftover != 0) {
                     return (out, false);
                 }
@@ -179,12 +181,13 @@ fn main() -> io::Result<()> {
     let mut stdout = io::stdout().lock();
     if decode_mode {
         let (decoded, valid) = decode(&buffer, ignore_garbage);
+        // GNU writes any decoded prefix before reporting an error.
+        stdout.write_all(&decoded)?;
+        stdout.flush()?;
         if !valid {
             eprintln!("base32: invalid input");
             std::process::exit(1);
         }
-        stdout.write_all(&decoded)?;
-        stdout.flush()?;
     } else {
         let encoded = encode(&buffer);
         if wrap == 0 { stdout.write_all(&encoded)?; }
