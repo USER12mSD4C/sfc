@@ -112,13 +112,11 @@ fn process<R: BufRead, W: Write>(mut reader: R, out: &mut W, opts: &Options) -> 
         if opts.bytes_mode {
             fold_bytes(slice, eol, out, opts.width, opts.break_spaces)?;
         } else {
-            // char mode: treat as UTF-8 chars by byte boundaries? For simplicity use char indices on bytes that are valid utf8;
-            // fallback to bytes for invalid utf8.
-            if let Ok(s) = std::str::from_utf8(slice) {
-                fold_chars(s, eol, out, opts.width, opts.break_spaces)?;
-            } else {
-                fold_bytes(slice, eol, out, opts.width, opts.break_spaces)?;
-            }
+            // In the C locale GNU counts display columns, not Unicode code
+            // points: every byte normally advances one column, but a tab jumps
+            // to the next 8-column stop, a backspace moves one column back,
+            // and a bare carriage return resets the column counter.
+            fold_columns(slice, eol, out, opts.width, opts.break_spaces)?;
         }
     }
     Ok(())
@@ -148,33 +146,70 @@ fn fold_bytes(slice: &[u8], eol: &[u8], out: &mut dyn Write, width: usize, break
     Ok(())
 }
 
-fn fold_chars(s: &str, eol: &[u8], out: &mut dyn Write, width: usize, break_spaces: bool) -> io::Result<()> {
-    let chars: Vec<char> = s.chars().collect();
-    let len = chars.len();
-    let mut offset = 0;
-    while offset < len {
-        let remaining = len - offset;
-        if remaining <= width {
-            let tail: String = chars[offset..].iter().collect();
-            out.write_all(tail.as_bytes())?;
-            break;
-        }
-        let mut break_at = offset + width;
-        if break_spaces {
-            let mut found = None;
-            for i in (offset..break_at).rev() {
-                if chars[i] == ' ' || chars[i] == '\t' {
-                    found = Some(i + 1);
-                    break;
+// Column advanced by one input byte in the C locale.
+fn column_after(col: usize, b: u8) -> usize {
+    match b {
+        b'\t' => (col / 8 + 1) * 8,
+        b'\x08' => col.saturating_sub(1),
+        b'\r' => 0,
+        _ => col + 1,
+    }
+}
+
+// Default (column) mode. Walk raw bytes so that LC_ALL=C treats even UTF-8
+// continuation bytes as one column each, as GNU fold does.
+fn fold_columns(
+    slice: &[u8],
+    eol: &[u8],
+    out: &mut dyn Write,
+    width: usize,
+    break_spaces: bool,
+) -> io::Result<()> {
+    let mut col = 0usize;
+    let mut line_start = 0usize;
+    let mut last_blank: Option<usize> = None;
+    let mut i = 0usize;
+    while i < slice.len() {
+        let b = slice[i];
+        let next_col = column_after(col, b);
+        if next_col > width && i > line_start {
+            // Break before the byte that would cross the right margin.  With
+            // -s the break moves back past the last blank, so those bytes are
+            // written again at the start of the next line.  Never move the
+            // break back to the start of the current line.
+            let break_at = if break_spaces {
+                match last_blank {
+                    Some(p) if p >= line_start && p + 1 > line_start => p + 1,
+                    _ => i,
+                }
+            } else {
+                i
+            };
+            out.write_all(&slice[line_start..break_at])?;
+            out.write_all(b"\n")?;
+            line_start = break_at;
+            col = 0;
+            last_blank = None;
+            // Bytes after the chosen break and before the overflowing byte
+            // now belong to the new line; replay them to rebuild the column.
+            for (j, &moved) in slice.iter().enumerate().take(i).skip(line_start) {
+                col = column_after(col, moved);
+                if moved == b' ' || moved == b'\t' {
+                    last_blank = Some(j);
                 }
             }
-            if let Some(p) = found { break_at = p; }
+            // Retry the overflowing byte at the start of the new line: even a
+            // tab wider than WIDTH is emitted there rather than dropped.
+            continue;
         }
-        if break_at == offset { break_at = offset + width; }
-        let chunk: String = chars[offset..break_at].iter().collect();
-        out.write_all(chunk.as_bytes())?;
-        out.write_all(b"\n")?;
-        offset = break_at;
+        col = next_col;
+        if b == b' ' || b == b'\t' {
+            last_blank = Some(i);
+        }
+        i += 1;
+    }
+    if line_start < slice.len() {
+        out.write_all(&slice[line_start..])?;
     }
     out.write_all(eol)?;
     Ok(())
