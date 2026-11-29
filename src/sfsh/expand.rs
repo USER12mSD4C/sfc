@@ -68,6 +68,34 @@ fn shell_quote_value(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+/// Quote a value for a `${var@A}` assignment. Bash switches to `$'...'` when
+/// the value contains control characters, using the ANSI-C escapes for the
+/// common ones and octal escapes for the rest.
+fn assignment_quote_value(s: &str) -> String {
+    if !s.chars().any(char::is_control) {
+        return shell_quote_value(s);
+    }
+    let mut out = String::from("$'");
+    for c in s.chars() {
+        match c {
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            '\x07' => out.push_str("\\a"),
+            '\x08' => out.push_str("\\b"),
+            '\x0c' => out.push_str("\\f"),
+            '\x0b' => out.push_str("\\v"),
+            '\x1b' => out.push_str("\\e"),
+            '\\' => out.push_str("\\\\"),
+            '\'' => out.push_str("\\'"),
+            c if c.is_control() => out.push_str(&format!("\\{:03o}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('\'');
+    out
+}
+
 fn double_quote_value(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"").replace('$', "\\$").replace('`', "\\`"))
 }
@@ -113,18 +141,50 @@ fn indirect_value(name: &str, vars: &ShellVars) -> String {
     String::new()
 }
 
+/// Attribute letters for `${var@a}` / `${var@A}`, in bash's canonical order.
+/// Container attributes lead; case attributes are mutually exclusive and are
+/// both suppressed when declared together. Namerefs do not report `n` here.
+fn attribute_flags(name: &str, vars: &ShellVars, container: Option<char>) -> String {
+    let mut attrs = String::new();
+    if let Some(c) = container {
+        attrs.push(c);
+    }
+    let lower = vars.has_effective_attr(name, 'l');
+    let upper = vars.has_effective_attr(name, 'u');
+    for c in ['i', 'r', 'x', 'l', 'u'] {
+        if (c == 'l' && upper) || (c == 'u' && lower) {
+            continue;
+        }
+        let present = match c {
+            'x' => vars.is_exported(name),
+            'r' => vars.is_readonly(name),
+            _ => vars.has_effective_attr(name, c),
+        };
+        if present {
+            attrs.push(c);
+        }
+    }
+    attrs
+}
+
 /// `${a[@]@A}` rebuilds the complete array assignment, unlike `${a@A}` which
-/// only expands the first element.
+/// only expands the referenced element.
 fn array_assignment_repr(base: &str, vars: &ShellVars) -> String {
     if let Some(map) = vars.get_assoc(base) {
+        let attrs = attribute_flags(base, vars, Some('A'));
         let mut keys: Vec<&String> = map.keys().collect();
         keys.sort();
         let parts: Vec<String> = keys
             .iter()
             .map(|k| format!("[{}]={}", k, double_quote_value(&map[*k])))
             .collect();
-        format!("declare -A {}=({} )", base, parts.join(" "))
+        if parts.is_empty() {
+            format!("declare -{} {}", attrs, base)
+        } else {
+            format!("declare -{} {}=({} )", attrs, base, parts.join(" "))
+        }
     } else {
+        let attrs = attribute_flags(base, vars, Some('a'));
         let arr = vars.get_array(base).cloned().unwrap_or_default();
         let parts: Vec<String> = arr
             .iter()
@@ -132,8 +192,17 @@ fn array_assignment_repr(base: &str, vars: &ShellVars) -> String {
             .filter(|(_, v)| v.as_str() != crate::sfsh::vars::ARRAY_UNSET)
             .map(|(i, v)| format!("[{}]={}", i, double_quote_value(v)))
             .collect();
-        format!("declare -a {}=({})", base, parts.join(" "))
+        format!("declare -{} {}=({})", attrs, base, parts.join(" "))
     }
+}
+
+/// Quoted `${a[@]@A}` emits the three top-level words separately while keeping
+/// the assignment itself (including spaces inside quoted values) in one word.
+fn array_assignment_fields(base: &str, vars: &ShellVars) -> Vec<String> {
+    array_assignment_repr(base, vars)
+        .splitn(3, ' ')
+        .map(str::to_string)
+        .collect()
 }
 
 fn prefix_names(prefix: &str, vars: &ShellVars) -> String {
@@ -179,62 +248,53 @@ fn array_indices(base: &str, vars: &ShellVars) -> Vec<String> {
 }
 
 fn scalar_assignment_repr(name: &str, value: &str, vars: &ShellVars) -> String {
-    let mut attrs = String::new();
-    if vars.exported.contains_key(name) {
-        attrs.push('x');
-    }
-    if vars.readonly.contains(name) {
-        attrs.push('r');
-    }
-    for c in ['i', 'l', 'u'] {
-        if vars.has_attr(name, c) {
-            attrs.push(c);
-        }
-    }
-    if vars.namerefs.contains_key(name) {
-        attrs.push('n');
-    }
+    let attrs = attribute_flags(name, vars, None);
+    let value = assignment_quote_value(value);
     if attrs.is_empty() {
-        format!("{}={}", name, shell_quote_value(value))
+        format!("{}={}", name, value)
     } else {
-        format!("declare -{} {}={}", attrs, name, shell_quote_value(value))
+        format!("declare -{} {}={}", attrs, name, value)
     }
 }
 
-/// `${name@A}`: bash emits a reusable declaration. For arrays it uses only
-/// the first element (or no value at all for an empty array).
-fn at_a_repr(name: &str, vars: &ShellVars) -> String {
+/// Resolve a name through namerefs before reporting its attributes, the same
+/// way `${var@A}` reports the target's declaration.
+fn transform_base(name: &str, vars: &ShellVars) -> String {
     let base = name.split('[').next().unwrap_or(name);
-    if vars.arrays.contains_key(base) {
-        let mut attrs = String::from("a");
-        if vars.exported.contains_key(base) {
-            attrs.push('x');
-        }
-        for c in ['i', 'l', 'u', 'r'] {
-            if vars.has_attr(base, c) || (c == 'r' && vars.readonly.contains(base)) {
-                attrs.push(c);
+    nameref_target_name(base, vars).unwrap_or_else(|| base.to_string())
+}
+
+/// `${name@A}`: bash emits a reusable declaration. For arrays it reports the
+/// referenced element (or no value at all when that element is unset).
+fn at_a_repr(name: &str, vars: &mut ShellVars) -> String {
+    let target = transform_base(name, vars);
+    if vars.arrays.contains_key(&target) {
+        let idx = match parse_array_subscript(name) {
+            Some((_, index)) => array_index(index, vars, &target),
+            None => 0,
+        };
+        let attrs = attribute_flags(&target, vars, Some('a'));
+        match vars.get_array(&target).and_then(|a| a.get(idx)) {
+            Some(v) if v.as_str() != crate::sfsh::vars::ARRAY_UNSET => {
+                format!(
+                    "declare -{} {}={}",
+                    attrs,
+                    target,
+                    assignment_quote_value(v)
+                )
             }
+            _ => format!("declare -{} {}", attrs, target),
         }
-        match vars.get_array(base).and_then(|a| {
-            a.iter()
-                .find(|v| v.as_str() != crate::sfsh::vars::ARRAY_UNSET)
-        }) {
-            Some(v) => format!("declare -{} {}={}", attrs, base, shell_quote_value(v)),
-            None => format!("declare -{} {}", attrs, base),
-        }
-    } else if vars.assoc.contains_key(base) {
-        let mut attrs = String::from("A");
-        if vars.exported.contains_key(base) {
-            attrs.push('x');
-        }
-        format!("declare -{} {}", attrs, base)
+    } else if vars.assoc.contains_key(&target) {
+        let attrs = attribute_flags(&target, vars, Some('A'));
+        format!("declare -{} {}", attrs, target)
     } else {
-        let value = vars.get(base).unwrap_or_default();
-        scalar_assignment_repr(base, &value, vars)
+        let value = vars.get(&target).unwrap_or_default();
+        scalar_assignment_repr(&target, &value, vars)
     }
 }
 
-fn transform_parameter(value: &str, kind: char, name: &str, vars: &ShellVars) -> String {
+fn transform_parameter(value: &str, kind: char, name: &str, vars: &mut ShellVars) -> String {
     match kind {
         'Q' | 'K' => shell_quote_value(value),
         'U' => value.to_uppercase(),
@@ -250,33 +310,14 @@ fn transform_parameter(value: &str, kind: char, name: &str, vars: &ShellVars) ->
         'P' => crate::sfsh::builtin::prompt_interpret_escapes(value),
         'A' => at_a_repr(name, vars),
         'a' => {
-            let base = name.split('[').next().unwrap_or(name);
-            let mut attrs = String::new();
-            if vars.arrays.contains_key(base) {
-                attrs.push('a');
+            let target = transform_base(name, vars);
+            if vars.arrays.contains_key(&target) {
+                attribute_flags(&target, vars, Some('a'))
+            } else if vars.assoc.contains_key(&target) {
+                attribute_flags(&target, vars, Some('A'))
+            } else {
+                attribute_flags(&target, vars, None)
             }
-            if vars.assoc.contains_key(base) {
-                attrs.push('A');
-            }
-            if vars.exported.contains_key(base) {
-                attrs.push('x');
-            }
-            if vars.has_attr(base, 'i') {
-                attrs.push('i');
-            }
-            if vars.has_attr(base, 'l') {
-                attrs.push('l');
-            }
-            if vars.has_attr(base, 'u') {
-                attrs.push('u');
-            }
-            if vars.namerefs.contains_key(base) {
-                attrs.push('n');
-            }
-            if vars.readonly.contains(base) {
-                attrs.push('r');
-            }
-            attrs
         }
         'k' => {
             let base = name.split('[').next().unwrap_or(name);
@@ -766,13 +807,16 @@ fn expand_dquote_fields(
                     if let Some((base, index)) = parse_array_subscript(name) {
                         if index == "@" {
                             if *kind == 'A' {
-                                return vec![array_assignment_repr(base, vars)];
+                                return array_assignment_fields(base, vars);
                             }
                             let vals = vars.array_values(base);
                             return vals
                                 .iter()
                                 .map(|v| transform_parameter(v, *kind, name, vars))
                                 .collect();
+                        }
+                        if index == "*" && *kind == 'A' {
+                            return vec![array_assignment_repr(base, vars)];
                         }
                     }
                 }
@@ -1369,7 +1413,9 @@ fn expand_part(
                     return;
                 }
 
-                if matches!(op, Some(ParamOp::Transform('A'))) && index == "@" {
+                if matches!(op, Some(ParamOp::Transform('A')))
+                    && (index == "@" || index == "*")
+                {
                     out.push_str(&array_assignment_repr(base, vars));
                     return;
                 }

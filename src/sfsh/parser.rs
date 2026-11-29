@@ -311,11 +311,14 @@ impl Parser {
                     _ => {}
                 }
 
-                if self
-                    .toks
-                    .get(self.pos + 1)
-                    .map(|t| matches!(t, Token::Op(ref x) if x == "("))
-                    .unwrap_or(false)
+                // `a=()` is an empty array assignment, not a function named
+                // `a=` (bash rejects `=` in function names).
+                if !s.contains('=')
+                    && self
+                        .toks
+                        .get(self.pos + 1)
+                        .map(|t| matches!(t, Token::Op(ref x) if x == "("))
+                        .unwrap_or(false)
                     && self
                         .toks
                         .get(self.pos + 2)
