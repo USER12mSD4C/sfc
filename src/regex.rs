@@ -1,14 +1,17 @@
 //! Self-contained regular expression engine used by the SFC text tools.
 //!
-//! Supports the constructs needed by grep/sed/awk: BRE and ERE modes,
+//! Supports the constructs needed by grep/sed/awk: BRE, ERE and Perl modes,
 //! alternation, grouping, capture groups, back references, bounded and
 //! unbounded quantifiers (greedy or lazy), character classes (including
-//! POSIX classes), anchors and word boundaries.  No external regex crate.
+//! POSIX classes), anchors, word boundaries and zero-width lookaround
+//! assertions.  No external regex crate.
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Bre,
     Ere,
+    /// ERE-like syntax plus Perl zero-width assertions (`(?=...)`, `(?<=...)`).
+    Perl,
 }
 
 #[derive(Clone)]
@@ -102,6 +105,10 @@ enum Ast {
     Alt(Vec<Ast>),
     Repeat(Box<Ast>, usize, Option<usize>, bool),
     Group(usize, Box<Ast>),
+    /// Zero-width assertions: the compiled sub-expression must match at the
+    /// current position without consuming any input.
+    LookAhead(Regex),
+    LookBehind(Regex),
 }
 
 #[derive(Clone)]
@@ -117,6 +124,8 @@ enum Inst {
     Loop(usize, usize, usize, bool),
     Jump(usize),
     Backref(usize),
+    LookAhead(Regex),
+    LookBehind(Regex),
     Match,
 }
 
@@ -126,6 +135,9 @@ pub struct Regex {
     prog: Vec<Inst>,
     ngroups: usize,
     ncaps: usize,
+    /// Upper bound on the number of characters the expression can consume.
+    /// Used to bound the starting positions tried by lookbehind.
+    max_width: usize,
 }
 
 fn is_word(c: char) -> bool {
@@ -170,7 +182,7 @@ impl Parser {
         let mut branches = vec![self.parse_concat()?];
         loop {
             let is_alt = match self.mode {
-                Mode::Ere => self.peek() == Some('|'),
+                Mode::Ere | Mode::Perl => self.peek() == Some('|'),
                 Mode::Bre => self.peek() == Some('\\') && self.chars.get(self.pos + 1) == Some(&'|'),
             };
             if !is_alt {
@@ -194,7 +206,7 @@ impl Parser {
                 None => break,
             };
             let stops = match self.mode {
-                Mode::Ere => c == '|' || c == ')',
+                Mode::Ere | Mode::Perl => c == '|' || c == ')',
                 Mode::Bre => {
                     c == ')'
                         || (c == '\\' && self.chars.get(self.pos + 1) == Some(&'|'))
@@ -219,7 +231,7 @@ impl Parser {
         let atom = self.parse_atom()?;
         let mut quant: Option<(usize, Option<usize>)> = None;
         match self.mode {
-            Mode::Ere => match self.peek() {
+            Mode::Ere | Mode::Perl => match self.peek() {
                 Some('*') => {
                     self.pos += 1;
                     quant = Some((0, None));
@@ -265,7 +277,9 @@ impl Parser {
         let Some((min, max)) = quant else {
             return Ok(atom);
         };
-        let greedy = if self.peek() == Some('?') && self.mode == Mode::Ere {
+        let greedy = if self.peek() == Some('?')
+            && matches!(self.mode, Mode::Ere | Mode::Perl)
+        {
             self.pos += 1;
             false
         } else {
@@ -278,10 +292,37 @@ impl Parser {
         let c = self.next().ok_or("unexpected end of pattern")?;
         let ast = match c {
             '^' => Ast::Bol,
-            '$' if self.peek().is_none() || self.mode == Mode::Ere => Ast::Eol,
+            '$' if self.peek().is_none() || matches!(self.mode, Mode::Ere | Mode::Perl) => {
+                Ast::Eol
+            }
             '.' => Ast::Any,
             '[' => Ast::Class(self.parse_class()?),
-            '(' if self.mode == Mode::Ere => {
+            '(' if self.mode == Mode::Perl
+                && self.peek() == Some('?')
+                && self.chars.get(self.pos + 1) == Some(&'=') =>
+            {
+                // (?=...) — positive lookahead.
+                self.pos += 2;
+                let inner = self.parse_alt()?;
+                if self.next() != Some(')') {
+                    return Err("unmatched '(?='".to_string());
+                }
+                Ast::LookAhead(Regex::compile_ast(&inner, 2 * (self.groups + 1)))
+            }
+            '(' if self.mode == Mode::Perl
+                && self.peek() == Some('?')
+                && self.chars.get(self.pos + 1) == Some(&'<')
+                && self.chars.get(self.pos + 2) == Some(&'=') =>
+            {
+                // (?<=...) — positive lookbehind.
+                self.pos += 3;
+                let inner = self.parse_alt()?;
+                if self.next() != Some(')') {
+                    return Err("unmatched '(?<='".to_string());
+                }
+                Ast::LookBehind(Regex::compile_ast(&inner, 2 * (self.groups + 1)))
+            }
+            '(' if matches!(self.mode, Mode::Ere | Mode::Perl) => {
                 self.groups += 1;
                 let g = self.groups;
                 let inner = self.parse_alt()?;
@@ -290,7 +331,9 @@ impl Parser {
                 }
                 Ast::Group(g, Box::new(inner))
             }
-            ')' if self.mode == Mode::Ere => return Err("unmatched ')'".to_string()),
+            ')' if matches!(self.mode, Mode::Ere | Mode::Perl) => {
+                return Err("unmatched ')'".to_string())
+            }
             '\\' => self.parse_escape()?,
             other => Ast::Lit(other),
         };
@@ -478,6 +521,16 @@ impl Compiler {
                 self.prog.push(Inst::Backref(*n));
                 p
             }
+            Ast::LookAhead(sub) => {
+                let p = self.prog.len();
+                self.prog.push(Inst::LookAhead(sub.clone()));
+                p
+            }
+            Ast::LookBehind(sub) => {
+                let p = self.prog.len();
+                self.prog.push(Inst::LookBehind(sub.clone()));
+                p
+            }
             Ast::Concat(items) => {
                 let mut first = self.prog.len();
                 let mut started = false;
@@ -574,44 +627,67 @@ impl Compiler {
     }
 }
 
+/// Conservative upper bound on how many characters an expression can eat.
+/// Lookaround is zero-width; unbounded repeats and back references are
+/// treated as unbounded so lookbehind still tries every possible start.
+fn ast_max_width(ast: &Ast) -> usize {
+    match ast {
+        Ast::Empty | Ast::Bol | Ast::Eol | Ast::WordBoundary(_)
+        | Ast::LookAhead(_) | Ast::LookBehind(_) => 0,
+        Ast::Lit(_) | Ast::Any | Ast::Class(_) => 1,
+        Ast::Backref(_) => usize::MAX,
+        Ast::Concat(items) => items
+            .iter()
+            .fold(0usize, |sum, item| sum.saturating_add(ast_max_width(item))),
+        Ast::Alt(branches) => branches
+            .iter()
+            .map(ast_max_width)
+            .max()
+            .unwrap_or(0),
+        Ast::Group(_, child) => ast_max_width(child),
+        Ast::Repeat(child, _, max, _) => match max {
+            Some(n) => ast_max_width(child).saturating_mul(*n),
+            None => usize::MAX,
+        },
+    }
+}
+
 impl Regex {
     /// Compile `pattern`.  Invalid patterns return an error string.
     pub fn new(pattern: &str, mode: Mode) -> Result<Self, String> {
         let mut parser = Parser::new(pattern, mode);
         let ast = parser.parse()?;
         let cap_base = 2 * (parser.groups + 1);
+        let mut re = Self::compile_ast(&ast, cap_base);
+        re.ngroups = parser.groups;
+        Ok(re)
+    }
+
+    /// Compile an already parsed expression.  `cap_base` is large enough to
+    /// cover all capture slots the expression may write; lookaround
+    /// sub-expressions reuse their parent's numbering.
+    fn compile_ast(ast: &Ast, cap_base: usize) -> Self {
+        let max_width = ast_max_width(ast);
         let mut compiler = Compiler {
             prog: Vec::new(),
             marks: 0,
             cap_base,
         };
         compiler.prog.push(Inst::Save(0));
-        compiler.emit(&ast);
-        compiler.prog.push(Inst::Save(1));
-        compiler.prog.push(Inst::Match);
-        Ok(Self {
-            prog: compiler.prog,
-            ngroups: parser.groups,
-            ncaps: compiler.cap_base + compiler.marks,
-        })
-    }
-
-    /// Compile a fixed literal string as a regex that matches it exactly.
-    pub fn literal(text: &str) -> Self {
-        let mut compiler = Compiler {
-            prog: Vec::new(),
-            marks: 0,
-            cap_base: 2,
-        };
-        compiler.prog.push(Inst::Save(0));
-        compiler.emit(&Ast::Concat(text.chars().map(Ast::Lit).collect()));
+        compiler.emit(ast);
         compiler.prog.push(Inst::Save(1));
         compiler.prog.push(Inst::Match);
         Self {
             prog: compiler.prog,
             ngroups: 0,
-            ncaps: 2,
+            ncaps: compiler.cap_base + compiler.marks,
+            max_width,
         }
+    }
+
+    /// Compile a fixed literal string as a regex that matches it exactly.
+    pub fn literal(text: &str) -> Self {
+        Self::compile_ast(&Ast::Concat(text.chars().map(Ast::Lit).collect()), 2)
     }
 
     pub fn group_count(&self) -> usize {
@@ -639,6 +715,18 @@ impl Regex {
     }
 
     fn run(&self, chars: &[char], start: usize) -> Option<Vec<Option<(usize, usize)>>> {
+        self.run_to(chars, start, None)
+    }
+
+    /// Run the VM from `start`.  When `required_end` is set, only paths that
+    /// finish exactly there succeed; this is how lookbehind anchors a match
+    /// to the current position.
+    fn run_to(
+        &self,
+        chars: &[char],
+        start: usize,
+        required_end: Option<usize>,
+    ) -> Option<Vec<Option<(usize, usize)>>> {
         let mut caps = vec![None; self.ncaps];
         let mut stack: Vec<(usize, usize, Vec<Option<(usize, usize)>>)> =
             vec![(0, start, caps.clone())];
@@ -712,6 +800,19 @@ impl Regex {
                 Inst::Jump(target) => {
                     stack.push((*target, pos, c));
                 }
+                Inst::LookAhead(sub) => {
+                    if sub.run(chars, pos).is_some() {
+                        stack.push((pc + 1, pos, c));
+                    }
+                }
+                Inst::LookBehind(sub) => {
+                    let earliest = pos.saturating_sub(sub.max_width);
+                    let holds = (earliest..=pos)
+                        .any(|start| sub.run_to(chars, start, Some(pos)).is_some());
+                    if holds {
+                        stack.push((pc + 1, pos, c));
+                    }
+                }
                 Inst::Backref(n) => {
                     let (Some((a, _)), Some((b, _))) = (
                         c.get(2 * n).copied().flatten(),
@@ -734,6 +835,9 @@ impl Regex {
                     }
                 }
                 Inst::Match => {
+                    if required_end.is_some_and(|end| end != pos) {
+                        continue;
+                    }
                     caps = c;
                     return Some(caps);
                 }
