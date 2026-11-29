@@ -1470,6 +1470,10 @@ fn expand_part(
                             out.push_str(&expand_param_word(alt, vars, aliases, funcs));
                             return;
                         }
+                        ParamOp::Len => {
+                            out.push_str(&vals.len().to_string());
+                            return;
+                        }
                         ParamOp::Off(off) => {
                             let n = eval_num_expr(off, vars, aliases, funcs);
                             let start: usize = if n < 0 {
@@ -2684,13 +2688,13 @@ impl<'a> ArithParser<'a> {
                 ArithToken::Plus => {
                     self.next();
                     let right = self.parse_multiplicative()?;
-                    let val = left.0.checked_add(right.0).ok_or(())?;
+                    let val = left.0.wrapping_add(right.0);
                     left = (val, None);
                 }
                 ArithToken::Minus => {
                     self.next();
                     let right = self.parse_multiplicative()?;
-                    let val = left.0.checked_sub(right.0).ok_or(())?;
+                    let val = left.0.wrapping_sub(right.0);
                     left = (val, None);
                 }
                 _ => break,
@@ -2709,7 +2713,7 @@ impl<'a> ArithParser<'a> {
             if exp < 0 {
                 return Err(());
             }
-            let val = base.0.checked_pow(exp as u32).ok_or(())?;
+            let val = base.0.wrapping_pow(exp as u32);
             Ok((val, None))
         } else {
             Ok(base)
@@ -2724,7 +2728,7 @@ impl<'a> ArithParser<'a> {
                 ArithToken::Star => {
                     self.next();
                     let right = self.parse_power()?;
-                    let val = left.0.checked_mul(right.0).ok_or(())?;
+                    let val = left.0.wrapping_mul(right.0);
                     left = (val, None);
                 }
                 ArithToken::Slash => {
@@ -2762,7 +2766,7 @@ impl<'a> ArithParser<'a> {
             ArithToken::Minus => {
                 self.next();
                 let (val, _) = self.parse_unary()?;
-                Ok((-val, None))
+                Ok((val.wrapping_neg(), None))
             }
             ArithToken::Not => {
                 self.next();

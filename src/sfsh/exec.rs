@@ -1544,7 +1544,8 @@ fn execute_simple_inner(
             }
 
             let err = {
-                let mut cmd = std::process::Command::new(&first);
+                let resolved = crate::sfsh::builtin::hashed_command(&first).unwrap_or(first.clone());
+                let mut cmd = std::process::Command::new(&resolved);
                 cmd.args(&args[1..]);
                 for (name, val) in &assignment_values {
                     cmd.env(name, val);
@@ -1808,7 +1809,9 @@ fn execute_pipeline(
                     }
 
                     let err = {
-                        let mut cmd = std::process::Command::new(&first);
+                        let resolved =
+                            crate::sfsh::builtin::hashed_command(&first).unwrap_or(first.clone());
+                        let mut cmd = std::process::Command::new(&resolved);
                         cmd.args(&expanded[1..]);
                         for (name, val) in &assignment_values {
                             cmd.env(name, val);
@@ -2313,7 +2316,11 @@ fn eval_cond(
         CondExpr::Not(inner) => !eval_cond(inner, vars, aliases, funcs),
         CondExpr::Paren(inner) => eval_cond(inner, vars, aliases, funcs),
         CondExpr::Unary(op, word) => {
-            if op == "-v" || op == "-R" {
+            if op == "-R" {
+                let name = crate::sfsh::parser::word_str(word);
+                return vars.namerefs.contains_key(&name);
+            }
+            if op == "-v" {
                 let name = crate::sfsh::parser::word_str(word);
                 if let Some((base, idx)) = name
                     .find('[')
