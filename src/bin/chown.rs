@@ -144,6 +144,20 @@ fn get_gid_from_id(gid: u32) -> Option<String> {
     }
 }
 
+// Rust appends " (os error N)" to io::Error::to_string(); GNU coreutils do not.
+fn gnu_io_error(e: &std::io::Error) -> String {
+    let text = e.to_string();
+    match text.rfind(" (os error ") {
+        Some(pos) if text.ends_with(')') => text[..pos].to_string(),
+        _ => text,
+    }
+}
+
+fn usage_error(message: &str) {
+    eprintln!("chown: {}", message);
+    eprintln!("Try 'chown --help' for more information.");
+}
+
 fn main() -> ExitCode {
     let mut opts = Options {
         recursive: false,
@@ -228,7 +242,7 @@ fn main() -> ExitCode {
             if s == "--reference" {
                 i += 1;
                 if i >= args.len() {
-                    eprintln!("chown: option '--reference' requires an argument");
+                    usage_error("option '--reference' requires an argument");
                     return ExitCode::from(1);
                 }
                 opts.reference = Some(args[i].clone());
@@ -243,7 +257,7 @@ fn main() -> ExitCode {
             }
 
             if s.starts_with("--") {
-                eprintln!("chown: unrecognized option '{}'", s);
+                usage_error(&format!("unrecognized option '{}'", s));
                 return ExitCode::from(1);
             }
 
@@ -291,8 +305,11 @@ fn main() -> ExitCode {
     }
 
     if files.is_empty() {
-        eprintln!("chown: missing operand");
-        eprintln!("Try 'chown --help' for more information.");
+        if let Some(s) = &spec {
+            usage_error(&format!("missing operand after '{}'", s.to_string_lossy()));
+        } else {
+            usage_error("missing operand");
+        }
         return ExitCode::from(1);
     }
 
@@ -307,16 +324,22 @@ fn main() -> ExitCode {
             }
             Err(e) => {
                 eprintln!(
-                    "chown: cannot access reference file '{}': {}",
+                    "chown: failed to get attributes of '{}': {}",
                     Path::new(reference).display(),
-                    e
+                    gnu_io_error(&e)
                 );
                 return ExitCode::from(1);
             }
         }
     } else if let Some(ref spec_os) = spec {
         let spec_str = spec_os.to_string_lossy();
-        let separator = spec_str.find(':').or_else(|| spec_str.find('.'));
+        let colon = spec_str.find(':');
+        let dot = spec_str.find('.');
+        let separator = colon.or(dot);
+
+        if dot.is_some() && colon.is_none() {
+            eprintln!("chown: warning: '.' should be ':': '{}'", spec_str);
+        }
 
         if let Some(pos) = separator {
             let owner = &spec_str[..pos];
@@ -326,7 +349,7 @@ fn main() -> ExitCode {
                 match get_uid(OsStr::new(owner)) {
                     Some(uid) => target_uid = Some(uid),
                     None => {
-                        eprintln!("chown: invalid user: '{}'", owner);
+                        eprintln!("chown: invalid user: '{}'", spec_str);
                         return ExitCode::from(1);
                     }
                 }
@@ -336,7 +359,7 @@ fn main() -> ExitCode {
                 match get_gid(OsStr::new(group)) {
                     Some(gid) => target_gid = Some(gid),
                     None => {
-                        eprintln!("chown: invalid group: '{}'", group);
+                        eprintln!("chown: invalid group: '{}'", spec_str);
                         return ExitCode::from(1);
                     }
                 }
@@ -355,7 +378,12 @@ fn main() -> ExitCode {
         }
     }
 
-    if target_uid.is_none() && target_gid.is_none() && opts.reference.is_none() {
+    // A bare ':' is a valid no-op specification in GNU chown.
+    if target_uid.is_none()
+        && target_gid.is_none()
+        && opts.reference.is_none()
+        && spec.as_deref() != Some(OsStr::new(":"))
+    {
         eprintln!(
             "chown: missing operand after '{}'",
             spec.as_ref()
@@ -413,7 +441,11 @@ fn chown_path(
                 }
                 Err(e) => {
                     if !opts.quiet {
-                        eprintln!("chown: reading directory '{}': {}", path.display(), e);
+                        eprintln!(
+                            "chown: reading directory '{}': {}",
+                            path.display(),
+                            gnu_io_error(&e)
+                        );
                     }
                     rc = 1;
                 }
@@ -435,7 +467,11 @@ fn chown_one(path: &Path, opts: &Options, target_uid: Option<u32>, target_gid: O
         Ok(m) => m,
         Err(e) => {
             if !opts.quiet {
-                eprintln!("chown: cannot access '{}': {}", path.display(), e);
+                eprintln!(
+                    "chown: cannot access '{}': {}",
+                    path.display(),
+                    gnu_io_error(&e)
+                );
             }
             return 1;
         }
@@ -484,10 +520,24 @@ fn chown_one(path: &Path, opts: &Options, target_uid: Option<u32>, target_gid: O
                 eprintln!(
                     "chown: changing ownership of '{}': {}",
                     path.display(),
-                    std::io::Error::last_os_error()
+                    gnu_io_error(&std::io::Error::last_os_error())
                 );
             }
             return 1;
+        }
+    } else if opts.verbose {
+        let user = get_uid_from_id(old_uid).unwrap_or_else(|| old_uid.to_string());
+        let group = get_gid_from_id(old_gid).unwrap_or_else(|| old_gid.to_string());
+        match (target_uid, target_gid) {
+            (Some(_), Some(_)) => println!(
+                "ownership of '{}' retained as {}:{}",
+                path.display(),
+                user,
+                group
+            ),
+            (Some(_), None) => println!("ownership of '{}' retained as {}", path.display(), user),
+            (None, Some(_)) => println!("group of '{}' retained as {}", path.display(), group),
+            (None, None) => println!("ownership of '{}' retained", path.display()),
         }
     }
 

@@ -76,7 +76,10 @@ fn parse_args() -> Result<Options, String> {
                 continue;
             }
             if arg == "--reference" {
-                opts.reference = Some(args.next().ok_or("--reference requires argument")?);
+                opts.reference = Some(
+                    args.next()
+                        .ok_or("option '--reference' requires an argument")?,
+                );
                 continue;
             }
             if arg.starts_with("--reference=") {
@@ -85,15 +88,24 @@ fn parse_args() -> Result<Options, String> {
             }
 
             if arg == "-r" {
-                opts.reference = Some(args.next().ok_or("-r requires argument")?);
+                opts.reference = Some(
+                    args.next()
+                        .ok_or("option requires an argument -- 'r'")?,
+                );
                 continue;
             }
             if arg == "-t" {
-                opts.timestamp = Some(args.next().ok_or("-t requires argument")?);
+                opts.timestamp = Some(
+                    args.next()
+                        .ok_or("option requires an argument -- 't'")?,
+                );
                 continue;
             }
             if arg == "-d" {
-                opts.date_string = Some(args.next().ok_or("-d requires argument")?);
+                opts.date_string = Some(
+                    args.next()
+                        .ok_or("option requires an argument -- 'd'")?,
+                );
                 continue;
             }
 
@@ -117,51 +129,72 @@ fn parse_args() -> Result<Options, String> {
     Ok(opts)
 }
 
-fn parse_timestamp(s: &str) -> Result<i64, String> {
-    let (datetime_part, sec_part) = if let Some(dot) = s.find('.') {
-        (&s[..dot], &s[dot + 1..])
+fn invalid_date(s: &str) -> String {
+    format!("invalid date format '{}'", s)
+}
+
+// Rust appends " (os error N)" to io::Error::to_string(); GNU coreutils do not.
+fn gnu_io_error(e: &io::Error) -> String {
+    let text = e.to_string();
+    match text.rfind(" (os error ") {
+        Some(pos) if text.ends_with(')') => text[..pos].to_string(),
+        _ => text,
+    }
+}
+
+fn days_in_month(year: i32, month: i32) -> i32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+        2 => 28,
+        _ => 0,
+    }
+}
+
+// -t uses [[CC]YY]MMDDhhmm[.ss]. GNU maps two-digit years 69..99 to 19xx
+// and 00..68 to 20xx, and rejects out-of-range rather than normalizing them
+// through mktime.
+fn parse_timestamp(s: &str) -> Result<DateTime, String> {
+    let (datetime_part, sec_part, has_fraction) = if let Some(dot) = s.find('.') {
+        (&s[..dot], &s[dot + 1..], true)
     } else {
-        (s, "0")
+        (s, "0", false)
     };
 
     let len = datetime_part.len();
-    if len < 8 || len > 12 {
-        return Err("invalid date format".into());
+    let year_field = match len {
+        8 => None,
+        10 => Some(&datetime_part[0..2]),
+        12 => Some(&datetime_part[0..4]),
+        _ => return Err(invalid_date(s)),
+    };
+    if has_fraction && !(sec_part.len() == 2 && sec_part.bytes().all(|b| b.is_ascii_digit())) {
+        return Err(invalid_date(s));
     }
 
-    let (year, month, day, hour, minute) = match len {
-        8 => (
-            None,
-            &datetime_part[0..2],
-            &datetime_part[2..4],
-            &datetime_part[4..6],
-            &datetime_part[6..8],
-        ),
-        10 => (
-            Some(&datetime_part[0..2]),
-            &datetime_part[2..4],
-            &datetime_part[4..6],
-            &datetime_part[6..8],
-            &datetime_part[8..10],
-        ),
-        12 => (
-            Some(&datetime_part[0..4]),
-            &datetime_part[4..6],
-            &datetime_part[6..8],
-            &datetime_part[8..10],
-            &datetime_part[10..12],
-        ),
-        _ => return Err("invalid date format".into()),
-    };
+    let month = &datetime_part[len - 8..len - 6];
+    let day = &datetime_part[len - 6..len - 4];
+    let hour = &datetime_part[len - 4..len - 2];
+    let minute = &datetime_part[len - 2..len];
 
-    let month: i32 = month.parse().map_err(|_| "invalid month")?;
-    let day: i32 = day.parse().map_err(|_| "invalid day")?;
-    let hour: i32 = hour.parse().map_err(|_| "invalid hour")?;
-    let minute: i32 = minute.parse().map_err(|_| "invalid minute")?;
-    let sec: i32 = sec_part.parse().map_err(|_| "invalid seconds")?;
+    let month: i32 = month.parse().map_err(|_| invalid_date(s))?;
+    let day: i32 = day.parse().map_err(|_| invalid_date(s))?;
+    let hour: i32 = hour.parse().map_err(|_| invalid_date(s))?;
+    let minute: i32 = minute.parse().map_err(|_| invalid_date(s))?;
+    let sec: i32 = sec_part.parse().map_err(|_| invalid_date(s))?;
 
-    let year = if let Some(y) = year {
-        y.parse().map_err(|_| "invalid year")?
+    let year = if let Some(y) = year_field {
+        let y: i32 = y.parse().map_err(|_| invalid_date(s))?;
+        if len == 10 {
+            if y >= 69 {
+                1900 + y
+            } else {
+                2000 + y
+            }
+        } else {
+            y
+        }
     } else {
         let now = SystemTime::now();
         let duration = now.duration_since(std::time::UNIX_EPOCH).unwrap();
@@ -172,6 +205,15 @@ fn parse_timestamp(s: &str) -> Result<i64, String> {
         }
         tm.tm_year + 1900
     };
+
+    if !(1..=12).contains(&month)
+        || !(1..=days_in_month(year, month)).contains(&day)
+        || hour > 23
+        || minute > 59
+        || sec > 59
+    {
+        return Err(invalid_date(s));
+    }
 
     let mut tm = unsafe { std::mem::zeroed::<libc::tm>() };
     tm.tm_sec = sec;
@@ -184,9 +226,12 @@ fn parse_timestamp(s: &str) -> Result<i64, String> {
 
     let timestamp = unsafe { libc::mktime(&mut tm) };
     if timestamp == -1 {
-        return Err("invalid date".into());
+        return Err(invalid_date(s));
     }
-    Ok(timestamp as i64)
+    Ok(DateTime {
+        secs: timestamp as i64,
+        nanos: 0,
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -536,23 +581,54 @@ fn parse_relative(s: &str, base: DateTime) -> Option<DateTime> {
     })
 }
 
-fn parse_date_string(s: &str) -> Result<i64, String> {
+// A signed numeric token after a time is a timezone offset for GNU's date
+// parser: "2020-01-02 03:04:05 +1 day" means 02:04:05 UTC plus one day.
+fn timezone_token_seconds(token: &str) -> Option<i64> {
+    let bytes = token.as_bytes();
+    if bytes.len() < 2 || (bytes[0] != b'+' && bytes[0] != b'-') {
+        return None;
+    }
+    let body = &token[1..];
+    if !body.bytes().all(|b| b.is_ascii_digit() || b == b':') {
+        return None;
+    }
+    let digits: String = body.chars().filter(|c| c.is_ascii_digit()).collect();
+    let (hh, mm) = match digits.len() {
+        1 => (digits.parse::<i64>().ok()?, 0),
+        2 => (digits[..2].parse::<i64>().ok()?, 0),
+        4 => (
+            digits[..2].parse::<i64>().ok()?,
+            digits[2..].parse::<i64>().ok()?,
+        ),
+        _ => return None,
+    };
+    if hh > 23 || mm > 59 {
+        return None;
+    }
+    let sign = if bytes[0] == b'-' { -1 } else { 1 };
+    Some(sign * (hh * 3600 + mm * 60))
+}
+
+fn parse_date_string(s: &str) -> Result<DateTime, String> {
     let s = s.trim();
     if let Some(epoch) = s.strip_prefix('@') {
-        let (whole, _frac) = match epoch.split_once('.') {
-            Some((a, b)) => (a, b),
-            None => (epoch, ""),
-        };
-        let secs: i64 = whole.parse().map_err(|_| "invalid date".to_string())?;
-        return Ok(secs);
+        let (whole, mut nanos) = split_fraction(epoch);
+        let mut secs: i64 = whole.parse().map_err(|_| invalid_date(s))?;
+        // GNU normalizes negative fractional epochs to floor seconds plus a
+        // positive nanosecond remainder: @-1.25 is -2 sec + 750 ms.
+        if whole.starts_with('-') && nanos > 0 {
+            secs -= 1;
+            nanos = 1_000_000_000 - nanos;
+        }
+        return Ok(DateTime { secs, nanos });
     }
 
     let base = now_dt();
     if let Some(dt) = parse_absolute(s) {
-        return Ok(dt.secs);
+        return Ok(dt);
     }
     if let Some(dt) = parse_relative(s, base) {
-        return Ok(dt.secs);
+        return Ok(dt);
     }
 
     // Combination: absolute prefix + relative suffix, e.g. "2020-03-01 yesterday"
@@ -561,13 +637,35 @@ fn parse_date_string(s: &str) -> Result<i64, String> {
         let prefix = tokens[..split].join(" ");
         let suffix = tokens[split..].join(" ");
         if let Some(abs) = parse_absolute(&prefix) {
+            if prefix.contains(':') {
+                let parts: Vec<&str> = suffix.split_whitespace().collect();
+                if parts.len() >= 2 {
+                    if let Some(zone) = timezone_token_seconds(parts[0]) {
+                        let shifted = DateTime {
+                            secs: abs.secs - zone,
+                            nanos: abs.nanos,
+                        };
+                        let rest = parts[1..].join(" ");
+                        let expanded = if rest.split_whitespace().count() == 1
+                            && unit_seconds(&rest, shifted).is_some()
+                        {
+                            format!("1 {}", rest)
+                        } else {
+                            rest
+                        };
+                        if let Some(dt) = parse_relative(&expanded, shifted) {
+                            return Ok(dt);
+                        }
+                    }
+                }
+            }
             if let Some(dt) = parse_relative(&suffix, abs) {
-                return Ok(dt.secs);
+                return Ok(dt);
             }
         }
     }
 
-    Err("invalid date".into())
+    Err(invalid_date(s))
 }
 
 fn main() -> ExitCode {
@@ -580,17 +678,30 @@ fn main() -> ExitCode {
         }
     };
 
-    let (atime, mtime) = if let Some(ref r) = opts.reference {
+    let (atime, mtime): (DateTime, DateTime) = if let Some(ref r) = opts.reference {
         match fs::metadata(r) {
-            Ok(meta) => (meta.atime(), meta.mtime()),
+            Ok(meta) => (
+                DateTime {
+                    secs: meta.atime(),
+                    nanos: meta.atime_nsec(),
+                },
+                DateTime {
+                    secs: meta.mtime(),
+                    nanos: meta.mtime_nsec(),
+                },
+            ),
             Err(e) => {
-                eprintln!("touch: failed to get attributes of '{}': {}", r, e);
+                eprintln!(
+                    "touch: failed to get attributes of '{}': {}",
+                    r,
+                    gnu_io_error(&e)
+                );
                 return ExitCode::from(1);
             }
         }
     } else if let Some(ref t) = opts.timestamp {
         match parse_timestamp(t) {
-            Ok(ts) => (ts, ts),
+            Ok(dt) => (dt, dt),
             Err(e) => {
                 eprintln!("touch: {}", e);
                 return ExitCode::from(1);
@@ -598,7 +709,7 @@ fn main() -> ExitCode {
         }
     } else if let Some(ref d) = opts.date_string {
         match parse_date_string(d) {
-            Ok(ts) => (ts, ts),
+            Ok(dt) => (dt, dt),
             Err(e) => {
                 eprintln!("touch: {}", e);
                 return ExitCode::from(1);
@@ -607,8 +718,16 @@ fn main() -> ExitCode {
     } else {
         let now = SystemTime::now();
         let duration = now.duration_since(std::time::UNIX_EPOCH).unwrap();
-        let secs = duration.as_secs() as i64;
-        (secs, secs)
+        (
+            DateTime {
+                secs: duration.as_secs() as i64,
+                nanos: duration.subsec_nanos() as i64,
+            },
+            DateTime {
+                secs: duration.as_secs() as i64,
+                nanos: duration.subsec_nanos() as i64,
+            },
+        )
     };
 
     let mut had_error = false;
@@ -636,17 +755,31 @@ fn main() -> ExitCode {
             // With neither -a nor -m both times change; with both, both change.
             let change_access = opts.access || !opts.modification;
             let change_modification = opts.modification || !opts.access;
-            let new_atime = if change_access { atime } else { m.atime() };
-            let new_mtime = if change_modification { mtime } else { m.mtime() };
+            let new_atime = if change_access {
+                atime
+            } else {
+                DateTime {
+                    secs: m.atime(),
+                    nanos: m.atime_nsec(),
+                }
+            };
+            let new_mtime = if change_modification {
+                mtime
+            } else {
+                DateTime {
+                    secs: m.mtime(),
+                    nanos: m.mtime_nsec(),
+                }
+            };
 
             let times = [
                 libc::timespec {
-                    tv_sec: new_atime,
-                    tv_nsec: 0,
+                    tv_sec: new_atime.secs,
+                    tv_nsec: new_atime.nanos as libc::c_long,
                 },
                 libc::timespec {
-                    tv_sec: new_mtime,
-                    tv_nsec: 0,
+                    tv_sec: new_mtime.secs,
+                    tv_nsec: new_mtime.nanos as libc::c_long,
                 },
             ];
             let c_file = match CString::new(file.as_bytes()) {
@@ -669,18 +802,18 @@ fn main() -> ExitCode {
                 Ok(f) => {
                     let times = [
                         libc::timespec {
-                            tv_sec: atime,
-                            tv_nsec: 0,
+                            tv_sec: atime.secs,
+                            tv_nsec: atime.nanos as libc::c_long,
                         },
                         libc::timespec {
-                            tv_sec: mtime,
-                            tv_nsec: 0,
+                            tv_sec: mtime.secs,
+                            tv_nsec: mtime.nanos as libc::c_long,
                         },
                     ];
                     unsafe { libc::futimens(f.as_raw_fd(), times.as_ptr()) }
                 }
                 Err(e) => {
-                    eprintln!("touch: cannot touch '{}': {}", file, e);
+                    eprintln!("touch: cannot touch '{}': {}", file, gnu_io_error(&e));
                     had_error = true;
                     continue;
                 }
@@ -689,7 +822,7 @@ fn main() -> ExitCode {
 
         if res < 0 {
             let err = io::Error::last_os_error();
-            eprintln!("touch: setting times of '{}': {}", file, err);
+            eprintln!("touch: setting times of '{}': {}", file, gnu_io_error(&err));
             had_error = true;
         }
     }

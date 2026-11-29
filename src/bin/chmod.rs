@@ -120,7 +120,7 @@ fn main() -> ExitCode {
                 i += 1;
 
                 if i >= args.len() {
-                    eprintln!("chmod: option '--reference' requires an argument");
+                    usage_error("option '--reference' requires an argument");
                     return ExitCode::from(1);
                 }
 
@@ -136,7 +136,7 @@ fn main() -> ExitCode {
             }
 
             if s.starts_with("--") {
-                eprintln!("chmod: unrecognized option '{}'", s);
+                usage_error(&format!("unrecognized option '{}'", s));
                 return ExitCode::from(1);
             }
 
@@ -186,8 +186,14 @@ fn main() -> ExitCode {
     }
 
     if files.is_empty() {
-        eprintln!("chmod: missing operand");
-        eprintln!("Try 'chmod --help' for more information.");
+        if let Some(spec) = &mode {
+            usage_error(&format!(
+                "missing operand after '{}'",
+                Path::new(spec).display()
+            ));
+        } else {
+            usage_error("missing operand");
+        }
         return ExitCode::from(1);
     }
 
@@ -195,7 +201,7 @@ fn main() -> ExitCode {
 
     if let Some(spec) = &mode_str {
         if let Err(e) = parse_mode(spec, 0, false, umask) {
-            eprintln!("chmod: {}", e);
+            usage_error(&e);
             return ExitCode::from(1);
         }
     }
@@ -205,9 +211,9 @@ fn main() -> ExitCode {
             Ok(m) => Some(m.mode() & 0o7777),
             Err(e) => {
                 eprintln!(
-                    "chmod: cannot access reference file '{}': {}",
+                    "chmod: failed to get attributes of '{}': {}",
                     Path::new(reference).display(),
-                    e
+                    gnu_io_error(&e)
                 );
                 return ExitCode::from(1);
             }
@@ -220,7 +226,7 @@ fn main() -> ExitCode {
 
     for file in &files {
         let path = Path::new(file);
-        let r = chmod_path(path, &opts, mode_str.as_deref(), umask, ref_mode);
+        let r = chmod_path(path, &opts, mode_str.as_deref(), umask, ref_mode, true);
 
         if r != 0 {
             rc = r;
@@ -238,12 +244,49 @@ fn get_umask() -> u32 {
     }
 }
 
+// Rust appends " (os error N)" to io::Error::to_string(); GNU coreutils do not.
+fn gnu_io_error(e: &std::io::Error) -> String {
+    let text = e.to_string();
+    match text.rfind(" (os error ") {
+        Some(pos) if text.ends_with(')') => text[..pos].to_string(),
+        _ => text,
+    }
+}
+
+fn usage_error(message: &str) {
+    eprintln!("chmod: {}", message);
+    eprintln!("Try 'chmod --help' for more information.");
+}
+
+// Render the nine permission bits the way GNU chmod's -v/-c diagnostics do,
+// including s/S/t/T glyphs for setuid, setgid and sticky bits.
+fn mode_string(mode: u32) -> String {
+    let mut out = String::with_capacity(9);
+    for (shift, special) in [(6u32, libc::S_ISUID), (3, libc::S_ISGID), (0, libc::S_ISVTX)] {
+        let class = (mode >> shift) & 0o7;
+        out.push(if class & 0o4 != 0 { 'r' } else { '-' });
+        out.push(if class & 0o2 != 0 { 'w' } else { '-' });
+        let exec = class & 0o1 != 0;
+        if mode & special != 0 {
+            match shift {
+                6 => out.push(if exec { 's' } else { 'S' }),
+                3 => out.push(if exec { 's' } else { 'S' }),
+                _ => out.push(if exec { 't' } else { 'T' }),
+            }
+        } else {
+            out.push(if exec { 'x' } else { '-' });
+        }
+    }
+    out
+}
+
 fn chmod_path(
     path: &Path,
     opts: &Options,
     mode_spec: Option<&str>,
     umask: u32,
     ref_mode: Option<u32>,
+    top_level: bool,
 ) -> i32 {
     if opts.recursive && opts.preserve_root && path.as_os_str() == "/" {
         if !opts.quiet {
@@ -254,10 +297,27 @@ fn chmod_path(
         return 1;
     }
 
+    if opts.recursive && !opts.no_dereference && !top_level {
+        // GNU chmod's -R defaults to -P: symlinks found while walking are
+        // neither changed nor traversed. Command-line symlinks are followed.
+        if let Ok(sym) = fs::symlink_metadata(path) {
+            if sym.file_type().is_symlink() {
+                return 0;
+            }
+        }
+    }
+
     let mut rc = chmod_one(path, opts, mode_spec, umask, ref_mode);
 
     if opts.recursive {
-        let sym = match fs::symlink_metadata(path) {
+        // Command-line symlinks are followed even in the default -P mode;
+        // symlinks discovered below this point are skipped above.
+        let meta = if top_level {
+            fs::metadata(path)
+        } else {
+            fs::symlink_metadata(path)
+        };
+        let sym = match meta {
             Ok(m) => m,
             Err(_) => return rc,
         };
@@ -266,7 +326,7 @@ fn chmod_path(
             match fs::read_dir(path) {
                 Ok(entries) => {
                     for entry in entries.flatten() {
-                        let r = chmod_path(&entry.path(), opts, mode_spec, umask, ref_mode);
+                        let r = chmod_path(&entry.path(), opts, mode_spec, umask, ref_mode, false);
 
                         if r != 0 {
                             rc = r;
@@ -275,7 +335,11 @@ fn chmod_path(
                 }
                 Err(e) => {
                     if !opts.quiet {
-                        eprintln!("chmod: reading directory '{}': {}", path.display(), e);
+                        eprintln!(
+                            "chmod: reading directory '{}': {}",
+                            path.display(),
+                            gnu_io_error(&e)
+                        );
                     }
 
                     rc = 1;
@@ -304,7 +368,11 @@ fn chmod_one(
         Ok(m) => m,
         Err(e) => {
             if !opts.quiet {
-                eprintln!("chmod: cannot access '{}': {}", path.display(), e);
+                eprintln!(
+                    "chmod: cannot access '{}': {}",
+                    path.display(),
+                    gnu_io_error(&e)
+                );
             }
 
             return 1;
@@ -339,21 +407,34 @@ fn chmod_one(
             Ok(()) => {
                 if opts.verbose || opts.changes {
                     println!(
-                        "mode of '{}' changed from {:04o} to {:04o}",
+                        "mode of '{}' changed from {:04o} ({}) to {:04o} ({})",
                         path.display(),
                         old_mode,
-                        new_mode
+                        mode_string(old_mode),
+                        new_mode,
+                        mode_string(new_mode)
                     );
                 }
             }
             Err(e) => {
                 if !opts.quiet {
-                    eprintln!("chmod: changing permissions of '{}': {}", path.display(), e);
+                    eprintln!(
+                        "chmod: changing permissions of '{}': {}",
+                        path.display(),
+                        gnu_io_error(&e)
+                    );
                 }
 
                 return 1;
             }
         }
+    } else if opts.verbose {
+        println!(
+            "mode of '{}' retained as {:04o} ({})",
+            path.display(),
+            old_mode,
+            mode_string(old_mode)
+        );
     }
 
     0
@@ -453,6 +534,32 @@ fn parse_symbolic(spec: &str, current_mode: u32, is_dir: bool, umask: u32) -> Re
             }
 
             chars.next();
+
+            // GNU accepts a single u/g/o after '=' as a source class whose
+            // permission bits are copied into every selected class, e.g.
+            // `g=u` or `ug=g`. Longer forms such as `u=uu` are invalid.
+            if op == '=' {
+                let rest: Vec<char> = chars.clone().collect();
+                if let [who] = rest.as_slice() {
+                    let (src_mask, src_shift) = match who {
+                        'u' => (0o700u32, 6u32),
+                        'g' => (0o070u32, 3u32),
+                        'o' => (0o007u32, 0u32),
+                        _ => (0, 0),
+                    };
+                    if src_mask != 0 {
+                        chars.next();
+                        let bits = (current_mode & src_mask) >> src_shift;
+                        mode &= !who_mask;
+                        for (dst_mask, dst_shift) in [(0o700u32, 6u32), (0o070u32, 3u32), (0o007u32, 0u32)] {
+                            if who_mask & dst_mask != 0 {
+                                mode |= bits << dst_shift;
+                            }
+                        }
+                        continue;
+                    }
+                }
+            }
 
             let mut bits: u32 = 0;
             let mut setuid = false;
