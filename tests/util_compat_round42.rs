@@ -1,4 +1,5 @@
-use std::process::Command;
+use std::io::{BufRead, BufReader, Read};
+use std::process::{Command, Stdio};
 
 fn locale_bin() -> std::path::PathBuf {
     std::path::PathBuf::from(env!("CARGO_BIN_EXE_locale"))
@@ -43,4 +44,26 @@ fn locale_all_lists_installed_locales() {
     let lines: Vec<&str> = out.lines().collect();
     assert_eq!(lines.first(), Some(&"C"));
     assert!(lines.contains(&"POSIX"));
+}
+
+#[test]
+fn locale_ignores_broken_pipe() {
+    let mut child = Command::new(locale_bin())
+        .args(["-k", "LC_CTYPE"])
+        .env("LC_ALL", "C")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut first = String::new();
+        stdout.read_line(&mut first).unwrap();
+        assert!(first.starts_with("ctype-class-names="), "got {:?}", first);
+    }
+    let status = child.wait().unwrap();
+    assert_eq!(status.code(), Some(0));
+    let mut stderr = Vec::new();
+    child.stderr.take().unwrap().read_to_end(&mut stderr).unwrap();
+    assert!(stderr.is_empty(), "got {:?}", String::from_utf8_lossy(&stderr));
 }
