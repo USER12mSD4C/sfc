@@ -1,17 +1,8 @@
 use std::env;
 use std::io::{self, Read, Write};
 
-const HELP: &str = "Usage: tr [OPTION]... SET1 [SET2]\nTranslate, squeeze, and/or delete characters from standard input,\nwriting to standard output.\n\n  -c, --complement    use the complement of SET1\n  -d, --delete        delete characters in SET1, do not translate\n  -s, --squeeze-repeats\n                      replace each input sequence of a repeated character\n                      that is listed in SET1 with a single occurrence\n  -t, --truncate-set1 first truncate SET1 to length of SET2\n      --help          display this help and exit\n      --version       output version information and exit\n";
+const HELP: &str = "Usage: tr [OPTION]... SET1 [SET2]\nTranslate, squeeze, and/or delete characters from standard input,\nwriting to standard output.\n\n  -c, -C, --complement\n                      use the complement of SET1\n  -d, --delete        delete characters in SET1, do not translate\n  -s, --squeeze-repeats\n                      replace each input sequence of a repeated character\n                      that is listed in SET1 with a single occurrence\n  -t, --truncate-set1 first truncate SET1 to length of SET2\n      --help          display this help and exit\n      --version       output version information and exit\n";
 const VERSION: &str = "tr (sfc) 1.6.0\n";
-
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
 
 fn char_class(name: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
@@ -53,30 +44,21 @@ fn parse_char(arg: &[u8], i: usize) -> (u8, usize) {
         b'a' => (0x07, i + 2),
         b'b' => (0x08, i + 2),
         b'\\' => (b'\\', i + 2),
-        b'0' => {
-            let mut val = 0u16;
+        // GNU tr reads \NNN as one to three octal digits, counting the digit
+        // immediately after the backslash.  So \101 is 'A' but \0101 is
+        // backspace (octal 010) followed by a literal '1'.
+        b'0'..=b'7' => {
+            let mut val = (arg[i + 1] - b'0') as u16;
             let mut j = i + 2;
-            let mut count = 0;
+            let mut count = 1;
             while j < arg.len() && count < 3 && (b'0'..=b'7').contains(&arg[j]) {
                 val = val * 8 + (arg[j] - b'0') as u16;
                 j += 1;
                 count += 1;
             }
-            (val as u8, if count > 0 { j } else { i + 2 })
+            (val as u8, j)
         }
-        b'x' => {
-            let mut val = 0u16;
-            let mut j = i + 2;
-            let mut count = 0;
-            while j < arg.len() && count < 2 {
-                if let Some(v) = hex_val(arg[j]) {
-                    val = val * 16 + v as u16;
-                    j += 1;
-                    count += 1;
-                } else { break; }
-            }
-            if count > 0 { (val as u8, j) } else { (b'x', i + 2) }
-        }
+        // GNU coreutils 9.11 does not implement \xHH: \x is just a literal x.
         c => (c, i + 2),
     }
 }
@@ -87,23 +69,111 @@ struct ParsedSet {
     repeat: Option<(u8, Option<usize>)>,
 }
 
-fn parse_set(arg: &[u8]) -> Result<ParsedSet, String> {
+// One parsed element of a set.  `single` is present when the element denotes
+// exactly one byte, which makes it usable as a range endpoint.
+struct SetItem {
+    expanded: Vec<u8>,
+    single: Option<u8>,
+    next: usize,
+}
+
+fn find_closing(arg: &[u8], start: usize, needle: &[u8]) -> Option<usize> {
+    arg[start..].windows(needle.len()).position(|w| w == needle)
+}
+
+fn parse_item(arg: &[u8], i: usize) -> Result<SetItem, String> {
+    // [=CHAR=] equivalence class.  In the C locale each character is its own
+    // equivalence class, so this expands to the single character.
+    if arg[i] == b'[' && i + 1 < arg.len() && arg[i + 1] == b'=' {
+        if let Some(rel) = find_closing(arg, i + 2, b"=]") {
+            let content = &arg[i + 2..i + 2 + rel];
+            if !content.is_empty() {
+                let (c, used) = parse_char(content, 0);
+                if used == content.len() {
+                    // GNU does not accept an equivalence class as a range
+                    // endpoint; a following '-' is treated literally.
+                    return Ok(SetItem {
+                        expanded: vec![c],
+                        single: None,
+                        next: i + 2 + rel + 2,
+                    });
+                }
+            }
+        }
+    }
+
+    // [:name:] character class.  Unknown names are errors in GNU tr.
+    if arg[i] == b'[' && i + 1 < arg.len() && arg[i + 1] == b':' {
+        if let Some(rel) = find_closing(arg, i + 2, b":]") {
+            let class = &arg[i + 2..i + 2 + rel];
+            let chars = char_class(class);
+            if chars.is_empty() {
+                return Err(format!(
+                    "invalid character class '{}'",
+                    String::from_utf8_lossy(class)
+                ));
+            }
+            return Ok(SetItem {
+                expanded: chars,
+                single: None,
+                next: i + 2 + rel + 2,
+            });
+        }
+    }
+
+    if arg[i] == b'\\' && i + 1 < arg.len() {
+        let (c, next) = parse_char(arg, i);
+        return Ok(SetItem {
+            expanded: vec![c],
+            single: Some(c),
+            next,
+        });
+    }
+
+    Ok(SetItem {
+        expanded: vec![arg[i]],
+        single: Some(arg[i]),
+        next: i + 1,
+    })
+}
+
+fn parse_repeat_count(digits: &[u8]) -> Result<usize, String> {
+    // GNU tr treats the repeat count as octal when it starts with '0'.
+    let radix: u32 = if digits.first() == Some(&b'0') { 8 } else { 10 };
+    let mut n: usize = 0;
+    for &d in digits {
+        let v = (d - b'0') as u32;
+        if v >= radix {
+            return Err("invalid repeat count".into());
+        }
+        n = n.saturating_mul(radix as usize).saturating_add(v as usize);
+    }
+    Ok(n)
+}
+
+fn parse_set(arg: &[u8], is_set1: bool) -> Result<ParsedSet, String> {
     let mut expanded = Vec::new();
     let mut repeat = None;
     let mut i = 0;
     while i < arg.len() {
-        // [c*n] repeat notation
+        // [c*N] repeat notation is only allowed in SET2.
         if arg[i] == b'[' && i + 2 < arg.len() {
             let (c, after_c) = parse_char(arg, i + 1);
             if after_c < arg.len() && arg[after_c] == b'*' {
                 let mut j = after_c + 1;
-                let mut num = String::new();
                 while j < arg.len() && arg[j].is_ascii_digit() {
-                    num.push(arg[j] as char);
                     j += 1;
                 }
                 if j < arg.len() && arg[j] == b']' {
-                    let count = if num.is_empty() { None } else { Some(num.parse().map_err(|_| "invalid repeat count")?) };
+                    if is_set1 {
+                        return Err("the [c*] repeat construct may not appear in string1".into());
+                    }
+                    let digits = &arg[after_c + 1..j];
+                    let count = if digits.is_empty() {
+                        None
+                    } else {
+                        Some(parse_repeat_count(digits)?)
+                    };
                     repeat = Some((c, count));
                     i = j + 1;
                     continue;
@@ -111,41 +181,27 @@ fn parse_set(arg: &[u8]) -> Result<ParsedSet, String> {
             }
         }
 
-        // Character classes [:name:]
-        if arg[i] == b'[' && i + 1 < arg.len() && arg[i + 1] == b':' {
-            if let Some(rel) = arg[i + 2..].windows(2).position(|w| w == b":]") {
-                let class = &arg[i + 2..i + 2 + rel];
-                let chars = char_class(class);
-                if !chars.is_empty() {
-                    expanded.extend(chars);
-                    i += 2 + rel + 2;
+        let item = parse_item(arg, i)?;
+        // Ranges may use escaped endpoints because they parse to a single
+        // byte; multi-byte classes and equivalence classes are literal here.
+        if let Some(start) = item.single {
+            if item.next + 1 < arg.len() && arg[item.next] == b'-' {
+                let end_item = parse_item(arg, item.next + 1)?;
+                if let Some(end) = end_item.single {
+                    if start > end {
+                        return Err(format!(
+                            "range-endpoints of '{}-{}' are in reverse collating sequence order",
+                            start as char, end as char
+                        ));
+                    }
+                    expanded.extend(start..=end);
+                    i = end_item.next;
                     continue;
                 }
             }
         }
-
-        // Backslash escapes (must be parsed before range detection).
-        if arg[i] == b'\\' && i + 1 < arg.len() {
-            let (c, next) = parse_char(arg, i);
-            expanded.push(c);
-            i = next;
-            continue;
-        }
-
-        // Ranges a-z. Reversed ranges are an error in GNU tr.
-        if i + 2 < arg.len() && arg[i + 1] == b'-' {
-            let start = arg[i];
-            let end = arg[i + 2];
-            if start > end {
-                return Err(format!("range-endpoints of '{}-{}' are in reverse collating sequence order", start as char, end as char));
-            }
-            expanded.extend(start..=end);
-            i += 3;
-            continue;
-        }
-
-        expanded.push(arg[i]);
-        i += 1;
+        expanded.extend(item.expanded);
+        i = item.next;
     }
     Ok(ParsedSet { chars: expanded, repeat })
 }
@@ -195,7 +251,7 @@ fn main() -> io::Result<()> {
                 "--" => end_of_opts = true,
                 "--help" => { print!("{HELP}"); return Ok(()); }
                 "--version" => { print!("{VERSION}"); return Ok(()); }
-                "-c" | "--complement" => flags.complement = true,
+                "-c" | "-C" | "--complement" => flags.complement = true,
                 "-d" | "--delete" => flags.delete = true,
                 "-s" | "--squeeze-repeats" => flags.squeeze = true,
                 "-t" | "--truncate-set1" => flags.truncate = true,
@@ -211,7 +267,7 @@ fn main() -> io::Result<()> {
                     let mut valid = true;
                     for c in s[1..].chars() {
                         match c {
-                            'c' => flags.complement = true,
+                            'c' | 'C' => flags.complement = true,
                             'd' => flags.delete = true,
                             's' => flags.squeeze = true,
                             't' => flags.truncate = true,
@@ -255,12 +311,12 @@ fn main() -> io::Result<()> {
         std::process::exit(1);
     }
 
-    let mut set1 = match parse_set(&raw_sets[0]) {
+    let mut set1 = match parse_set(&raw_sets[0], true) {
         Ok(s) => s,
         Err(e) => { eprintln!("tr: {}", e); std::process::exit(1); }
     };
     let mut set2 = if raw_sets.len() > 1 {
-        match parse_set(&raw_sets[1]) {
+        match parse_set(&raw_sets[1], false) {
             Ok(s) => s,
             Err(e) => { eprintln!("tr: {}", e); std::process::exit(1); }
         }
