@@ -2,7 +2,8 @@
 use std::env;
 use std::fs;
 use std::io;
-use std::path::PathBuf;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 const VERSION: &str = "rm (sfc coreutils) 1.6.0";
@@ -15,6 +16,7 @@ Remove (unlink) the FILE(s).\n\
   -r, -R, --recursive          remove directories and their contents recursively\n\
   -d, --dir                    remove empty directories\n\
   -v, --verbose                explain what is being done\n\
+      --one-file-system        stay on the same file system\n\
       --preserve-root          do not remove '/' (default)\n\
       --no-preserve-root       do not treat '/' specially\n\
       --help     display this help and exit\n\
@@ -28,6 +30,7 @@ struct Options {
     dir: bool,
     verbose: bool,
     preserve_root: bool,
+    one_file_system: bool,
     paths: Vec<PathBuf>,
 }
 
@@ -40,6 +43,7 @@ fn parse_args() -> Result<Options, String> {
         dir: false,
         verbose: false,
         preserve_root: true,
+        one_file_system: false,
         paths: Vec::new(),
     };
 
@@ -66,6 +70,10 @@ fn parse_args() -> Result<Options, String> {
             }
             if arg == "--no-preserve-root" {
                 opts.preserve_root = false;
+                continue;
+            }
+            if arg == "--one-file-system" {
+                opts.one_file_system = true;
                 continue;
             }
 
@@ -101,6 +109,24 @@ fn parse_args() -> Result<Options, String> {
         return Err("missing operand".into());
     }
     Ok(opts)
+}
+
+/// Recursive removal that does not descend into directories mounted on a
+/// different device, for `--one-file-system`.
+fn remove_tree_one_fs(path: &Path, root_dev: u64) -> io::Result<()> {
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        let child = entry.path();
+        let meta = fs::symlink_metadata(&child)?;
+        if meta.file_type().is_dir() {
+            if meta.dev() == root_dev {
+                remove_tree_one_fs(&child, root_dev)?;
+            }
+        } else {
+            fs::remove_file(&child)?;
+        }
+    }
+    fs::remove_dir(path)
 }
 
 fn main() -> ExitCode {
@@ -151,7 +177,11 @@ fn main() -> ExitCode {
 
                 let res = if m.is_dir() {
                     if opts.recursive {
-                        fs::remove_dir_all(path)
+                        if opts.one_file_system {
+                            remove_tree_one_fs(path, m.dev())
+                        } else {
+                            fs::remove_dir_all(path)
+                        }
                     } else if opts.dir {
                         fs::remove_dir(path)
                     } else {

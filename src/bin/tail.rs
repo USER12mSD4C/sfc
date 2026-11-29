@@ -5,6 +5,7 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 
 const VERSION: &str = "tail (sfc coreutils) 1.6.0";
 const HELP: &str = "Usage: tail [OPTION]... [FILE]...\n\
@@ -15,8 +16,21 @@ Print the last 10 lines of each FILE to standard output.\n\
   -q, --quiet, --silent   never output headers giving file names\n\
   -v, --verbose        always output headers giving file names\n\
   -z, --zero-terminated   line delimiter is NUL, not newline\n\
+  -f, --follow[={NAME|descriptor}]\n\
+                          output appended data as the file grows\n\
+  -F                      same as --follow=name --retry\n\
+  -s, --sleep-interval=N  with -f, sleep for approximately N seconds\n\
+                            (default 0.05) between iterations\n\
+      --retry             keep trying to open a file even if it is\n\
+                            inaccessible when tail starts\n\
       --help     display this help and exit\n\
       --version  output version information and exit";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FollowMode {
+    Descriptor,
+    Name,
+}
 
 struct Options {
     lines: bool,
@@ -25,6 +39,8 @@ struct Options {
     quiet: bool,
     verbose: bool,
     zero: bool,
+    follow: Option<FollowMode>,
+    sleep_ms: u64,
     files: Vec<PathBuf>,
 }
 
@@ -41,6 +57,16 @@ fn parse_count(s: &str) -> Result<(usize, bool), String> {
     }
 }
 
+fn parse_sleep(s: &str) -> Result<u64, String> {
+    let secs: f64 = s
+        .parse()
+        .map_err(|_| format!("invalid number of seconds: '{}'", s))?;
+    if !secs.is_finite() || secs < 0.0 {
+        return Err(format!("invalid number of seconds: '{}'", s));
+    }
+    Ok((secs * 1000.0).round().max(1.0) as u64)
+}
+
 fn parse_args() -> Result<Options, String> {
     let mut opts = Options {
         lines: true,
@@ -49,6 +75,8 @@ fn parse_args() -> Result<Options, String> {
         quiet: false,
         verbose: false,
         zero: false,
+        follow: None,
+        sleep_ms: 50,
         files: Vec::new(),
     };
     let mut args = env::args().skip(1);
@@ -100,6 +128,30 @@ fn parse_args() -> Result<Options, String> {
                 opts.zero = true;
                 continue;
             }
+            if arg == "--retry" {
+                continue;
+            }
+            if arg == "--follow" {
+                opts.follow = Some(FollowMode::Descriptor);
+                continue;
+            }
+            if let Some(rest) = arg.strip_prefix("--follow=") {
+                match rest {
+                    "descriptor" => opts.follow = Some(FollowMode::Descriptor),
+                    "name" => opts.follow = Some(FollowMode::Name),
+                    _ => return Err(format!("invalid argument '{}' for '--follow'", rest)),
+                }
+                continue;
+            }
+            if arg == "--sleep-interval" || arg.starts_with("--sleep-interval=") {
+                let val = if arg == "--sleep-interval" {
+                    args.next().ok_or("--sleep-interval requires arg")?
+                } else {
+                    arg["--sleep-interval=".len()..].to_string()
+                };
+                opts.sleep_ms = parse_sleep(&val)?;
+                continue;
+            }
             if arg.starts_with("-n") {
                 let val = if arg.len() > 2 {
                     arg[2..].to_string()
@@ -124,13 +176,27 @@ fn parse_args() -> Result<Options, String> {
                 opts.lines = false;
                 continue;
             }
-            for c in arg.chars().skip(1) {
-                match c {
+            let chars: Vec<char> = arg.chars().skip(1).collect();
+            let mut i = 0;
+            while i < chars.len() {
+                match chars[i] {
                     'q' => opts.quiet = true,
                     'v' => opts.verbose = true,
                     'z' => opts.zero = true,
-                    _ => return Err(format!("invalid option -- '{}'", c)),
+                    'f' => opts.follow = Some(FollowMode::Descriptor),
+                    'F' => opts.follow = Some(FollowMode::Name),
+                    's' => {
+                        let val = if i + 1 < chars.len() {
+                            chars[i + 1..].iter().collect::<String>()
+                        } else {
+                            args.next().ok_or("-s requires arg")?
+                        };
+                        opts.sleep_ms = parse_sleep(&val)?;
+                        break;
+                    }
+                    _ => return Err(format!("invalid option -- '{}'", chars[i])),
                 }
+                i += 1;
             }
         } else {
             opts.files.push(PathBuf::from(arg));
@@ -322,6 +388,68 @@ fn tail_file_bytes<W: Write>(
     Ok(())
 }
 
+struct FollowState {
+    path: PathBuf,
+    name: String,
+    file: File,
+    header: bool,
+}
+
+fn follow_files(
+    states: &mut [FollowState],
+    mode: FollowMode,
+    w: &mut impl Write,
+    sleep_ms: u64,
+    headers_printed: &mut usize,
+    multiple: bool,
+) -> io::Result<()> {
+    // Start following from the end: initial output has already been printed.
+    for st in states.iter_mut() {
+        let _ = st.file.seek(SeekFrom::End(0));
+    }
+    let mut last_name: Option<String> = None;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        std::thread::sleep(Duration::from_millis(sleep_ms));
+        let mut removed = false;
+        for st in states.iter_mut() {
+            // In name-follow mode (-F / --follow=name), stop when the
+            // watched name disappears. Descriptor mode (-f) keeps reading
+            // the already-open file even after it is unlinked.
+            if mode == FollowMode::Name && !st.path.exists() {
+                eprintln!(
+                    "tail: '{}' has become inaccessible: No such file or directory",
+                    st.name
+                );
+                removed = true;
+                break;
+            }
+            match st.file.read(&mut buf) {
+                Ok(0) => {}
+                Ok(n) => {
+                    // GNU prints a header when output switches to a
+                    // different file; a single -v file keeps only the
+                    // header printed with the initial output.
+                    if st.header && multiple && last_name.as_deref() != Some(st.name.as_str()) {
+                        if *headers_printed > 0 {
+                            writeln!(w)?;
+                        }
+                        writeln!(w, "==> {} <==", st.name)?;
+                        *headers_printed += 1;
+                        last_name = Some(st.name.clone());
+                    }
+                    w.write_all(&buf[..n])?;
+                    w.flush()?;
+                }
+                Err(_) => {}
+            }
+        }
+        if removed {
+            return Ok(());
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let opts = match parse_args() {
         Ok(o) => o,
@@ -342,6 +470,8 @@ fn main() -> ExitCode {
     let multiple = files.len() > 1;
     let mut headers_printed = 0usize;
     let delim = if opts.zero { 0 } else { b'\n' };
+    let mut follow_states: Vec<FollowState> = Vec::new();
+    let mut any_opened = false;
 
     for path in files.iter() {
         let name = if path == &PathBuf::from("-") {
@@ -353,13 +483,20 @@ fn main() -> ExitCode {
         let mut opened = None;
         if path != &PathBuf::from("-") {
             match File::open(path) {
-                Ok(f) => opened = Some(f),
+                Ok(f) => {
+                    opened = Some(f);
+                    any_opened = true;
+                }
                 Err(e) => {
-                    eprintln!("tail: cannot open '{}' for reading: {}", name, e);
+                    let msg = e.to_string();
+                    let msg = msg.split(" (os error ").next().unwrap_or(&msg);
+                    eprintln!("tail: cannot open '{}' for reading: {}", name, msg);
                     had_error = true;
                     continue;
                 }
             }
+        } else {
+            any_opened = true;
         }
 
         let print_header = (multiple && !opts.quiet) || opts.verbose;
@@ -380,18 +517,55 @@ fn main() -> ExitCode {
                 tail_bytes_stdin(&mut r, &mut w, opts.count, opts.from_start)
             }
         } else {
-            let mut f = opened.unwrap();
+            let f = opened.as_mut().unwrap();
             if opts.lines {
-                tail_file_lines(&mut f, &mut w, opts.count, opts.from_start, delim)
+                tail_file_lines(f, &mut w, opts.count, opts.from_start, delim)
             } else {
-                tail_file_bytes(&mut f, &mut w, opts.count, opts.from_start)
+                tail_file_bytes(f, &mut w, opts.count, opts.from_start)
             }
         };
         if let Err(e) = res {
             eprintln!("tail: error reading '{}': {}", name, e);
             had_error = true;
         }
+        if opts.follow.is_some()
+            && path != &PathBuf::from("-")
+            && !follow_states.iter().any(|st| st.path == *path)
+        {
+            if let Some(file) = opened {
+                follow_states.push(FollowState {
+                    path: path.clone(),
+                    name,
+                    file,
+                    header: print_header,
+                });
+            }
+        }
     }
+
+    if had_error && !any_opened {
+        eprintln!("tail: no files remaining");
+    }
+
+    // Make sure the initial output is visible before blocking in the poll loop.
+    let _ = w.flush();
+
+    if let Some(mode) = opts.follow {
+        if !follow_states.is_empty() {
+            if let Err(e) = follow_files(
+                &mut follow_states,
+                mode,
+                &mut w,
+                opts.sleep_ms,
+                &mut headers_printed,
+                multiple,
+            ) {
+                eprintln!("tail: error following: {}", e);
+                had_error = true;
+            }
+        }
+    }
+
     if had_error {
         ExitCode::from(1)
     } else {

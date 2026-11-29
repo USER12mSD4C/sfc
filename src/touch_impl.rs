@@ -189,31 +189,384 @@ fn parse_timestamp(s: &str) -> Result<i64, String> {
     Ok(timestamp as i64)
 }
 
-fn parse_date_string(s: &str) -> Result<i64, String> {
-    let formats = [
-        "%Y-%m-%d %H:%M:%S",
-        "%Y-%m-%dT%H:%M:%S",
-        "%Y-%m-%d %H:%M",
-        "%Y-%m-%dT%H:%M",
-        "%Y-%m-%d",
-        "%d %b %Y %H:%M:%S",
-        "%d %b %Y %H:%M",
-        "%d %b %Y",
-    ];
+#[derive(Clone, Copy)]
+struct DateTime {
+    secs: i64,
+    nanos: i64,
+}
 
-    let c_str = CString::new(s).unwrap();
-    for fmt in &formats {
-        let c_fmt = CString::new(*fmt).unwrap();
-        let mut tm = unsafe { std::mem::zeroed::<libc::tm>() };
-        let res = unsafe { libc::strptime(c_str.as_ptr(), c_fmt.as_ptr(), &mut tm) };
-        if !res.is_null() {
-            tm.tm_isdst = -1;
-            let timestamp = unsafe { libc::mktime(&mut tm) };
-            if timestamp != -1 {
-                return Ok(timestamp as i64);
+fn now_dt() -> DateTime {
+    let mut ts: libc::timespec = unsafe { std::mem::zeroed() };
+    unsafe {
+        libc::clock_gettime(libc::CLOCK_REALTIME, &mut ts);
+    }
+    DateTime {
+        secs: ts.tv_sec as i64,
+        nanos: ts.tv_nsec as i64,
+    }
+}
+
+fn to_tm_local(dt: DateTime) -> libc::tm {
+    let t = dt.secs as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    unsafe {
+        libc::localtime_r(&t, &mut tm);
+    }
+    tm
+}
+
+fn midnight_local(dt: DateTime) -> DateTime {
+    let mut tm = to_tm_local(dt);
+    tm.tm_hour = 0;
+    tm.tm_min = 0;
+    tm.tm_sec = 0;
+    tm.tm_isdst = -1;
+    DateTime {
+        secs: unsafe { libc::mktime(&mut tm) } as i64,
+        nanos: 0,
+    }
+}
+
+fn weekday_index(name: &str) -> Option<i64> {
+    let n = name.to_ascii_lowercase();
+    let names = [
+        "sunday",
+        "monday",
+        "tuesday",
+        "wednesday",
+        "thursday",
+        "friday",
+        "saturday",
+    ];
+    names.iter().position(|d| *d == n).map(|i| i as i64)
+}
+
+fn nanos_digits(digits: &str) -> i64 {
+    let mut n: i64 = 0;
+    let mut count = 0;
+    for b in digits.bytes().take(9) {
+        if !b.is_ascii_digit() {
+            break;
+        }
+        n = n * 10 + (b - b'0') as i64;
+        count += 1;
+    }
+    while count < 9 {
+        n *= 10;
+        count += 1;
+    }
+    n
+}
+
+fn split_fraction(s: &str) -> (String, i64) {
+    if let Some(dot) = s.find('.') {
+        let before = &s[..dot];
+        if before.chars().last().is_some_and(|c| c.is_ascii_digit()) {
+            let after = &s[dot + 1..];
+            let count = after.chars().take_while(|c| c.is_ascii_digit()).count();
+            if count > 0 {
+                let rest = &after[count..];
+                return (
+                    format!("{before}{rest}"),
+                    nanos_digits(&after[..count]),
+                );
             }
         }
     }
+    (s.to_string(), 0)
+}
+
+fn strip_zone(s: &str) -> (String, Option<i64>) {
+    let t = s.trim();
+    if let Some(head) = t.strip_suffix('Z').or_else(|| t.strip_suffix('z')) {
+        return (head.trim().to_string(), Some(0));
+    }
+    let lower = t.to_ascii_lowercase();
+    for suf in [" utc", " gmt"] {
+        if lower.ends_with(suf) {
+            return (t[..t.len() - suf.len()].trim().to_string(), Some(0));
+        }
+    }
+    if lower == "utc" || lower == "gmt" {
+        return (String::new(), Some(0));
+    }
+    let bytes = t.as_bytes();
+    for i in (1..bytes.len()).rev() {
+        if bytes[i] != b'+' && bytes[i] != b'-' {
+            continue;
+        }
+        let head = &t[..i];
+        if !head.contains(':')
+            && !head.ends_with('T')
+            && !head.chars().last().is_some_and(|c| c.is_whitespace())
+        {
+            continue;
+        }
+        let zone = &t[i + 1..];
+        let compact: String = zone.chars().filter(|c| c.is_ascii_digit()).collect();
+        if compact.len() != 2 && compact.len() != 4 {
+            continue;
+        }
+        if !zone.chars().all(|c| c.is_ascii_digit() || c == ':') {
+            continue;
+        }
+        let hh: i64 = match compact[..2].parse() {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        let mm: i64 = if compact.len() == 4 {
+            match compact[2..].parse() {
+                Ok(v) => v,
+                Err(_) => continue,
+            }
+        } else {
+            0
+        };
+        if hh > 23 || mm > 59 {
+            continue;
+        }
+        let sign = if bytes[i] == b'-' { -1 } else { 1 };
+        return (
+            t[..i].trim().to_string(),
+            Some(sign * (hh * 3600 + mm * 60)),
+        );
+    }
+    (t.to_string(), None)
+}
+
+fn try_strptime(s: &str, pattern: &str) -> Option<libc::tm> {
+    let c_s = CString::new(s.as_bytes()).ok()?;
+    let c_pat = CString::new(pattern).ok()?;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    tm.tm_isdst = -1;
+    let end = unsafe { libc::strptime(c_s.as_ptr(), c_pat.as_ptr(), &mut tm) };
+    if end.is_null() {
+        return None;
+    }
+    let rest = unsafe { std::ffi::CStr::from_ptr(end) }.to_string_lossy();
+    if !rest.trim().is_empty() {
+        return None;
+    }
+    Some(tm)
+}
+
+fn tm_to_epoch(mut tm: libc::tm, zone: Option<i64>) -> i64 {
+    if let Some(z) = zone {
+        let gmtoff = tm.tm_gmtoff as i64;
+        let t = unsafe { libc::timegm(&mut tm) } as i64;
+        t - z - gmtoff
+    } else {
+        tm.tm_isdst = -1;
+        (unsafe { libc::mktime(&mut tm) }) as i64
+    }
+}
+
+fn parse_absolute(s: &str) -> Option<DateTime> {
+    let (s, nanos) = split_fraction(s);
+    let (s, zone) = strip_zone(&s);
+    const PATTERNS: &[&str] = &[
+        "%F %T",
+        "%FT%T",
+        "%F %R",
+        "%FT%R",
+        "%F",
+        "%Y%m%d",
+        "%m/%d/%Y",
+        "%Y/%m/%d",
+        "%b %e %Y",
+        "%B %e %Y",
+        "%e %b %Y",
+        "%e %B %Y",
+        "%b %e %T %Y",
+        "%B %e %T %Y",
+        "%e %b %T %Y",
+        "%e %B %T %Y",
+        "%a %b %e %T %Y",
+        "%A %B %e %T %Y",
+    ];
+    for pattern in PATTERNS {
+        if let Some(tm) = try_strptime(&s, pattern) {
+            let secs = tm_to_epoch(tm, zone);
+            if secs != -1 || s == "1970-01-01 00:00:00" {
+                return Some(DateTime { secs, nanos });
+            }
+        }
+    }
+    None
+}
+
+fn unit_seconds(unit: &str, base: DateTime) -> Option<i64> {
+    let mut u = unit.to_ascii_lowercase();
+    if let Some(head) = u.strip_suffix('s') {
+        u = head.to_string();
+    }
+    match u.as_str() {
+        "second" | "sec" => Some(1),
+        "minute" | "min" => Some(60),
+        "hour" | "hr" => Some(3600),
+        "day" => Some(86_400),
+        "week" => Some(604_800),
+        "month" => {
+            let tm = to_tm_local(base);
+            let year = tm.tm_year + 1900;
+            let month = tm.tm_mon + 1;
+            let (y, m) = if month == 12 { (year + 1, 1) } else { (year, month + 1) };
+            let next = parse_absolute(&format!("{y:04}-{m:02}-01"))?.secs;
+            Some(next - base.secs)
+        }
+        "year" => {
+            let tm = to_tm_local(base);
+            let next = parse_absolute(&format!("{:04}-01-01", tm.tm_year + 1901))?.secs;
+            Some(next - base.secs)
+        }
+        _ => None,
+    }
+}
+
+fn parse_relative(s: &str, base: DateTime) -> Option<DateTime> {
+    let tokens: Vec<&str> = s.split_whitespace().collect();
+    if tokens.is_empty() {
+        return None;
+    }
+    let first = tokens[0].to_ascii_lowercase();
+
+    if tokens.len() == 1 {
+        if first == "now" || first == "today" {
+            return Some(base);
+        }
+        if first == "yesterday" {
+            return Some(DateTime {
+                secs: base.secs - 86_400,
+                nanos: base.nanos,
+            });
+        }
+        if first == "tomorrow" {
+            return Some(DateTime {
+                secs: base.secs + 86_400,
+                nanos: base.nanos,
+            });
+        }
+        if let Some(target) = weekday_index(&first) {
+            let tm = to_tm_local(base);
+            let diff = (target - tm.tm_wday as i64 + 7) % 7;
+            let day = DateTime {
+                secs: base.secs + diff * 86_400,
+                nanos: 0,
+            };
+            return Some(midnight_local(day));
+        }
+    }
+
+    if tokens.len() == 2 {
+        if let Some(target) = weekday_index(tokens[1]) {
+            let tm = to_tm_local(base);
+            let diff = if first == "next" {
+                let mut d = (target - tm.tm_wday as i64 + 7) % 7;
+                if d == 0 {
+                    d = 7;
+                }
+                d
+            } else if first == "last" {
+                let mut d = -((tm.tm_wday as i64 - target + 7) % 7);
+                if d == 0 {
+                    d = -7;
+                }
+                d
+            } else if first == "this" {
+                (target - tm.tm_wday as i64 + 7) % 7
+            } else {
+                return None;
+            };
+            let day = DateTime {
+                secs: base.secs + diff * 86_400,
+                nanos: 0,
+            };
+            return Some(midnight_local(day));
+        }
+    }
+
+    // N unit ago/hence, or +N unit / -N unit
+    let mut total = 0i64;
+    let mut negate = false;
+    let mut saw = false;
+    let mut i = 0;
+    while i < tokens.len() {
+        let token = tokens[i];
+        if token.eq_ignore_ascii_case("ago") {
+            negate = true;
+            i += 1;
+            continue;
+        }
+        if token.eq_ignore_ascii_case("hence") {
+            i += 1;
+            continue;
+        }
+        let (sign, number) = if let Some(rest) = token.strip_prefix('+') {
+            (1i64, rest)
+        } else if let Some(rest) = token.strip_prefix('-') {
+            (-1i64, rest)
+        } else {
+            (1i64, token)
+        };
+        let count: i64 = match number.parse() {
+            Ok(n) => n,
+            Err(_) => return None,
+        };
+        i += 1;
+        if i >= tokens.len() {
+            return None;
+        }
+        let unit = match unit_seconds(tokens[i], base) {
+            Some(u) => u,
+            None => return None,
+        };
+        i += 1;
+        total += sign * count * unit;
+        saw = true;
+    }
+    if !saw {
+        return None;
+    }
+    if negate {
+        total = -total;
+    }
+    Some(DateTime {
+        secs: base.secs + total,
+        nanos: base.nanos,
+    })
+}
+
+fn parse_date_string(s: &str) -> Result<i64, String> {
+    let s = s.trim();
+    if let Some(epoch) = s.strip_prefix('@') {
+        let (whole, _frac) = match epoch.split_once('.') {
+            Some((a, b)) => (a, b),
+            None => (epoch, ""),
+        };
+        let secs: i64 = whole.parse().map_err(|_| "invalid date".to_string())?;
+        return Ok(secs);
+    }
+
+    let base = now_dt();
+    if let Some(dt) = parse_absolute(s) {
+        return Ok(dt.secs);
+    }
+    if let Some(dt) = parse_relative(s, base) {
+        return Ok(dt.secs);
+    }
+
+    // Combination: absolute prefix + relative suffix, e.g. "2020-03-01 yesterday"
+    let tokens: Vec<&str> = s.split_whitespace().collect();
+    for split in 1..tokens.len() {
+        let prefix = tokens[..split].join(" ");
+        let suffix = tokens[split..].join(" ");
+        if let Some(abs) = parse_absolute(&prefix) {
+            if let Some(dt) = parse_relative(&suffix, abs) {
+                return Ok(dt.secs);
+            }
+        }
+    }
+
     Err("invalid date".into())
 }
 
@@ -270,6 +623,12 @@ fn main() -> ExitCode {
         let should_create = !opts.no_create;
 
         if meta.is_err() && !should_create {
+            continue;
+        }
+
+        if meta.is_err() && opts.no_dereference {
+            eprintln!("touch: setting times of '{}': No such file or directory", file);
+            had_error = true;
             continue;
         }
 
