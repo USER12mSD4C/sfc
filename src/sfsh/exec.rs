@@ -1408,6 +1408,19 @@ fn expand_array_assignment(
     (values, indexed)
 }
 
+fn expand_assignment_name(
+    name: &str,
+    vars: &mut ShellVars,
+    aliases: &HashMap<String, String>,
+    funcs: &HashMap<String, AstCommand>,
+) -> String {
+    if !name.contains('$') && !name.contains('`') {
+        return name.to_string();
+    }
+    let word = Word(crate::sfsh::lexer::parse_word_parts(name));
+    expand_assignment(&word, vars, aliases, funcs)
+}
+
 fn apply_assignment(
     assign: &crate::sfsh::ast::Assignment,
     vars: &mut ShellVars,
@@ -1417,14 +1430,18 @@ fn apply_assignment(
     use crate::sfsh::ast::Assignment;
     match assign {
         Assignment::Scalar(name, word) => {
+            let name = expand_assignment_name(name, vars, aliases, funcs);
             let value = expand_assignment(word, vars, aliases, funcs);
-            Some((name.clone(), apply_var_attrs(name, value, vars)))
+            let applied = apply_var_attrs(&name, value, vars);
+            Some((name, applied))
         }
         Assignment::ScalarAppend(name, word) => {
+            let name = expand_assignment_name(name, vars, aliases, funcs);
             let extra = expand_assignment(word, vars, aliases, funcs);
-            let mut value = vars.get(name).unwrap_or_default();
+            let mut value = vars.get(&name).unwrap_or_default();
             value.push_str(&extra);
-            Some((name.clone(), apply_var_attrs(name, value, vars)))
+            let applied = apply_var_attrs(&name, value, vars);
+            Some((name, applied))
         }
         Assignment::Array(name, words) => {
             let (vals, indexed) = expand_array_assignment(words, vars, aliases, funcs);
