@@ -1336,19 +1336,14 @@ fn builtin_time(
     jobs: &mut JobTable,
     shell_pgid: i32,
 ) -> i32 {
-    let start = std::time::Instant::now();
+    let (start, cpu_start) = crate::sfsh::exec::time_start();
     let code = if args.len() > 1 {
         let command = args[1..].join(" ");
         execute_script(&command, vars, aliases, funcs, jobs, shell_pgid)
     } else {
         0
     };
-    let elapsed = start.elapsed();
-    eprintln!(
-        "\nreal\t{}m{:06.3}s",
-        elapsed.as_secs() / 60,
-        elapsed.as_secs_f64() % 60.0
-    );
+    crate::sfsh::exec::print_time_report(start, cpu_start);
     code
 }
 

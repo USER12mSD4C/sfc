@@ -1,11 +1,85 @@
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::env;
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Marker for an unassigned slot in an indexed array. Shell values cannot
 /// contain NUL, so this is safe as an internal sentinel.
 pub const ARRAY_UNSET: &str = "\u{0}";
+
+/// `shopt` options that are enabled in a fresh shell. Bash publishes the
+/// enabled options through `$BASHOPTS`; sfsh keeps only explicitly changed
+/// options in `shopt_opts`, so the defaults are listed here as well.
+const DEFAULT_ENABLED_SHOPTS: &[&str] = &[
+    "checkwinsize",
+    "cmdhist",
+    "complete_fullquote",
+    "extquote",
+    "force_fignore",
+    "globasciiranges",
+    "globskipdots",
+    "hostcomplete",
+    "interactive_comments",
+    "patsub_replacement",
+    "progcomp",
+    "promptvars",
+    "sourcepath",
+];
+
+/// Names used to build `$SHELLOPTS` from the enabled `set -o` flags.
+const SET_OPTION_NAMES: &[&str] = &[
+    "allexport",
+    "braceexpand",
+    "emacs",
+    "errexit",
+    "errtrace",
+    "functrace",
+    "hashall",
+    "histexpand",
+    "history",
+    "ignoreeof",
+    "interactive-comments",
+    "keyword",
+    "monitor",
+    "noclobber",
+    "noexec",
+    "noglob",
+    "nolog",
+    "notify",
+    "nounset",
+    "onecmd",
+    "physical",
+    "pipefail",
+    "posix",
+    "privileged",
+    "verbose",
+    "vi",
+    "xtrace",
+];
+
+fn system_hostname() -> &'static str {
+    static HOST: OnceLock<String> = OnceLock::new();
+    HOST.get_or_init(|| {
+        if let Ok(name) = std::fs::read_to_string("/etc/hostname") {
+            let name = name.trim();
+            if !name.is_empty() {
+                return name.to_string();
+            }
+        }
+        let mut buf = [0i8; 256];
+        if unsafe { libc::gethostname(buf.as_mut_ptr(), buf.len()) } == 0 {
+            let name = unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()) }
+                .to_string_lossy()
+                .into_owned();
+            if !name.is_empty() {
+                return name;
+            }
+        }
+        "localhost".to_string()
+    })
+    .as_str()
+}
 
 #[derive(Clone)]
 pub struct ShellVars {
@@ -169,6 +243,21 @@ impl ShellVars {
                     .map(|line| line.to_string())
                     .collect(),
             ),
+            // Bash only exposes BASH_SOURCE while a function (or sourced file)
+            // is active; at top level the array is unset.
+            "BASH_SOURCE" if self.func_depth > 0 => Some(vec![self.argv0.clone()]),
+            "BASH_VERSINFO" => Some(vec![
+                "5".to_string(),
+                "2".to_string(),
+                "37".to_string(),
+                "1".to_string(),
+                "release".to_string(),
+                format!(
+                    "{}-unknown-{}-gnu",
+                    env::consts::ARCH,
+                    env::consts::OS
+                ),
+            ]),
             _ => None,
         }
     }
@@ -252,7 +341,7 @@ impl ShellVars {
                     return values.get(idx).cloned();
                 }
                 match base {
-                    "BASH_SOURCE" => Some(self.get("0").unwrap_or_else(|| "sfsh".to_string())),
+                    "BASH_SOURCE" if self.func_depth > 0 => Some(self.argv0.clone()),
                     _ => None,
                 }
             }
@@ -277,6 +366,9 @@ impl ShellVars {
             "HOSTTYPE" => Some("x86_64".to_string()),
             "EUID" => Some(unsafe { libc::geteuid() }.to_string()),
             "UID" => Some(unsafe { libc::getuid() }.to_string()),
+            "PPID" => Some(unsafe { libc::getppid() }.to_string()),
+            "HOSTNAME" => Some(system_hostname().to_string()),
+            "SHELLOPTS" => Some(self.shell_option_string()),
             _ => {
                 if let Some(target) = self.namerefs.get(name).cloned() {
                     return self.get(&target);
@@ -439,14 +531,31 @@ impl ShellVars {
     }
 
     pub fn shopt_option_string(&self) -> String {
-        let mut names: Vec<&String> = self.shopt_opts.keys().collect();
-        names.sort();
+        let mut names: Vec<&str> = DEFAULT_ENABLED_SHOPTS.to_vec();
+        names.extend(self.shopt_opts.keys().map(String::as_str));
+        names.sort_unstable();
+        names.dedup();
         names
             .into_iter()
             .filter(|name| self.shopt(name))
-            .cloned()
             .collect::<Vec<_>>()
             .join(":")
+    }
+
+    /// colon-separated `set -o` options that are currently enabled (`$SHELLOPTS`).
+    pub fn shell_option_string(&self) -> String {
+        let mut names: Vec<&str> = Vec::new();
+        for name in SET_OPTION_NAMES {
+            let enabled = crate::sfsh::builtin::set_option_char(name)
+                .and_then(|c| self.opts.get(&c).copied())
+                .unwrap_or_else(|| {
+                    matches!(*name, "braceexpand" | "hashall" | "interactive-comments")
+                });
+            if enabled {
+                names.push(name);
+            }
+        }
+        names.join(":")
     }
 
     pub fn add_attr(&mut self, name: &str, attr: char) {

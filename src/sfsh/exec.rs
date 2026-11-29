@@ -14,6 +14,7 @@ use std::io::Read;
 use std::os::unix::io::{FromRawFd, IntoRawFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Instant;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExecResult {
@@ -591,6 +592,16 @@ pub fn execute_command(
     background: bool,
     pgid: Option<Pid>,
 ) -> ExecResult {
+    if let AstCommand::Simple(assignments, words, redirs) = cmd {
+        if has_time_prefix(words) {
+            let inner = AstCommand::Simple(
+                assignments.clone(),
+                words[1..].to_vec(),
+                redirs.clone(),
+            );
+            return execute_timed_command(&inner, vars, aliases, funcs, jobs, shell_pgid);
+        }
+    }
     match cmd {
         AstCommand::Empty => ExecResult::Value(0),
         AstCommand::Simple(assignments, words, redirs) => execute_simple_scoped(
@@ -1011,6 +1022,65 @@ fn coproc_command_text(cmd: &AstCommand, vars: &ShellVars) -> String {
             .join(" | "),
         _ => String::new(),
     }
+}
+
+/// `time` is a reserved word in bash, not an ordinary builtin: it times a
+/// whole simple command or pipeline and writes its report to the shell's
+/// stderr, independently of the timed command's redirections.
+fn has_time_prefix(words: &[Word]) -> bool {
+    match words.first() {
+        Some(word) if word.0.len() == 1 => {
+            matches!(&word.0[0], WordPart::Lit(s) if s == "time")
+        }
+        _ => false,
+    }
+}
+
+fn cpu_ticks() -> (i64, i64) {
+    let mut tms: libc::tms = unsafe { std::mem::zeroed() };
+    if unsafe { libc::times(&mut tms) } < 0 {
+        return (0, 0);
+    }
+    (
+        tms.tms_utime as i64 + tms.tms_cutime as i64,
+        tms.tms_stime as i64 + tms.tms_cstime as i64,
+    )
+}
+
+pub(crate) fn time_start() -> (Instant, (i64, i64)) {
+    (Instant::now(), cpu_ticks())
+}
+
+fn format_time(seconds: f64) -> String {
+    format!("{}m{:.3}s", (seconds / 60.0) as u64, seconds % 60.0)
+}
+
+pub(crate) fn print_time_report(start: Instant, cpu_start: (i64, i64)) {
+    let real = start.elapsed().as_secs_f64();
+    let (user_ticks, sys_ticks) = cpu_ticks();
+    let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as f64;
+    let user = user_ticks.saturating_sub(cpu_start.0) as f64 / hz;
+    let sys = sys_ticks.saturating_sub(cpu_start.1) as f64 / hz;
+    eprintln!(
+        "\nreal\t{}\nuser\t{}\nsys\t{}",
+        format_time(real),
+        format_time(user),
+        format_time(sys)
+    );
+}
+
+fn execute_timed_command(
+    inner: &AstCommand,
+    vars: &mut ShellVars,
+    aliases: &mut HashMap<String, String>,
+    funcs: &mut HashMap<String, AstCommand>,
+    jobs: &mut JobTable,
+    shell_pgid: i32,
+) -> ExecResult {
+    let (start, cpu_start) = time_start();
+    let result = execute_command(inner, vars, aliases, funcs, jobs, shell_pgid, false, None);
+    print_time_report(start, cpu_start);
+    result
 }
 
 fn is_shell_builtin(name: &str) -> bool {
@@ -1636,6 +1706,31 @@ fn execute_pipeline(
         );
     }
 
+    // As in bash, `time` at the head of a pipeline times the whole pipeline.
+    // Strip the reserved word before forking the stages so the report is
+    // emitted by the parent shell and is not captured by the pipeline.
+    let timed_cmds;
+    let timing;
+    let cmds = if let AstCommand::Simple(assignments, words, redirs) = &cmds[0] {
+        if has_time_prefix(words) {
+            let mut stripped = cmds.to_vec();
+            stripped[0] = AstCommand::Simple(
+                assignments.clone(),
+                words[1..].to_vec(),
+                redirs.clone(),
+            );
+            timing = Some(time_start());
+            timed_cmds = stripped;
+            &timed_cmds[..]
+        } else {
+            timing = None;
+            cmds
+        }
+    } else {
+        timing = None;
+        cmds
+    };
+
     let mut pipe_fds = Vec::new();
     for _ in 0..cmds.len() - 1 {
         let mut fds = [0i32; 2];
@@ -1887,6 +1982,9 @@ fn execute_pipeline(
             println!("[{}] {}", id, pgid.as_raw());
         }
         vars.last_bg_pid = pgid.as_raw() as u32;
+        if let Some((start, cpu_start)) = timing {
+            print_time_report(start, cpu_start);
+        }
         return ExecResult::Value(0);
     }
 
@@ -1926,6 +2024,9 @@ fn execute_pipeline(
         unsafe {
             libc::tcsetpgrp(0, shell_pgid);
         }
+    }
+    if let Some((start, cpu_start)) = timing {
+        print_time_report(start, cpu_start);
     }
     ExecResult::Value(last_status)
 }
