@@ -776,7 +776,7 @@ fn read_ansi_c_quote(cs: &mut Scanner<'_>) -> WordPart {
                     }
                 }
                 if let Ok(byte) = u8::from_str_radix(&digits, 8) {
-                    out.push(byte as char);
+                    out.push(crate::sfsh::builtin::raw_byte_marker(byte));
                 }
             }
             'x' => {
@@ -791,7 +791,7 @@ fn read_ansi_c_quote(cs: &mut Scanner<'_>) -> WordPart {
                     }
                 }
                 if let Ok(byte) = u8::from_str_radix(&digits, 16) {
-                    out.push(byte as char);
+                    out.push(crate::sfsh::builtin::raw_byte_marker(byte));
                 }
             }
             'u' | 'U' => {
@@ -818,7 +818,7 @@ fn read_ansi_c_quote(cs: &mut Scanner<'_>) -> WordPart {
             }
         }
     }
-    WordPart::SQuote(out)
+    WordPart::SQuote(crate::sfsh::builtin::decode_raw_byte_markers_to_string(&out))
 }
 
 fn read_dquote(cs: &mut Scanner<'_>) -> WordPart {
