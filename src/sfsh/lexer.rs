@@ -1147,7 +1147,7 @@ fn read_braced_param(cs: &mut Scanner<'_>) -> String {
     inner
 }
 
-fn parse_param_expansion(inner: &str) -> (String, Option<ParamOp>) {
+pub(crate) fn parse_param_expansion(inner: &str) -> (String, Option<ParamOp>) {
     if let Some(name) = inner.strip_prefix('#') {
         if name.starts_with('!') {
             let expr = format!("${{{}}}", inner);
