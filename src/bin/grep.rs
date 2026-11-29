@@ -355,7 +355,9 @@ fn parse_args() -> Options {
             }
         }
     }
-    if o.patterns.is_empty() {
+    // An `-f` file that contains no patterns is not an error: grep then has
+    // nothing to search. Only the complete absence of any pattern source is.
+    if o.patterns.is_empty() && o.pattern_files.is_empty() {
         usage("no pattern specified");
     }
     o
@@ -738,8 +740,12 @@ fn main() -> ExitCode {
             },
         }
     }
-    if matcher.fixed.is_empty() && matcher.regexes.is_empty() {
-        return ExitCode::from(2);
+    // A pattern file with no lines leaves us with an empty set of patterns.
+    // GNU grep then reports no match without even opening input files, except
+    // that -v inverts it (every line matches) and -L still lists the files.
+    let empty_pattern_set = opts.patterns.is_empty();
+    if empty_pattern_set && !opts.invert && (!opts.files_without || opts.quiet) {
+        return ExitCode::from(1);
     }
 
     let had_file_args = !opts.files.is_empty();

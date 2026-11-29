@@ -1,10 +1,11 @@
 //! Self-contained regular expression engine used by the SFC text tools.
 //!
 //! Supports the constructs needed by grep/sed/awk: BRE, ERE and Perl modes,
-//! alternation, grouping, capture groups, back references, bounded and
-//! unbounded quantifiers (greedy or lazy), character classes (including
-//! POSIX classes), anchors, word boundaries and zero-width lookaround
-//! assertions.  No external regex crate.
+//! alternation, grouping (including non-capturing groups), capture groups,
+//! back references, bounded and unbounded quantifiers (greedy or lazy),
+//! character classes (including POSIX classes), anchors, word boundaries,
+//! inline case-insensitive flags and zero-width lookaround assertions.
+//! No external regex crate.
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -89,6 +90,24 @@ impl CharClass {
         });
         hit != self.negate
     }
+
+    /// Case-insensitive matching for inline `(?i)` scopes. ASCII letters in
+    /// explicit items and ranges are folded on both sides. POSIX classes keep
+    /// their own definition, matching PCRE's behaviour (`[[:upper:]]` stays
+    /// uppercase-only even under `(?i)`).
+    fn matches_ci(&self, c: char) -> bool {
+        let lower = c.to_ascii_lowercase();
+        let hit = self.items.iter().any(|item| match item {
+            ClassItem::Char(x) => x.to_ascii_lowercase() == lower,
+            ClassItem::Range(a, b) => {
+                let lo = a.to_ascii_lowercase();
+                let hi = b.to_ascii_lowercase();
+                lo <= lower && lower <= hi
+            }
+            ClassItem::Posix(p) => p.matches(c),
+        });
+        hit != self.negate
+    }
 }
 
 #[derive(Clone)]
@@ -105,6 +124,8 @@ enum Ast {
     Alt(Vec<Ast>),
     Repeat(Box<Ast>, usize, Option<usize>, bool),
     Group(usize, Box<Ast>),
+    /// Case sensitivity scope introduced by an inline `(?i)` / `(?-i)`.
+    Case(Box<Ast>, bool),
     /// Zero-width assertions: the compiled sub-expression must match at the
     /// current position without consuming any input.
     LookAhead(Regex),
@@ -118,8 +139,10 @@ enum Ast {
 #[derive(Clone)]
 enum Inst {
     Char(char),
+    CharNoCase(char),
     Any,
     Class(CharClass),
+    ClassNoCase(CharClass),
     Bol,
     Eol,
     WordBoundary(bool),
@@ -128,6 +151,7 @@ enum Inst {
     Loop(usize, usize, usize, bool),
     Jump(usize),
     Backref(usize),
+    BackrefNoCase(usize),
     LookAhead(Regex),
     LookBehind(Regex),
     NegLookAhead(Regex),
@@ -156,6 +180,8 @@ struct Parser {
     pos: usize,
     mode: Mode,
     groups: usize,
+    /// Current inline case-insensitivity state (Perl mode only).
+    ci: bool,
 }
 
 impl Parser {
@@ -165,6 +191,31 @@ impl Parser {
             pos: 0,
             mode,
             groups: 0,
+            ci: false,
+        }
+    }
+
+    /// Recognise `(?i)`, `(?-i)` and their scoped forms `(?i:...)` /
+    /// `(?-i:...)`. Called with `pos` just after the opening `(`.
+    /// Returns `(case_insensitive, scoped)`.
+    fn inline_flag(&self) -> Option<(bool, bool)> {
+        if self.peek() != Some('?') {
+            return None;
+        }
+        match self.chars.get(self.pos + 1).copied() {
+            Some('i') => match self.chars.get(self.pos + 2).copied() {
+                Some(')') => Some((true, false)),
+                Some(':') => Some((true, true)),
+                _ => None,
+            },
+            Some('-') if self.chars.get(self.pos + 2) == Some(&'i') => {
+                match self.chars.get(self.pos + 3).copied() {
+                    Some(')') => Some((false, false)),
+                    Some(':') => Some((false, true)),
+                    _ => None,
+                }
+            }
+            _ => None,
         }
     }
 
@@ -335,6 +386,37 @@ impl Parser {
                 let sub = Regex::compile_ast(&inner, 2 * (self.groups + 1));
                 if neg { Ast::NegLookBehind(sub) } else { Ast::LookBehind(sub) }
             }
+            '(' if self.mode == Mode::Perl && self.inline_flag().is_some() => {
+                let (ci, scoped) = self.inline_flag().unwrap();
+                let negated = self.chars.get(self.pos + 1) == Some(&'-');
+                // Consume `?`, the optional `-`, `i` and `)` or `:`.
+                self.pos += if negated { 4 } else { 3 };
+                if scoped {
+                    let outer = self.ci;
+                    self.ci = ci;
+                    let inner = self.parse_alt()?;
+                    if self.next() != Some(')') {
+                        return Err("unmatched inline flag group".to_string());
+                    }
+                    self.ci = outer;
+                    Ast::Case(Box::new(inner), ci)
+                } else {
+                    self.ci = ci;
+                    Ast::Empty
+                }
+            }
+            '(' if self.mode == Mode::Perl
+                && self.peek() == Some('?')
+                && self.chars.get(self.pos + 1) == Some(&':') =>
+            {
+                // (?:...) groups for matching but allocates no capture slot.
+                self.pos += 2;
+                let inner = self.parse_alt()?;
+                if self.next() != Some(')') {
+                    return Err("unmatched '(?:'".to_string());
+                }
+                inner
+            }
             '(' if matches!(self.mode, Mode::Ere | Mode::Perl) => {
                 self.groups += 1;
                 let g = self.groups;
@@ -350,7 +432,13 @@ impl Parser {
             '\\' => self.parse_escape()?,
             other => Ast::Lit(other),
         };
-        Ok(ast)
+        // Each Perl atom carries its own case-mode so `(?-i)` can undo an
+        // earlier `(?i)`, including inside groups and lookaround sub-expressions.
+        Ok(if self.mode == Mode::Perl {
+            Ast::Case(Box::new(ast), self.ci)
+        } else {
+            ast
+        })
     }
 
     fn parse_escape(&mut self) -> Result<Ast, String> {
@@ -494,15 +582,28 @@ struct Compiler {
     prog: Vec<Inst>,
     marks: usize,
     cap_base: usize,
+    ci: bool,
 }
 
 impl Compiler {
     fn emit(&mut self, ast: &Ast) -> usize {
         match ast {
             Ast::Empty => self.prog.len(),
+            Ast::Case(child, ci) => {
+                let old = self.ci;
+                self.ci = *ci;
+                let p = self.emit(child);
+                self.ci = old;
+                p
+            }
             Ast::Lit(c) => {
                 let p = self.prog.len();
-                self.prog.push(Inst::Char(*c));
+                let inst = if self.ci {
+                    Inst::CharNoCase(*c)
+                } else {
+                    Inst::Char(*c)
+                };
+                self.prog.push(inst);
                 p
             }
             Ast::Any => {
@@ -512,7 +613,12 @@ impl Compiler {
             }
             Ast::Class(c) => {
                 let p = self.prog.len();
-                self.prog.push(Inst::Class(c.clone()));
+                let inst = if self.ci {
+                    Inst::ClassNoCase(c.clone())
+                } else {
+                    Inst::Class(c.clone())
+                };
+                self.prog.push(inst);
                 p
             }
             Ast::Bol => {
@@ -532,7 +638,12 @@ impl Compiler {
             }
             Ast::Backref(n) => {
                 let p = self.prog.len();
-                self.prog.push(Inst::Backref(*n));
+                let inst = if self.ci {
+                    Inst::BackrefNoCase(*n)
+                } else {
+                    Inst::Backref(*n)
+                };
+                self.prog.push(inst);
                 p
             }
             Ast::LookAhead(sub) => {
@@ -674,7 +785,7 @@ fn ast_max_width(ast: &Ast) -> usize {
             .map(ast_max_width)
             .max()
             .unwrap_or(0),
-        Ast::Group(_, child) => ast_max_width(child),
+        Ast::Group(_, child) | Ast::Case(child, _) => ast_max_width(child),
         Ast::Repeat(child, _, max, _) => match max {
             Some(n) => ast_max_width(child).saturating_mul(*n),
             None => usize::MAX,
@@ -702,6 +813,7 @@ impl Regex {
             prog: Vec::new(),
             marks: 0,
             cap_base,
+            ci: false,
         };
         compiler.prog.push(Inst::Save(0));
         compiler.emit(ast);
@@ -772,6 +884,15 @@ impl Regex {
                         stack.push((pc + 1, pos + 1, c));
                     }
                 }
+                Inst::CharNoCase(ch) => {
+                    if chars
+                        .get(pos)
+                        .copied()
+                        .is_some_and(|c| c.eq_ignore_ascii_case(ch))
+                    {
+                        stack.push((pc + 1, pos + 1, c));
+                    }
+                }
                 Inst::Any => {
                     if pos < chars.len() && chars[pos] != '\n' {
                         stack.push((pc + 1, pos + 1, c));
@@ -779,6 +900,11 @@ impl Regex {
                 }
                 Inst::Class(cls) => {
                     if chars.get(pos).copied().is_some_and(|ch| cls.matches(ch)) {
+                        stack.push((pc + 1, pos + 1, c));
+                    }
+                }
+                Inst::ClassNoCase(cls) => {
+                    if chars.get(pos).copied().is_some_and(|ch| cls.matches_ci(ch)) {
                         stack.push((pc + 1, pos + 1, c));
                     }
                 }
@@ -862,7 +988,8 @@ impl Regex {
                     }
                     stack.push((pc + 1, pos, c));
                 }
-                Inst::Backref(n) => {
+                Inst::Backref(n) | Inst::BackrefNoCase(n) => {
+                    let no_case = matches!(self.prog[pc], Inst::BackrefNoCase(_));
                     let (Some((a, _)), Some((b, _))) = (
                         c.get(2 * n).copied().flatten(),
                         c.get(2 * n + 1).copied().flatten(),
@@ -873,7 +1000,11 @@ impl Regex {
                     let mut ok = true;
                     let mut k = 0;
                     while k < len {
-                        if chars.get(a + k) != chars.get(pos + k) {
+                        let same = match (chars.get(a + k), chars.get(pos + k)) {
+                            (Some(x), Some(y)) if no_case => x.eq_ignore_ascii_case(y),
+                            (x, y) => x == y,
+                        };
+                        if !same {
                             ok = false;
                             break;
                         }
