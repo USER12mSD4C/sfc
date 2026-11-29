@@ -679,8 +679,9 @@ impl ShellVars {
 
     pub fn remove_array_elem(&mut self, name: &str, idx: usize) {
         if let Some(values) = self.arrays.get_mut(name) {
-            if idx < values.len() {
-                values.remove(idx);
+            if let Some(elem) = values.get_mut(idx) {
+                // Keep the slot so later indices do not shift, like bash.
+                *elem = ARRAY_UNSET.to_string();
             }
         }
     }

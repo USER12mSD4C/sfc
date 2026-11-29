@@ -905,24 +905,27 @@ impl Parser {
         };
         while self.consume_newline() {}
         let rhs = if op == "=~" {
-            // In bash, the unquoted RHS of =~ is a regex: operators such as
-            // parentheses, brackets and quantifiers are literal regex chars.
-            let mut text = String::new();
+            // In bash, the unquoted RHS of =~ is a regex. Keep the word parts
+            // intact so parameter/command expansions still happen, and turn
+            // regex operator tokens (e.g. the parentheses in `([a-z]+)`) into
+            // literal pattern pieces. Quoting information is retained too, so
+            // quoted parts can be matched as literal text.
+            let mut parts = Vec::new();
             loop {
                 match self.peek().clone() {
                     Token::Word(w) if word_str(&w) == "]]" => break,
                     Token::Word(w) => {
-                        text.push_str(&word_str(&w));
+                        parts.extend(w.0);
                         self.next();
                     }
                     Token::Op(s) if !matches!(s.as_str(), "&&" | "||" | ";") => {
-                        text.push_str(&s);
+                        parts.push(WordPart::Lit(s));
                         self.next();
                     }
                     _ => break,
                 }
             }
-            Word(vec![WordPart::Lit(text)])
+            Word(parts)
         } else {
             self.expect_word_obj()
         };

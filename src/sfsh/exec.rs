@@ -1,6 +1,8 @@
 use crate::sfsh::ast::{CaseSep, Command as AstCommand, Redirect, Word, WordPart};
 use crate::sfsh::builtin::{run_builtin, start_coproc};
-use crate::sfsh::expand::{expand_assignment, expand_word, match_glob_with, ESCAPED_AMP};
+use crate::sfsh::expand::{
+    expand_assignment, expand_part_text, expand_word, match_glob_with, ESCAPED_AMP,
+};
 use crate::sfsh::job::JobTable;
 use crate::sfsh::vars::ShellVars;
 use nix::errno::Errno;
@@ -2452,7 +2454,13 @@ fn eval_cond(
         }
         CondExpr::Binary(op, left, right) => {
             let lhs = expand_assignment(left, vars, aliases, funcs);
-            let rhs = expand_assignment(right, vars, aliases, funcs);
+            // The RHS of `=~` needs its quoting preserved: unquoted expansions
+            // contribute regex syntax while quoted ones are literal text.
+            let rhs = if op == "=~" {
+                String::new()
+            } else {
+                expand_assignment(right, vars, aliases, funcs)
+            };
 
             match op.as_str() {
                 "<" => lhs < rhs,
@@ -2480,10 +2488,16 @@ fn eval_cond(
                     }
                 }
                 "=~" => {
+                    let pattern = expand_regex_pattern(right, vars, aliases, funcs);
                     if vars.shopt("nocasematch") {
-                        regex_match_into(&rhs.to_lowercase(), &lhs.to_lowercase(), vars, &lhs)
+                        regex_match_into(
+                            &pattern.to_lowercase(),
+                            &lhs.to_lowercase(),
+                            vars,
+                            &lhs,
+                        )
                     } else {
-                        regex_match_into(&rhs, &lhs, vars, &lhs)
+                        regex_match_into(&pattern, &lhs, vars, &lhs)
                     }
                 }
                 "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge" => {
@@ -2604,6 +2618,47 @@ fn cond_word_is_quoted(w: &Word) -> bool {
             crate::sfsh::ast::WordPart::SQuote(_) | crate::sfsh::ast::WordPart::DQuote(_)
         )
     })
+}
+
+/// Build the pattern used by `[[ text =~ word ]]`. Unquoted pieces keep their
+/// regex meaning (including values coming from parameter expansion); quoted
+/// pieces are escaped so they match literally, as in bash.
+fn expand_regex_pattern(
+    w: &Word,
+    vars: &mut ShellVars,
+    aliases: &HashMap<String, String>,
+    funcs: &HashMap<String, AstCommand>,
+) -> String {
+    let mut out = String::new();
+
+    for part in &w.0 {
+        match part {
+            WordPart::SQuote(s) => out.push_str(&regex_quote_literal(s)),
+            WordPart::DQuote(parts) => {
+                let mut quoted = String::new();
+                for p in parts {
+                    quoted.push_str(&expand_part_text(p, vars, aliases, funcs));
+                }
+                out.push_str(&regex_quote_literal(&quoted));
+            }
+            other => out.push_str(&expand_part_text(other, vars, aliases, funcs)),
+        }
+    }
+
+    out
+}
+
+/// Escape characters that the built-in regex engine treats specially so the
+/// text is matched as a literal string.
+fn regex_quote_literal(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if matches!(c, '\\' | '.' | '[' | ']' | '(' | ')' | '*' | '+' | '?' | '^' | '$') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
 }
 
 enum RegexKind {
