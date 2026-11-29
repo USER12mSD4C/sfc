@@ -1827,6 +1827,31 @@ fn valid_indirect_parameter_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+/// Resolve the parameter name used by `${!name}`. Bash rejects an unset
+/// source separately from a source whose value is not a valid variable name.
+fn resolve_indirect_name(
+    name: &str,
+    value: &str,
+    present: bool,
+    vars: &mut ShellVars,
+) -> Option<String> {
+    if let Some(target) = nameref_target_name(name, vars) {
+        return Some(target);
+    }
+    let line = vars.get("LINENO").unwrap_or_else(|| "1".to_string());
+    if !present {
+        eprintln!("sfsh: line {line}: {name}: invalid indirect expansion");
+        vars.bad_subst_error = true;
+        return None;
+    }
+    if !valid_indirect_parameter_name(value) {
+        eprintln!("sfsh: line {line}: {value}: invalid variable name");
+        vars.bad_subst_error = true;
+        return None;
+    }
+    Some(value.to_string())
+}
+
 /// Apply an operator to a resolved indirect target. The existing operator logic
 /// works on a variable name, so the resolved value is staged in a temporary
 /// variable and restored afterwards.
@@ -2276,8 +2301,16 @@ fn expand_part_impl(
                             val = case_transform_pattern(&val, false, true, p, vars, aliases, funcs);
                         }
                         ParamOp::Indirect => {
-                            val = nameref_target_name(base, vars)
-                                .unwrap_or_else(|| indirect_value(&val, vars));
+                            let present = vars.get(&format!("{}[{}]", base, idx)).is_some();
+                            let via_nameref = nameref_target_name(base, vars).is_some();
+                            if let Some(target) = resolve_indirect_name(base, &val, present, vars)
+                            {
+                                val = if via_nameref {
+                                    target
+                                } else {
+                                    indirect_value(&target, vars)
+                                };
+                            }
                         }
                         ParamOp::PrefixNames(_) => {
                             val = prefix_names(name, vars);
@@ -2507,8 +2540,16 @@ fn expand_part_impl(
                         val = case_transform_pattern(&val, false, true, p, vars, aliases, funcs);
                     }
                     ParamOp::Indirect => {
-                        val = nameref_target_name(clean_name, vars)
-                            .unwrap_or_else(|| indirect_value(&val, vars));
+                        let via_nameref = nameref_target_name(clean_name, vars).is_some();
+                        if let Some(target) =
+                            resolve_indirect_name(clean_name, &val, !unset, vars)
+                        {
+                            val = if via_nameref {
+                                target
+                            } else {
+                                indirect_value(&target, vars)
+                            };
+                        }
                     }
                     ParamOp::PrefixNames(_) => {
                         val = prefix_names(name, vars);
