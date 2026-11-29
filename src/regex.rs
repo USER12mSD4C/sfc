@@ -572,10 +572,16 @@ fn parse_interval(chars: &[char], mut pos: usize) -> Option<(usize, usize, Optio
     } else {
         Some(min)
     };
-    if chars.get(pos) != Some(&'}') {
+    // In BRE the closing brace of an interval is escaped (`\{2\}`); in ERE
+    // and Perl mode it is a plain `}`.
+    if chars.get(pos) == Some(&'}') {
+        pos += 1;
+    } else if chars.get(pos) == Some(&'\\') && chars.get(pos + 1) == Some(&'}') {
+        pos += 2;
+    } else {
         return None;
     }
-    Some((pos + 1, min, max))
+    Some((pos, min, max))
 }
 
 struct Compiler {
