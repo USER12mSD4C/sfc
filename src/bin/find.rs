@@ -13,11 +13,224 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const VERSION: &str = "find (sfc coreutils) 1.6.0";
 const HELP: &str = "Usage: find [-H] [-L] [-P] [-Olevel] [path...] [expression]\n";
 
+/// Syntax dialects selected by GNU find's `-regextype` option.  The
+/// available regex engine only has BRE and ERE modes, so the Emacs and
+/// minimal-BRE dialects are translated into equivalent BRE patterns.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RegexDialect {
+    /// `findutils-default` / `emacs`: `\(`...`\)` groups, `\|` alternation,
+    /// bare `+` and `?` operators, and `\{m,n\}` intervals.
+    Emacs,
+    /// POSIX (GNU) basic regular expressions.
+    Basic,
+    /// Strict POSIX basic regular expressions: `\+`, `\?` and `\|` are
+    /// literal characters rather than GNU extensions.
+    MinimalBasic,
+    /// POSIX extended regular expressions.
+    Extended,
+    /// Traditional awk ERE: no interval (`{m,n}`) operators.
+    Awk,
+}
+
+const REGEXTYPE_TYPES: &str = "'findutils-default', 'awk', 'ed', 'egrep', 'emacs', 'gnu-awk', 'grep', 'posix-awk', 'posix-basic', 'posix-egrep', 'posix-extended', 'posix-minimal-basic', 'sed'";
+
+fn parse_regex_type(name: &str) -> RegexDialect {
+    match name {
+        "findutils-default" | "emacs" => RegexDialect::Emacs,
+        "posix-basic" | "sed" | "ed" | "grep" => RegexDialect::Basic,
+        "posix-minimal-basic" => RegexDialect::MinimalBasic,
+        "posix-awk" | "posix-egrep" | "posix-extended" | "gnu-awk" | "egrep" => {
+            RegexDialect::Extended
+        }
+        "awk" => RegexDialect::Awk,
+        _ => {
+            eprintln!("find: Unknown regular expression type '{name}'; valid types are {REGEXTYPE_TYPES}.");
+            std::process::exit(1);
+        }
+    }
+}
+
+/// Turn an Emacs-style pattern into the equivalent pattern for the engine's
+/// BRE mode.  Emacs uses bare `+`/`?` as operators (BRE needs `\+`/`\?`) and
+/// `\+`/`\?` as literals (BRE needs bare `+`/`?`); `\|`, `\(`, `\)` and
+/// `\{m,n\}` already mean the same thing in both dialects.
+fn emacs_to_bre(pat: &str) -> String {
+    let mut out = String::with_capacity(pat.len());
+    let mut chars = pat.chars().peekable();
+    let mut in_class = false;
+    while let Some(c) = chars.next() {
+        if in_class {
+            out.push(c);
+            if c == '\\' {
+                if let Some(n) = chars.next() {
+                    out.push(n);
+                }
+            } else if c == ']' {
+                in_class = false;
+            }
+            continue;
+        }
+        if c == '\\' {
+            match chars.peek().copied() {
+                Some('+') | Some('?') => out.push(chars.next().unwrap()),
+                Some(n) => {
+                    chars.next();
+                    out.push('\\');
+                    out.push(n);
+                }
+                None => out.push('\\'),
+            }
+            continue;
+        }
+        if c == '[' {
+            in_class = true;
+        } else if c == '+' || c == '?' {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Turn a strict POSIX BRE pattern into the engine's GNU-BRE dialect by
+/// removing the backslashes that would otherwise be read as GNU extensions.
+fn minimal_basic_to_bre(pat: &str) -> String {
+    let mut out = String::with_capacity(pat.len());
+    let mut chars = pat.chars().peekable();
+    let mut in_class = false;
+    while let Some(c) = chars.next() {
+        if in_class {
+            out.push(c);
+            if c == '\\' {
+                if let Some(n) = chars.next() {
+                    out.push(n);
+                }
+            } else if c == ']' {
+                in_class = false;
+            }
+            continue;
+        }
+        if c == '\\' {
+            match chars.peek().copied() {
+                Some('+') | Some('?') | Some('|') => out.push(chars.next().unwrap()),
+                Some(n) => {
+                    chars.next();
+                    out.push('\\');
+                    out.push(n);
+                }
+                None => out.push('\\'),
+            }
+            continue;
+        }
+        if c == '[' {
+            in_class = true;
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// The engine's BRE parser expects the closing brace of an interval to be
+/// unescaped (`\{m,n}`), while GNU find's BRE dialects spell it `\{m,n\}`.
+fn fix_bre_intervals(pat: &str) -> String {
+    let mut out = String::with_capacity(pat.len());
+    let mut chars = pat.chars().peekable();
+    let mut in_class = false;
+    let mut in_interval = false;
+    while let Some(c) = chars.next() {
+        if in_class {
+            out.push(c);
+            if c == '\\' {
+                if let Some(n) = chars.next() {
+                    out.push(n);
+                }
+            } else if c == ']' {
+                in_class = false;
+            }
+            continue;
+        }
+        if c == '\\' {
+            match chars.peek().copied() {
+                Some('{') => {
+                    in_interval = true;
+                    out.push('\\');
+                    out.push(chars.next().unwrap());
+                }
+                Some('}') if in_interval => {
+                    in_interval = false;
+                    out.push(chars.next().unwrap());
+                }
+                Some(n) => {
+                    chars.next();
+                    out.push('\\');
+                    out.push(n);
+                }
+                None => out.push('\\'),
+            }
+            continue;
+        }
+        if c == '[' {
+            in_class = true;
+        } else if in_interval && c == '}' {
+            in_interval = false;
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Traditional `awk` has no `{m,n}` interval operators, so make braces
+/// literal for the ERE engine.
+fn awk_no_intervals(pat: &str) -> String {
+    let mut out = String::with_capacity(pat.len());
+    let mut chars = pat.chars().peekable();
+    let mut in_class = false;
+    while let Some(c) = chars.next() {
+        if in_class {
+            out.push(c);
+            if c == '\\' {
+                if let Some(n) = chars.next() {
+                    out.push(n);
+                }
+            } else if c == ']' {
+                in_class = false;
+            }
+            continue;
+        }
+        if c == '\\' {
+            out.push(c);
+            if let Some(n) = chars.next() {
+                out.push(n);
+            }
+            continue;
+        }
+        if c == '[' {
+            in_class = true;
+        } else if c == '{' {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn find_regex(pattern: &str, dialect: RegexDialect, icase: bool) -> Option<Regex> {
+    let pat = if icase { pattern.to_lowercase() } else { pattern.to_string() };
+    let (mode, pat) = match dialect {
+        RegexDialect::Emacs => (Mode::Bre, fix_bre_intervals(&emacs_to_bre(&pat))),
+        RegexDialect::Basic => (Mode::Bre, fix_bre_intervals(&pat)),
+        RegexDialect::MinimalBasic => (Mode::Bre, fix_bre_intervals(&minimal_basic_to_bre(&pat))),
+        RegexDialect::Extended => (Mode::Ere, pat),
+        RegexDialect::Awk => (Mode::Ere, awk_no_intervals(&pat)),
+    };
+    Regex::new(&pat, mode).ok()
+}
+
 #[derive(Clone)]
 enum Pred {
     Name(String, bool),
     PathPat(String, bool),
-    RegexPat(String, bool),
+    RegexPat(String, bool, RegexDialect),
     Type(char),
     XType(char),
     LName(String, bool),
@@ -211,6 +424,7 @@ fn parse_args() -> Options {
         depth_first: false,
         ignore_readdir_race: false,
         output_files: Vec::new(),
+        regex_dialect: RegexDialect::Emacs,
     };
     let mut expr = parser.parse_comma();
     if parser.pos != parser.toks.len() {
@@ -239,6 +453,7 @@ struct ExprParser {
     depth_first: bool,
     ignore_readdir_race: bool,
     output_files: Vec<PathBuf>,
+    regex_dialect: RegexDialect,
 }
 
 impl ExprParser {
@@ -352,8 +567,19 @@ impl ExprParser {
             "-iname" => Pred::Name(self.need_arg(&flag), true),
             "-path" | "-wholename" => Pred::PathPat(self.need_arg(&flag), false),
             "-ipath" | "-iwholename" => Pred::PathPat(self.need_arg(&flag), true),
-            "-regex" => Pred::RegexPat(self.need_arg(&flag), false),
-            "-iregex" => Pred::RegexPat(self.need_arg(&flag), true),
+            "-regex" => Pred::RegexPat(self.need_arg(&flag), false, self.regex_dialect),
+            "-iregex" => Pred::RegexPat(self.need_arg(&flag), true, self.regex_dialect),
+            "-regextype" => {
+                let name = match self.next() {
+                    Some(v) => v,
+                    None => {
+                        eprintln!("find: missing argument to `-regextype'");
+                        std::process::exit(1);
+                    }
+                };
+                self.regex_dialect = parse_regex_type(&name);
+                Pred::Noop
+            }
             "-type" => {
                 let v = self.need_arg(&flag);
                 let c = v.chars().next().unwrap_or('?');
@@ -1299,11 +1525,10 @@ fn eval_pred(p: &Pred, ctx: &mut Ctx) -> bool {
             glob_match(pat, &name, *icase)
         }
         Pred::PathPat(pat, icase) => glob_match(pat, ctx.path.as_os_str().to_string_lossy().as_ref(), *icase),
-        Pred::RegexPat(pat, icase) => {
-            let p = if *icase { pat.to_lowercase() } else { pat.clone() };
+        Pred::RegexPat(pat, icase, dialect) => {
             let text = ctx.path.to_string_lossy();
             let text = if *icase { text.to_lowercase() } else { text.into_owned() };
-            Regex::new(&p, Mode::Ere).map(|r| r.is_match(&text)).unwrap_or(false)
+            find_regex(pat, *dialect, *icase).map(|r| r.is_match(&text)).unwrap_or(false)
         }
         Pred::Type(c) => {
             (if ctx.follow { target_type(&ctx.path) } else { file_type(&ctx.path) }) == *c
