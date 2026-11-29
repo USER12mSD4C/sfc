@@ -1,5 +1,5 @@
 use crate::sfsh::ast::{CaseSep, Command as AstCommand, Redirect, Word, WordPart};
-use crate::sfsh::builtin::{run_builtin, start_coproc};
+use crate::sfsh::builtin::{run_builtin, start_coproc, test_var_is_set};
 use crate::sfsh::expand::{
     expand_assignment, expand_part_text, expand_word, match_glob_with, ESCAPED_AMP,
 };
@@ -2462,35 +2462,15 @@ fn eval_cond(
         CondExpr::Not(inner) => !eval_cond(inner, vars, aliases, funcs),
         CondExpr::Paren(inner) => eval_cond(inner, vars, aliases, funcs),
         CondExpr::Unary(op, word) => {
-            if op == "-R" {
-                let name = crate::sfsh::parser::word_str(word);
-                return vars.namerefs.contains_key(&name);
-            }
-            if op == "-v" {
-                let name = crate::sfsh::parser::word_str(word);
-                if let Some((base, idx)) = name
-                    .find('[')
-                    .and_then(|start| name.ends_with(']').then(|| (&name[..start], &name[start + 1..name.len() - 1])))
-                {
-                    if let Some(map) = vars.assoc.get(base) {
-                        return map.contains_key(idx);
-                    }
-                    let n = crate::sfsh::expand::eval_arith(idx, vars)
-                        .parse::<usize>()
-                        .unwrap_or(usize::MAX);
-                    return vars
-                        .arrays
-                        .get(base)
-                        .map(|a| a.get(n).is_some_and(|v| v != crate::sfsh::vars::ARRAY_UNSET))
-                        .unwrap_or(false);
-                }
-                return vars.get(&name).is_some();
-            }
-            if op == "-o" {
-                let name = crate::sfsh::parser::word_str(word);
-                return crate::sfsh::builtin::set_option_char(&name)
-                    .and_then(|c| vars.opts.get(&c).copied())
-                    .unwrap_or(false);
+            if matches!(op.as_str(), "-R" | "-v" | "-o") {
+                let name = cond_word_text(word, vars, aliases, funcs);
+                return match op.as_str() {
+                    "-R" => vars.namerefs.contains_key(&name),
+                    "-v" => test_var_is_set(vars, &name),
+                    _ => crate::sfsh::builtin::set_option_char(&name)
+                        .and_then(|c| vars.opts.get(&c).copied())
+                        .unwrap_or(false),
+                };
             }
             let val = expand_assignment(word, vars, aliases, funcs);
             eval_cond_unary(op, &val)
@@ -2509,26 +2489,12 @@ fn eval_cond(
                 "<" => lhs < rhs,
                 ">" => lhs > rhs,
                 "=" | "==" => {
-                    if cond_word_is_quoted(right) {
-                        if vars.shopt("nocasematch") {
-                            lhs.to_lowercase() == rhs.to_lowercase()
-                        } else {
-                            lhs == rhs
-                        }
-                    } else {
-                        match_glob_with(&rhs, &lhs, vars.shopt("nocasematch"))
-                    }
+                    let pattern = expand_glob_pattern(right, vars, aliases, funcs);
+                    match_glob_with(&pattern, &lhs, vars.shopt("nocasematch"))
                 }
                 "!=" => {
-                    if cond_word_is_quoted(right) {
-                        if vars.shopt("nocasematch") {
-                            lhs.to_lowercase() != rhs.to_lowercase()
-                        } else {
-                            lhs != rhs
-                        }
-                    } else {
-                        !match_glob_with(&rhs, &lhs, vars.shopt("nocasematch"))
-                    }
+                    let pattern = expand_glob_pattern(right, vars, aliases, funcs);
+                    !match_glob_with(&pattern, &lhs, vars.shopt("nocasematch"))
                 }
                 "=~" => {
                     let pattern = expand_regex_pattern(right, vars, aliases, funcs);
@@ -2544,8 +2510,26 @@ fn eval_cond(
                     }
                 }
                 "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge" => {
-                    let l: i64 = lhs.parse().unwrap_or(0);
-                    let r: i64 = rhs.parse().unwrap_or(0);
+                    let l = match cond_arith_value(&lhs, vars, 0) {
+                        Ok(v) => v,
+                        Err(token) => {
+                            eprintln!(
+                                "[[: {}: value too great for base (error token is \"{}\")",
+                                token, token
+                            );
+                            return false;
+                        }
+                    };
+                    let r = match cond_arith_value(&rhs, vars, 0) {
+                        Ok(v) => v,
+                        Err(token) => {
+                            eprintln!(
+                                "[[: {}: value too great for base (error token is \"{}\")",
+                                token, token
+                            );
+                            return false;
+                        }
+                    };
                     match op.as_str() {
                         "-eq" => l == r,
                         "-ne" => l != r,
@@ -2654,13 +2638,157 @@ fn eval_cond_unary(op: &str, val: &str) -> bool {
     }
 }
 
-fn cond_word_is_quoted(w: &Word) -> bool {
-    w.0.iter().any(|p| {
-        matches!(
-            p,
-            crate::sfsh::ast::WordPart::SQuote(_) | crate::sfsh::ast::WordPart::DQuote(_)
-        )
-    })
+/// Expand a conditional-expression operand to plain text, dropping quote
+/// characters so `[[ -v "a[*]" ]]` addresses the array element expression.
+fn cond_word_text(
+    w: &Word,
+    vars: &mut ShellVars,
+    aliases: &HashMap<String, String>,
+    funcs: &HashMap<String, AstCommand>,
+) -> String {
+    let mut out = String::new();
+    for part in &w.0 {
+        out.push_str(&expand_part_text(part, vars, aliases, funcs));
+    }
+    out
+}
+
+/// Build the glob pattern for `[[ text == word ]]`. Quoted pieces contribute
+/// literal text; unquoted pieces keep their glob meaning, as in bash.
+fn expand_glob_pattern(
+    w: &Word,
+    vars: &mut ShellVars,
+    aliases: &HashMap<String, String>,
+    funcs: &HashMap<String, AstCommand>,
+) -> String {
+    let mut out = String::new();
+    for part in &w.0 {
+        match part {
+            WordPart::SQuote(s) => out.push_str(&glob_quote_literal(s)),
+            WordPart::DQuote(parts) => {
+                let mut quoted = String::new();
+                for p in parts {
+                    quoted.push_str(&expand_part_text(p, vars, aliases, funcs));
+                }
+                out.push_str(&glob_quote_literal(&quoted));
+            }
+            other => out.push_str(&expand_part_text(other, vars, aliases, funcs)),
+        }
+    }
+    out
+}
+
+/// Escape glob metacharacters (and backslash itself) so quoted text is matched
+/// literally by `match_glob_with`.
+fn glob_quote_literal(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        if matches!(c, '\\' | '*' | '?' | '[' | ']' | '@' | '!' | '+' | '(' | ')') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn is_arith_identifier(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn arith_digit(c: char, base: u32) -> Option<i64> {
+    let value = match c {
+        '0'..='9' => c as i64 - '0' as i64,
+        'a'..='z' => 10 + (c as i64 - 'a' as i64),
+        'A'..='Z' => {
+            if base <= 36 {
+                10 + (c as i64 - 'A' as i64)
+            } else {
+                36 + (c as i64 - 'A' as i64)
+            }
+        }
+        '@' => 62,
+        '_' => 63,
+        _ => return None,
+    };
+    (value < base as i64).then_some(value)
+}
+
+/// Parse a bash arithmetic integer literal: decimal, 0-prefixed octal, 0x
+/// hexadecimal, or `base#digits`. `Ok(None)` means the text is not a literal.
+fn parse_arith_literal(t: &str) -> Result<Option<i64>, String> {
+    let (negative, body) = if let Some(r) = t.strip_prefix('-') {
+        (true, r)
+    } else if let Some(r) = t.strip_prefix('+') {
+        (false, r)
+    } else {
+        (false, t)
+    };
+    if body.is_empty() || !body.as_bytes()[0].is_ascii_digit() {
+        return Ok(None);
+    }
+    let magnitude = if let Some((base_text, digits)) = body.split_once('#') {
+        let base: u32 = base_text.parse().map_err(|_| t.to_string())?;
+        if !(2..=64).contains(&base) || digits.is_empty() {
+            return Err(t.to_string());
+        }
+        let mut value = 0i64;
+        for c in digits.chars() {
+            let digit = arith_digit(c, base).ok_or_else(|| t.to_string())?;
+            value = value
+                .checked_mul(base as i64)
+                .and_then(|v| v.checked_add(digit))
+                .ok_or_else(|| t.to_string())?;
+        }
+        value
+    } else if let Some(hex) = body.strip_prefix("0x").or_else(|| body.strip_prefix("0X")) {
+        if hex.is_empty() {
+            return Err(t.to_string());
+        }
+        i64::from_str_radix(hex, 16).map_err(|_| t.to_string())?
+    } else if body.len() > 1 && body.starts_with('0') {
+        if !body[1..].bytes().all(|b| (b'0'..=b'7').contains(&b)) {
+            return Err(t.to_string());
+        }
+        i64::from_str_radix(&body[1..], 8).map_err(|_| t.to_string())?
+    } else {
+        body.parse::<i64>().map_err(|_| t.to_string())?
+    };
+    Ok(Some(if negative { -magnitude } else { magnitude }))
+}
+
+/// Evaluate one operand of `[[ x -eq y ]]` with bash arithmetic rules.
+fn cond_arith_value(s: &str, vars: &ShellVars, depth: usize) -> Result<i64, String> {
+    let t = s.trim();
+    if t.is_empty() {
+        return Ok(0);
+    }
+    if let Some(value) = parse_arith_literal(t)? {
+        return Ok(value);
+    }
+    let (negative, ident) = if let Some(r) = t.strip_prefix('-') {
+        (true, r)
+    } else if let Some(r) = t.strip_prefix('+') {
+        (false, r)
+    } else {
+        (false, t)
+    };
+    if is_arith_identifier(ident) {
+        let value = if depth < 8 {
+            match vars.get(ident) {
+                Some(raw) => cond_arith_value(&raw, vars, depth + 1)?,
+                None => 0,
+            }
+        } else {
+            0
+        };
+        return Ok(if negative { -value } else { value });
+    }
+    Err(t.to_string())
 }
 
 /// Build the pattern used by `[[ text =~ word ]]`. Unquoted pieces keep their
