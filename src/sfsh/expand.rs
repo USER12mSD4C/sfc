@@ -375,7 +375,7 @@ pub fn expand_word(
             continue;
         }
 
-        let variants = if quoted {
+        let variants = if quoted || !vars.opts.get(&'B').copied().unwrap_or(true) {
             vec![text]
         } else {
             expand_braces(&text)

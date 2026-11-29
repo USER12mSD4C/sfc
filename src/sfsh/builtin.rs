@@ -696,7 +696,9 @@ fn builtin_set(args: &[String], vars: &mut ShellVars) -> i32 {
         ] {
             let on = set_option_char(name)
                 .and_then(|c| vars.opts.get(&c).copied())
-                .unwrap_or(false);
+                .unwrap_or_else(|| {
+                    matches!(name, "braceexpand" | "hashall" | "interactive-comments")
+                });
             println!("{:<15}\t{}", name, if on { "on" } else { "off" });
         }
         return 0;
@@ -735,7 +737,9 @@ fn builtin_set(args: &[String], vars: &mut ShellVars) -> i32 {
         for name in names {
             let on = set_option_char(name)
                 .and_then(|c| vars.opts.get(&c).copied())
-                .unwrap_or(false);
+                .unwrap_or_else(|| {
+                    matches!(name, "braceexpand" | "hashall" | "interactive-comments")
+                });
             println!("set {}o {}", if on { '-' } else { '+' }, name);
         }
         return 0;
@@ -990,32 +994,49 @@ fn builtin_read(args: &[String], vars: &mut ShellVars) -> i32 {
 
     let mut line = String::new();
     let mut byte = [0u8; 1];
-    let limit = if exact_chars { n_chars } else { None };
     let mut count = 0usize;
-    let mut got_input = false;
+    let mut delim_found = false;
+    let mut read_err = false;
     loop {
-        if let Some(max) = limit {
-            if count >= max {
-                break;
+        if exact_chars {
+            if let Some(max) = n_chars {
+                if count >= max {
+                    break;
+                }
             }
         }
         match read_byte_with_timeout(fd, &mut byte, timeout) {
             Ok(0) => break,
             Ok(_) => {
-                got_input = true;
                 let ch = byte[0] as char;
                 if !exact_chars && ch == delimiter {
+                    delim_found = true;
                     break;
                 }
                 line.push(ch);
                 count += 1;
+                if !exact_chars {
+                    if let Some(max) = n_chars {
+                        if count >= max {
+                            break;
+                        }
+                    }
+                }
             }
-            Err(_) => return 1,
+            Err(_) => {
+                read_err = true;
+                break;
+            }
         }
     }
-    if !got_input {
-        return 1;
-    }
+    let limit_reached = n_chars.is_some_and(|m| count >= m);
+    let status = if read_err {
+        1
+    } else if delim_found || limit_reached {
+        0
+    } else {
+        1
+    };
 
     if !raw {
         let mut result = String::new();
@@ -1092,7 +1113,7 @@ fn builtin_read(args: &[String], vars: &mut ShellVars) -> i32 {
         }
     }
 
-    0
+    status
 }
 
 fn builtin_mapfile(
@@ -1362,11 +1383,6 @@ fn builtin_shopt(args: &[String], vars: &mut ShellVars) -> i32 {
         }
         if !is_known_shopt(&name) {
             if query {
-                rc = 1;
-                continue;
-            }
-            if print {
-                println!("shopt -u {}", name);
                 rc = 1;
                 continue;
             }
@@ -5926,20 +5942,36 @@ fn send_signal(pid: Pid, signum: i32) -> Result<(), String> {
 }
 
 fn builtin_dirs(args: &[String], vars: &mut ShellVars) -> i32 {
-    if args.get(1).map(|s| s == "-c").unwrap_or(false) {
+    let mut verbose = false;
+    let mut clear = false;
+    for arg in args.iter().skip(1) {
+        match arg.as_str() {
+            "-c" => clear = true,
+            "-v" => verbose = true,
+            "-p" => verbose = false,
+            "-l" => {}
+            "--" => {}
+            _ => {}
+        }
+    }
+    if clear {
         vars.dir_stack.clear();
         sync_dirstack(vars);
         return 0;
     }
 
     let mut items = Vec::new();
-
     if let Ok(cur) = env::current_dir() {
         items.push(cur.to_string_lossy().to_string());
     }
-
     items.extend(vars.dir_stack.iter().cloned());
 
-    println!("{}", items.join(" "));
+    if verbose {
+        for (idx, item) in items.iter().enumerate() {
+            println!(" {:<2} {}", idx, item);
+        }
+    } else {
+        println!("{}", items.join(" "));
+    }
     0
 }

@@ -159,12 +159,16 @@ impl ShellVars {
         }
 
         let mut opts = HashMap::new();
+        opts.insert('B', true);
+        opts.insert('C', false);
+        opts.insert('E', false);
         opts.insert('e', false);
+        opts.insert('f', false);
+        opts.insert('h', true);
+        opts.insert('I', true);
+        opts.insert('p', false);
         opts.insert('u', false);
         opts.insert('x', false);
-        opts.insert('f', false);
-        opts.insert('E', false);
-        opts.insert('p', false);
 
         Self {
             vars: HashMap::new(),

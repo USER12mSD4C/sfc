@@ -2181,7 +2181,11 @@ fn apply_redirects(
                         }
                     }
                     Err(e) => {
-                        eprintln!("sfsh: {}: {}", path, e);
+                        if noclobber && e.kind() == std::io::ErrorKind::AlreadyExists {
+                            eprintln!("sfsh: line 1: {}: cannot overwrite existing file", path);
+                        } else {
+                            eprintln!("sfsh: {}: {}", path, e);
+                        }
                         return false;
                     }
                 }
