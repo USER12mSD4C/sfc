@@ -7,12 +7,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 struct Options {
     number_lines: bool,
+    number_width: usize,
     width: usize,
     columns: usize,
     omit_header: bool,
     header: Option<String>,
     page_length: Option<usize>,
     double_space: bool,
+    form_feed: bool,
     merge: bool,
     separator: Option<u8>,
     indent: usize,
@@ -25,14 +27,26 @@ fn parse_margin(s: &str) -> Result<usize, String> {
         .map_err(|_| format!("'-o MARGIN' invalid line offset: '{s}'"))
 }
 
+fn parse_number_width(s: &str) -> Result<usize, String> {
+    let n = s.parse::<usize>().map_err(|_| {
+        format!("'-n' extra characters or invalid number in the argument: '{s}'\nTry 'pr --help' for more information.")
+    })?;
+    if n == 0 {
+        return Err(format!("'-n' extra characters or invalid number in the argument: '{s}'\nTry 'pr --help' for more information."));
+    }
+    Ok(n)
+}
+
 fn parse_args() -> Result<Options, String> {
     let mut number_lines = false;
+    let mut number_width: usize = 5;
     let mut width: usize = 72;
     let mut columns = 1usize;
     let mut omit_header = false;
     let mut header: Option<String> = None;
     let mut page_length: Option<usize> = None;
     let mut double_space = false;
+    let mut form_feed = false;
     let mut merge = false;
     let mut separator: Option<u8> = None;
     let mut indent: usize = 0;
@@ -52,6 +66,12 @@ fn parse_args() -> Result<Options, String> {
             columns = val.to_string_lossy().parse::<usize>().map_err(|_| "invalid number of columns")?.max(1);
         } else if arg.len() > 1 && arg.starts_with('-') && arg[1..].chars().all(|c| c.is_ascii_digit()) {
             columns = arg[1..].parse::<usize>().map_err(|_| "invalid number of columns")?.max(1);
+        } else if let Some(val) = arg.strip_prefix("--number=") {
+            number_lines = true;
+            number_width = parse_number_width(val)?;
+        } else if arg.len() > 2 && arg.starts_with("-n") && arg[2..].chars().all(|c| c.is_ascii_digit()) {
+            number_lines = true;
+            number_width = parse_number_width(&arg[2..])?;
         } else if arg == "-n" || arg == "--number" {
             number_lines = true;
         } else if arg == "-t" || arg == "--omit-header" {
@@ -68,6 +88,8 @@ fn parse_args() -> Result<Options, String> {
             expand_tabs = true;
         } else if arg == "-d" || arg == "--double-space" {
             double_space = true;
+        } else if arg == "-f" || arg == "--form-feed" {
+            form_feed = true;
         } else if arg == "-m" || arg == "--merge" {
             merge = true;
         } else if arg == "-s" {
@@ -105,7 +127,7 @@ fn parse_args() -> Result<Options, String> {
         } else if let Some(val) = arg.strip_prefix("--header=") {
             header = Some(val.to_string());
         } else if arg == "--help" {
-            print!("Usage: pr [OPTION]... [FILE]...\n");
+            println!("Usage: pr [OPTION]... [FILE]...");
             std::process::exit(0);
         } else if arg == "--version" {
             println!("pr (sfc coreutils) 1.6.0");
@@ -116,9 +138,20 @@ fn parse_args() -> Result<Options, String> {
             let mut chars = arg[1..].chars().peekable();
             while let Some(c) = chars.next() {
                 match c {
-                    'n' => number_lines = true,
+                    'n' => {
+                        number_lines = true;
+                        let r: String = chars.collect();
+                        if !r.is_empty() {
+                            if !r.chars().all(|c| c.is_ascii_digit()) {
+                                return Err(format!("'-n' extra characters or invalid number in the argument: '{r}'\nTry 'pr --help' for more information."));
+                            }
+                            number_width = parse_number_width(&r)?;
+                        }
+                        break;
+                    }
                     't' => omit_header = true,
                     'e' => expand_tabs = true,
+                    'f' => form_feed = true,
                     'o' => {
                         let r: String = chars.collect();
                         let val = if r.is_empty() { args.next().ok_or("option requires an argument -- 'o'")?.to_string_lossy().to_string() } else { r };
@@ -159,12 +192,14 @@ fn parse_args() -> Result<Options, String> {
     if files.is_empty() { files.push(PathBuf::from("-")); }
     Ok(Options {
         number_lines,
+        number_width,
         width,
         columns,
         omit_header: omit_header || page_length.map(|n| n <= 10).unwrap_or(false),
         header,
         page_length,
         double_space,
+        form_feed,
         merge,
         separator,
         indent,
@@ -220,28 +255,51 @@ fn format_timestamp(name: &str) -> String {
     format!("{:04}-{:02}-{:02} {:02}:{:02}", year, m, d, hh, mm)
 }
 
-fn print_header<W: Write>(out: &mut W, header: &str, page: usize, ts: &str, width: usize) -> io::Result<()> {
+fn print_header<W: Write>(
+    out: &mut W,
+    header: &str,
+    page: usize,
+    ts: &str,
+    width: usize,
+    indent: usize,
+) -> io::Result<()> {
     // GNU layout: timestamp at left, file name centered, "Page N" at right.
+    // -o indents the first blank line and the header line itself.
+    for _ in 0..indent { write!(out, " ")?; }
     writeln!(out)?;
     writeln!(out)?;
     let page_str = format!("Page {}", page);
     let used = ts.chars().count() + page_str.chars().count();
     let space = width.saturating_sub(used);
     let hlen = header.chars().count();
-    let left_pad = space.saturating_sub(hlen) / 2;
-    let right_pad = space.saturating_sub(hlen + left_pad);
-    write!(out, "{}", ts)?;
-    for _ in 0..left_pad { write!(out, " ")?; }
-    write!(out, "{}", header)?;
-    for _ in 0..right_pad { write!(out, " ")?; }
-    writeln!(out, "{}", page_str)?;
+    for _ in 0..indent { write!(out, " ")?; }
+    if space >= hlen + 2 {
+        let left_pad = (space - hlen) / 2;
+        let right_pad = space - hlen - left_pad;
+        write!(out, "{}", ts)?;
+        for _ in 0..left_pad { write!(out, " ")?; }
+        write!(out, "{}", header)?;
+        for _ in 0..right_pad { write!(out, " ")?; }
+        writeln!(out, "{}", page_str)?;
+    } else {
+        // Too small to center: GNU keeps one space between each field.
+        writeln!(out, "{} {} {}", ts, header, page_str)?;
+    }
     writeln!(out)?;
     writeln!(out)?;
     Ok(())
 }
 
-fn print_trailer<W: Write>(out: &mut W, lines_on_page: usize, page_len: usize) -> io::Result<()> {
-    // pad to page length then form feed (except we let caller decide); GNU pads with blank lines to fill 66-line page
+fn print_trailer<W: Write>(
+    out: &mut W,
+    lines_on_page: usize,
+    page_len: usize,
+    form_feed: bool,
+) -> io::Result<()> {
+    if form_feed {
+        out.write_all(b"\x0c")?;
+        return Ok(());
+    }
     for _ in lines_on_page..page_len {
         writeln!(out)?;
     }
@@ -264,6 +322,79 @@ fn expand_tabs(s: &str) -> String {
     result
 }
 
+fn pad_to<W: Write>(out: &mut W, col: &mut usize, target: usize) -> io::Result<()> {
+    while (*col / 8 + 1) * 8 <= target {
+        out.write_all(b"\t")?;
+        *col = (*col / 8 + 1) * 8;
+    }
+    while *col < target {
+        out.write_all(b" ")?;
+        *col += 1;
+    }
+    Ok(())
+}
+
+// Multi-column cells keep embedded tabs; the tab byte is written followed by
+// spaces up to the next 8-column field relative to the cell start.
+fn write_cell<W: Write>(
+    out: &mut W,
+    cell: &str,
+    start_col: usize,
+    col: &mut usize,
+    clip: Option<usize>,
+) -> io::Result<()> {
+    let mut tabs = 0usize;
+    for ch in cell.chars() {
+        if let Some(max) = clip {
+            if *col >= start_col + max { break; }
+        }
+        if ch == '\t' {
+            out.write_all(b"\t")?;
+            *col = (*col / 8 + 1) * 8;
+            tabs += 1;
+            let field_target = start_col + tabs * 8;
+            while *col < field_target {
+                out.write_all(b" ")?;
+                *col += 1;
+            }
+        } else {
+            let mut buf = [0u8; 4];
+            out.write_all(ch.encode_utf8(&mut buf).as_bytes())?;
+            *col += 1;
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum NumberTarget {
+    None,
+    First,
+    Each,
+}
+
+struct RowNumbers<'a> {
+    target: NumberTarget,
+    starts: &'a [usize],
+    row: usize,
+    boundary_extra: usize,
+}
+
+impl RowNumbers<'_> {
+    fn value(&self, col: usize) -> Option<String> {
+        let numbered = match self.target {
+            NumberTarget::None => false,
+            NumberTarget::First => col == 0,
+            NumberTarget::Each => true,
+        };
+        if numbered {
+            Some((self.starts.get(col).copied().unwrap_or(1) + self.row).to_string())
+        } else {
+            None
+        }
+    }
+}
+
 fn write_line<W: Write>(out: &mut W, line: &str, opts: &Options) -> io::Result<()> {
     for _ in 0..opts.indent {
         out.write_all(b" ")?;
@@ -279,6 +410,7 @@ fn write_line<W: Write>(out: &mut W, line: &str, opts: &Options) -> io::Result<(
 fn process_file<R: BufRead, W: Write>(mut reader: R, out: &mut W, opts: &Options, name: &str) -> io::Result<()> {
     let page_len = opts.page_length.unwrap_or(66);
     let body_capacity = page_len.saturating_sub(10).max(1);
+    let input_capacity = if opts.double_space { (body_capacity / 2).max(1) } else { body_capacity };
     let header_name = opts.header.as_deref().unwrap_or(name);
     let ts = format_timestamp(name);
     let mut page: usize = 1;
@@ -295,14 +427,21 @@ fn process_file<R: BufRead, W: Write>(mut reader: R, out: &mut W, opts: &Options
         if line_buf.ends_with('\n') { line_buf.pop(); if line_buf.ends_with('\r') { line_buf.pop(); } }
 
         if at_page_start && !opts.omit_header {
-            print_header(out, header_name, page, &ts, opts.width)?;
+            print_header(out, header_name, page, &ts, opts.width, opts.indent)?;
             at_page_start = false;
         }
 
         if opts.number_lines {
-            // GNU pr -n uses width 5 + tab by default-ish; keep simple
-            let numbered = format!("{:>5}\t{}", line_no, line_buf);
-            write_line(out, &numbered, opts)?;
+            // The tab in the number prefix must stay a tab even with -e.
+            for _ in 0..opts.indent { out.write_all(b" ")?; }
+            let prefix = format!("{:>width$}\t", line_no, width = opts.number_width);
+            out.write_all(prefix.as_bytes())?;
+            if opts.expand_tabs {
+                out.write_all(expand_tabs(&line_buf).as_bytes())?;
+            } else {
+                out.write_all(line_buf.as_bytes())?;
+            }
+            writeln!(out)?;
         } else {
             write_line(out, &line_buf, opts)?;
         }
@@ -315,9 +454,9 @@ fn process_file<R: BufRead, W: Write>(mut reader: R, out: &mut W, opts: &Options
         line_no += 1;
         line_on_page += 1;
 
-        if line_on_page >= body_capacity {
+        if line_on_page >= input_capacity {
             if !opts.omit_header {
-                print_trailer(out, 5 + body_output_lines, page_len)?;
+                print_trailer(out, 5 + body_output_lines, page_len, opts.form_feed)?;
             }
             page += 1;
             line_on_page = 0;
@@ -327,7 +466,7 @@ fn process_file<R: BufRead, W: Write>(mut reader: R, out: &mut W, opts: &Options
     }
 
     if !at_page_start && !opts.omit_header {
-        print_trailer(out, 5 + body_output_lines, page_len)?;
+        print_trailer(out, 5 + body_output_lines, page_len, opts.form_feed)?;
     }
 
     Ok(())
@@ -357,6 +496,9 @@ fn process_columns<R: BufRead, W: Write>(
     for line in reader.lines() {
         lines.push(line?);
     }
+    if lines.is_empty() {
+        return Ok(());
+    }
     let page_len = opts.page_length.unwrap_or(66);
     let body_capacity = page_len.saturating_sub(10).max(1);
     let header_name = opts.header.as_deref().unwrap_or(name);
@@ -367,7 +509,7 @@ fn process_columns<R: BufRead, W: Write>(
 
     loop {
         if !opts.omit_header {
-            print_header(out, header_name, page, &ts, opts.width)?;
+            print_header(out, header_name, page, &ts, opts.width, opts.indent)?;
         }
         let end = (start + per_page).min(lines.len());
         let chunk = &lines[start..end];
@@ -383,7 +525,13 @@ fn process_columns<R: BufRead, W: Write>(
             consumed += take;
         }
         let rows = bounds[0].1 - bounds[0].0;
+        let starts: Vec<usize> = bounds.iter().map(|&(from, _)| from + 1).collect();
+        let target = if opts.number_lines { NumberTarget::Each } else { NumberTarget::None };
         for row in 0..rows {
+            let numbers = RowNumbers { target, starts: &starts, row, boundary_extra: 0 };
+            if opts.double_space && row > 0 {
+                writeln!(out)?;
+            }
             let cells: Vec<String> = bounds
                 .iter()
                 .map(|&(from, _to)| {
@@ -395,13 +543,14 @@ fn process_columns<R: BufRead, W: Write>(
                     }
                 })
                 .collect();
-            let present = bounds.iter().any(|&(from, to)| from + row < to);
-            if present {
-                write_merge_row(out, &cells, opts)?;
+            let present: Vec<bool> = bounds.iter().map(|&(from, to)| from + row < to).collect();
+            if present.iter().any(|&p| p) {
+                write_merge_row(out, &cells, &present, &numbers, opts)?;
             }
         }
         if !opts.omit_header {
-            print_trailer(out, 5 + rows.max(1), page_len)?;
+            let factor = if opts.double_space { 2 } else { 1 };
+            print_trailer(out, 5 + rows * factor, page_len, opts.form_feed)?;
         }
         start = end;
         if start >= lines.len() {
@@ -412,29 +561,51 @@ fn process_columns<R: BufRead, W: Write>(
     Ok(())
 }
 
-fn write_merge_row<W: Write>(out: &mut W, cells: &[String], opts: &Options) -> io::Result<()> {
-    let mut col = 0usize;
-    for _ in 0..opts.indent {
-        out.write_all(b" ")?;
+fn write_merge_row<W: Write>(
+    out: &mut W,
+    cells: &[String],
+    present: &[bool],
+    numbers: &RowNumbers,
+    opts: &Options,
+) -> io::Result<()> {
+    let n = cells.len();
+    if n == 0 {
+        return writeln!(out);
     }
-    for (idx, cell) in cells.iter().enumerate() {
-        let rendered = if opts.expand_tabs { expand_tabs(cell) } else { cell.clone() };
-        out.write_all(rendered.as_bytes())?;
-        col += rendered.chars().count();
-        if idx + 1 < cells.len() {
+    let last = present.iter().rposition(|&p| p).unwrap_or(0);
+    let clip = if opts.separator.is_none() {
+        Some((opts.width / n).saturating_sub(1))
+    } else {
+        None
+    };
+    let boundary = |i: usize| {
+        opts.indent + i * opts.width / n + if i > 0 { numbers.boundary_extra } else { 0 }
+    };
+    let mut col = opts.indent;
+    for (i, cell) in cells.iter().enumerate().take(last + 1) {
+        let b = boundary(i);
+        if i == 0 {
+            for _ in 0..opts.indent { out.write_all(b" ")?; }
+        }
+        if (i == 0 || opts.separator.is_none()) && b > col {
+            pad_to(out, &mut col, b)?;
+        }
+        let mut cell_start = b;
+        if let Some(num) = numbers.value(i) {
+            let lead = opts.number_width.saturating_sub(num.chars().count());
+            pad_to(out, &mut col, b + lead)?;
+            out.write_all(num.as_bytes())?;
+            col += num.chars().count();
+            pad_to(out, &mut col, b + 8)?;
+            cell_start = b + 8;
+        }
+        write_cell(out, cell, cell_start, &mut col, clip)?;
+        if i < last {
             if let Some(s) = opts.separator {
                 out.write_all(&[s])?;
                 col += 1;
             } else {
-                let target = (idx + 1) * opts.width / cells.len();
-                while (col / 8 + 1) * 8 <= target {
-                    out.write_all(b"\t")?;
-                    col = (col / 8 + 1) * 8;
-                }
-                while col < target {
-                    out.write_all(b" ")?;
-                    col += 1;
-                }
+                pad_to(out, &mut col, boundary(i + 1))?;
             }
         }
     }
@@ -448,20 +619,28 @@ fn process_merge(opts: &Options, out: &mut impl Write) -> io::Result<()> {
         .map(read_input_lines)
         .collect::<io::Result<Vec<_>>>()?;
     let rows = inputs.iter().map(|v| v.len()).max().unwrap_or(0);
+    if rows == 0 {
+        return Ok(());
+    }
     let page_len = opts.page_length.unwrap_or(66);
     let header_name = opts.header.as_deref().unwrap_or("");
     let ts = format_timestamp(&opts.files[0].to_string_lossy());
     let mut body_output_lines = 0usize;
 
     if !opts.omit_header {
-        print_header(out, header_name, 1, &ts, opts.width)?;
+        print_header(out, header_name, 1, &ts, opts.width, opts.indent)?;
     }
+    let target = if opts.number_lines { NumberTarget::First } else { NumberTarget::None };
+    let extra = if opts.number_lines { 4 } else { 0 };
+    let starts = [1usize];
     for row in 0..rows {
         let cells: Vec<String> = inputs
             .iter()
             .map(|lines| lines.get(row).cloned().unwrap_or_default())
             .collect();
-        write_merge_row(out, &cells, opts)?;
+        let present: Vec<bool> = inputs.iter().map(|lines| row < lines.len()).collect();
+        let numbers = RowNumbers { target, starts: &starts, row, boundary_extra: extra };
+        write_merge_row(out, &cells, &present, &numbers, opts)?;
         if opts.double_space {
             writeln!(out)?;
             body_output_lines += 2;
@@ -470,7 +649,7 @@ fn process_merge(opts: &Options, out: &mut impl Write) -> io::Result<()> {
         }
     }
     if !opts.omit_header {
-        print_trailer(out, 5 + body_output_lines, page_len)?;
+        print_trailer(out, 5 + body_output_lines, page_len, opts.form_feed)?;
     }
     Ok(())
 }
