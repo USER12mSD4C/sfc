@@ -1114,12 +1114,27 @@ struct OutputSink<W: Write> {
     /// by `finish`.
     hold_nul: bool,
     pending_nul: bool,
+    /// Input-record number that produced the held NUL. `Q` on the last
+    /// record must still flush a delimiter belonging to an earlier record.
+    cycle: usize,
+    pending_cycle: usize,
+    /// Set when an explicit command (`q`/`c`) finalized the output; a final
+    /// NUL is then meaningful even for an unterminated -z input record.
+    finalized: bool,
     broken: bool,
 }
 
 impl<W: Write> OutputSink<W> {
     fn new(inner: W, hold_nul: bool) -> Self {
-        Self { inner, hold_nul, pending_nul: false, broken: false }
+        Self { inner, hold_nul, pending_nul: false, cycle: 0, pending_cycle: 0, finalized: false, broken: false }
+    }
+
+    fn begin_cycle(&mut self) {
+        self.cycle += 1;
+    }
+
+    fn pending_nul_from_earlier_cycle(&self) -> bool {
+        self.pending_nul && self.pending_cycle < self.cycle
     }
 
     fn line(&mut self, text: &str, delim: u8) -> io::Result<()> {
@@ -1127,9 +1142,30 @@ impl<W: Write> OutputSink<W> {
         self.write_bytes(text.as_bytes())?;
         if delim == 0 && self.hold_nul {
             self.pending_nul = true;
+            self.pending_cycle = self.cycle;
         } else {
             self.write_bytes(&[delim])?;
         }
+        self.inner.flush()
+    }
+
+    /// Emit a line with its delimiter unconditionally. GNU sed's `l` command
+    /// always terminates its listing with the line delimiter, even under -z
+    /// when the input record itself had no trailing NUL.
+    fn forced_line(&mut self, text: &str, delim: u8) -> io::Result<()> {
+        self.write_pending()?;
+        self.write_bytes(text.as_bytes())?;
+        self.write_bytes(&[delim])?;
+        self.inner.flush()
+    }
+
+    /// Emit the text of an `a` command. Under -z GNU sed terminates appended
+    /// text with the newline from the script line, not with the NUL record
+    /// delimiter.
+    fn appended_text(&mut self, text: &str) -> io::Result<()> {
+        self.write_pending()?;
+        self.write_bytes(text.as_bytes())?;
+        self.write_bytes(b"\n")?;
         self.inner.flush()
     }
 
@@ -1145,6 +1181,7 @@ impl<W: Write> OutputSink<W> {
         self.write_bytes(body)?;
         if trailing_nul {
             self.pending_nul = true;
+            self.pending_cycle = self.cycle;
         }
         self.inner.flush()
     }
@@ -1166,6 +1203,14 @@ impl<W: Write> OutputSink<W> {
             return Err(e);
         }
         Ok(())
+    }
+
+    /// `q` finalizes the output: a held delimiter from the last record is
+    /// written out instead of being dropped at end of input.
+    fn finalize(&mut self) -> io::Result<()> {
+        self.finalized = true;
+        self.write_pending()?;
+        self.inner.flush()
     }
 
     fn finish(&mut self) -> io::Result<()> {
@@ -1194,7 +1239,7 @@ fn flush_reads<W: Write>(out: &mut OutputSink<W>, state: &mut SedState, delim: u
 
 fn flush_cycle_end<W: Write>(out: &mut OutputSink<W>, state: &mut SedState, delim: u8) -> io::Result<()> {
     for line in state.appended.drain(..) {
-        write_line(out, &line, delim)?;
+        out.appended_text(&line)?;
     }
     flush_reads(out, state, delim)
 }
@@ -1431,6 +1476,9 @@ fn run_script<W: Write>(
                         write_line(out, &s, delim)?;
                     }
                     flush_cycle_end(out, state, delim)?;
+                    // `c` emits a complete output line, so a delimiter held
+                    // for an unterminated -z record is written out.
+                    out.finalize()?;
                     state.auto_print = false;
                     return Ok(());
                 }
@@ -1490,12 +1538,22 @@ fn run_script<W: Write>(
                         write_line(out, &state.pattern, delim)?;
                     }
                     flush_cycle_end(out, state, delim)?;
+                    // Unlike a plain end of input, `q` writes the delimiter
+                    // held for a final record that lacked one under -z.
+                    out.finalize()?;
                     state.auto_print = false;
                     state.quit = true;
                 }
                 Command::QuitQuiet(code) => {
                     state.exit_code = code;
                     flush_cycle_end(out, state, delim)?;
+                    // A held delimiter is dropped only when it belongs to
+                    // the final record itself. Stopping early, or stopping
+                    // on the last record with an earlier delimiter still
+                    // pending, writes that delimiter out.
+                    if state.line < last || out.pending_nul_from_earlier_cycle() {
+                        out.finalize()?;
+                    }
                     state.auto_print = false;
                     state.quit = true;
                 }
@@ -1512,6 +1570,7 @@ fn run_script<W: Write>(
                     }
                     *idx += 1;
                     state.line += 1;
+                    out.begin_cycle();
                     state.pattern = lines[*idx].clone();
                     state.substituted = false;
                 }
@@ -1527,8 +1586,11 @@ fn run_script<W: Write>(
                     }
                     *idx += 1;
                     state.line += 1;
+                    out.begin_cycle();
                     let next = lines[*idx].clone();
-                    state.pattern.push('\n');
+                    // `N` joins records with the active line delimiter; with
+                    // -z that is NUL, not the newline from a script text.
+                    state.pattern.push(delim as char);
                     state.pattern.push_str(&next);
                     // Reading a new line resets the substitution flag.
                     state.substituted = false;
@@ -1630,7 +1692,7 @@ fn write_listing<W: Write>(out: &mut OutputSink<W>, text: &str, delim: u8) -> io
         // The escape sequence is kept intact on a single output line.
         if column + repr.len() >= WIDTH {
             chunk.push('\\');
-            write_line(out, &chunk, delim)?;
+            out.forced_line(&chunk, delim)?;
             chunk.clear();
             column = 0;
         }
@@ -1638,7 +1700,7 @@ fn write_listing<W: Write>(out: &mut OutputSink<W>, text: &str, delim: u8) -> io
         column += repr.len();
     }
     chunk.push('$');
-    write_line(out, &chunk, delim)
+    out.forced_line(&chunk, delim)
 }
 
 fn write_line<W: Write>(out: &mut OutputSink<W>, text: &str, delim: u8) -> io::Result<()> {
@@ -1687,6 +1749,7 @@ fn process<W: Write>(
     let mut idx = 0usize;
     while idx < lines.len() {
         if !state.restart {
+            out.begin_cycle();
             state.pattern = lines[idx].clone();
             state.line = base + idx + 1;
             state.substituted = false;
@@ -1781,6 +1844,7 @@ fn main() {
         let stream_base = if separate { 0 } else { base };
         if let Some(suffix) = &opts.inplace {
             let mut edited = Vec::new();
+            let finalized;
             {
                 let mut sink = OutputSink::new(&mut edited, false);
                 process(
@@ -1795,8 +1859,9 @@ fn main() {
                     &mut state,
                 )
                 .ok();
+                finalized = sink.finalized;
             }
-            if delim == 0 && !input.ends_with('\0') && edited.last() == Some(&0) {
+            if delim == 0 && !input.ends_with('\0') && edited.last() == Some(&0) && !finalized {
                 edited.pop();
             }
             let original = PathBuf::from(name.as_deref().unwrap_or("-"));
