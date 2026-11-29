@@ -62,13 +62,44 @@ struct Options {
     separator: Option<u8>,
     ignore_blanks: bool,
     ignore_case: bool,
-    check: bool,
+    check: CheckMode,
     merge: bool,
     debug: bool,
     random: bool,
 }
 
-fn parse_key(s: &str) -> Result<KeySpec, String> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CheckMode {
+    None,
+    DiagnoseFirst,
+    Quiet,
+    Silent,
+}
+
+struct SortError {
+    msg: String,
+    code: u8,
+    try_help: bool,
+}
+
+impl SortError {
+    fn option(msg: impl Into<String>) -> Self {
+        Self { msg: msg.into(), code: 2, try_help: true }
+    }
+
+    fn plain(msg: impl Into<String>, code: u8) -> Self {
+        Self { msg: msg.into(), code, try_help: false }
+    }
+}
+
+fn invalid_key(s: &str) -> SortError {
+    SortError::plain(
+        format!("invalid number at field start: invalid count at start of '{}'", s),
+        2,
+    )
+}
+
+fn parse_key(s: &str) -> Result<KeySpec, SortError> {
     // KEYDEF: F[.C][OPTS][,F[.C][OPTS]] where OPTS includes n,r,b
     let mut numeric = false;
     let mut dictionary = false;
@@ -77,23 +108,28 @@ fn parse_key(s: &str) -> Result<KeySpec, String> {
     let mut reverse = false;
     let mut ignore_blanks = false;
     let parts: Vec<&str> = s.split(',').collect();
-    if parts.is_empty() { return Err("invalid key".to_string()); }
+    if parts.is_empty() { return Err(invalid_key(s)); }
 
-    let mut parse_part = |p: &str, numeric: &mut bool, general: &mut bool, month: &mut bool, reverse: &mut bool| -> Result<(usize, Option<usize>), String> {
+    let mut parse_part = |p: &str, numeric: &mut bool, general: &mut bool, month: &mut bool, reverse: &mut bool| -> Result<(usize, Option<usize>), SortError> {
         let mut chars = p.chars().peekable();
         let mut num = String::new();
         while let Some(&c) = chars.peek() {
             if c.is_ascii_digit() { num.push(c); chars.next(); } else { break; }
         }
-        if num.is_empty() { return Err(format!("invalid key: '{}'", s)); }
-        let field: usize = num.parse().map_err(|_| format!("invalid key: '{}'", s))?;
+        if num.is_empty() { return Err(invalid_key(s)); }
+        let field: usize = num.parse().map_err(|_| invalid_key(s))?;
         let mut ch: Option<usize> = None;
         if chars.peek() == Some(&'.') {
             chars.next();
             let mut cnum = String::new();
             while let Some(&c) = chars.peek() { if c.is_ascii_digit() { cnum.push(c); chars.next(); } else { break; } }
-            if cnum.is_empty() { return Err(format!("invalid key: '{}'", s)); }
-            ch = Some(cnum.parse().map_err(|_| format!("invalid key: '{}'", s))?);
+            if cnum.is_empty() {
+                return Err(SortError::plain(
+                    format!("invalid number after '.': invalid count at start of '{}'", s),
+                    2,
+                ));
+            }
+            ch = Some(cnum.parse().map_err(|_| invalid_key(s))?);
         }
         for c in chars {
             match c {
@@ -122,7 +158,7 @@ fn parse_key(s: &str) -> Result<KeySpec, String> {
     Ok(KeySpec { start_field, start_char, end_field, end_char, numeric, dictionary, general, month, reverse, ignore_blanks })
 }
 
-fn parse_args() -> Result<Options, String> {
+fn parse_args() -> Result<Options, SortError> {
     let mut opts = Options {
         mode: Mode::Default,
         reverse: false,
@@ -135,13 +171,20 @@ fn parse_args() -> Result<Options, String> {
         separator: None,
         ignore_blanks: false,
         ignore_case: false,
-        check: false,
+        check: CheckMode::None,
         merge: false,
         debug: false,
         random: false,
     };
     let mut args = env::args().skip(1);
     let mut end_of_opts = false;
+    let set_separator = |opts: &mut Options, v: &str| -> Result<(), SortError> {
+        if v.is_empty() {
+            return Err(SortError::plain("empty tab", 2));
+        }
+        opts.separator = Some(v.as_bytes()[0]);
+        Ok(())
+    };
     while let Some(arg) = args.next() {
         if !end_of_opts && arg.starts_with('-') && arg.len() > 1 {
             if arg == "--" { end_of_opts = true; continue; }
@@ -150,7 +193,24 @@ fn parse_args() -> Result<Options, String> {
             if arg == "--debug" { opts.debug = true; continue; }
             if arg == "--ignore-leading-blanks" || arg == "-b" { opts.ignore_blanks = true; continue; }
             if arg == "--ignore-case" || arg == "-f" { opts.ignore_case = true; continue; }
-            if arg == "--check" || arg == "-c" || arg == "--check=quiet" || arg == "--check=silent" { opts.check = true; continue; }
+            if arg == "--check" || arg == "-c" {
+                opts.check = CheckMode::DiagnoseFirst;
+                continue;
+            }
+            if let Some(value) = arg.strip_prefix("--check=") {
+                opts.check = match value {
+                    "diagnose-first" => CheckMode::DiagnoseFirst,
+                    "quiet" => CheckMode::Quiet,
+                    "silent" => CheckMode::Silent,
+                    _ => {
+                        return Err(SortError::plain(
+                            format!("invalid argument ‘{}’ for ‘--check’", value),
+                            1,
+                        ));
+                    }
+                };
+                continue;
+            }
             if arg == "--dictionary-order" { opts.mode = Mode::Dictionary; continue; }
             if arg == "--numeric-sort" { opts.mode = Mode::Numeric; continue; }
             if arg == "--general-numeric-sort" { opts.mode = Mode::GeneralNumeric; continue; }
@@ -159,11 +219,11 @@ fn parse_args() -> Result<Options, String> {
             if arg == "--month-sort" || arg == "-M" { opts.mode = Mode::Month; continue; }
             if arg == "--random-sort" || arg == "-R" { opts.random = true; continue; }
             if let Some(value) = arg.strip_prefix("--random-source=") {
-                if value.is_empty() { return Err("--random-source requires a file".to_string()); }
+                if value.is_empty() { return Err(SortError::option("--random-source requires a file")); }
                 continue;
             }
             if arg == "--random-source" {
-                if args.next().is_none() { return Err("--random-source requires a file".to_string()); }
+                if args.next().is_none() { return Err(SortError::option("option '--random-source' requires an argument")); }
                 continue;
             }
             if arg == "--merge" || arg == "-m" { opts.merge = true; continue; }
@@ -171,57 +231,69 @@ fn parse_args() -> Result<Options, String> {
             if arg == "--stable" { opts.stable = true; continue; }
             if arg == "--unique" { opts.unique = true; continue; }
             if arg == "--zero-terminated" { opts.zero_terminated = true; continue; }
-            if arg.starts_with("--output=") {
-                opts.output = Some(PathBuf::from(&arg["--output=".len()..]));
+            if let Some(value) = arg.strip_prefix("--output=") {
+                opts.output = Some(PathBuf::from(value));
                 continue;
             }
             if arg == "--output" {
-                opts.output = Some(PathBuf::from(args.next().ok_or("--output requires arg")?));
+                let v = args.next().ok_or_else(|| SortError::option("option '--output' requires an argument"))?;
+                opts.output = Some(PathBuf::from(v));
                 continue;
             }
-            if arg.starts_with("--key=") {
-                opts.keys.push(parse_key(&arg["--key=".len()..])?);
+            if let Some(value) = arg.strip_prefix("--key=") {
+                opts.keys.push(parse_key(value)?);
                 continue;
             }
             if arg == "--key" {
-                let v = args.next().ok_or("--key requires arg")?;
+                let v = args.next().ok_or_else(|| SortError::option("option '--key' requires an argument"))?;
                 opts.keys.push(parse_key(&v)?);
                 continue;
             }
-            if arg.starts_with("--field-separator=") {
-                let v = &arg["--field-separator=".len()..];
-                opts.separator = v.as_bytes().first().copied();
+            if let Some(value) = arg.strip_prefix("--field-separator=") {
+                set_separator(&mut opts, value)?;
                 continue;
             }
             if arg == "--field-separator" {
-                let v = args.next().ok_or("--field-separator requires arg")?;
-                opts.separator = v.as_bytes().first().copied();
+                let v = args.next().ok_or_else(|| SortError::option("option '--field-separator' requires an argument"))?;
+                set_separator(&mut opts, &v)?;
                 continue;
             }
-            if arg.starts_with("-o") {
-                let val = if arg.len() > 2 { arg[2..].to_string() } else { args.next().ok_or("-o requires arg")? };
+            if let Some(value) = arg.strip_prefix("-o") {
+                let val = if value.is_empty() {
+                    args.next().ok_or_else(|| SortError::option("option requires an argument -- 'o'"))?
+                } else {
+                    value.to_string()
+                };
                 opts.output = Some(PathBuf::from(val));
                 continue;
             }
-            if arg.starts_with("-k") {
-                let val = if arg.len() > 2 { arg[2..].to_string() } else { args.next().ok_or("-k requires arg")? };
+            if let Some(value) = arg.strip_prefix("-k") {
+                let val = if value.is_empty() {
+                    args.next().ok_or_else(|| SortError::option("option requires an argument -- 'k'"))?
+                } else {
+                    value.to_string()
+                };
                 opts.keys.push(parse_key(&val)?);
                 continue;
             }
-            if arg.starts_with("-t") {
-                let val = if arg.len() > 2 { arg[2..].to_string() } else { args.next().ok_or("-t requires arg")? };
-                opts.separator = val.as_bytes().first().copied();
+            if let Some(value) = arg.strip_prefix("-t") {
+                let val = if value.is_empty() {
+                    args.next().ok_or_else(|| SortError::option("option requires an argument -- 't'"))?
+                } else {
+                    value.to_string()
+                };
+                set_separator(&mut opts, &val)?;
                 continue;
             }
             if arg.starts_with("--") {
-                return Err(format!("unrecognized option '{}'", arg));
+                return Err(SortError::option(format!("unrecognized option '{}'", arg)));
             }
             let mut chars = arg.chars().skip(1).peekable();
             while let Some(c) = chars.next() {
                 match c {
                     'b' => opts.ignore_blanks = true,
                     'f' => opts.ignore_case = true,
-                    'c' => opts.check = true,
+                    'c' => opts.check = CheckMode::DiagnoseFirst,
                     'd' => opts.mode = Mode::Dictionary,
                     'n' => opts.mode = Mode::Numeric,
                     'g' => opts.mode = Mode::GeneralNumeric,
@@ -236,23 +308,29 @@ fn parse_args() -> Result<Options, String> {
                     'z' => opts.zero_terminated = true,
                     'o' => {
                         let rest: String = chars.collect();
-                        let val = if rest.is_empty() { args.next().ok_or("-o requires arg")? } else { rest };
+                        let val = if rest.is_empty() {
+                            args.next().ok_or_else(|| SortError::option("option requires an argument -- 'o'"))?
+                        } else { rest };
                         opts.output = Some(PathBuf::from(val));
                         break;
                     }
                     'k' => {
                         let rest: String = chars.collect();
-                        let val = if rest.is_empty() { args.next().ok_or("-k requires arg")? } else { rest };
+                        let val = if rest.is_empty() {
+                            args.next().ok_or_else(|| SortError::option("option requires an argument -- 'k'"))?
+                        } else { rest };
                         opts.keys.push(parse_key(&val)?);
                         break;
                     }
                     't' => {
                         let rest: String = chars.collect();
-                        let val = if rest.is_empty() { args.next().ok_or("-t requires arg")? } else { rest };
-                        opts.separator = val.as_bytes().first().copied();
+                        let val = if rest.is_empty() {
+                            args.next().ok_or_else(|| SortError::option("option requires an argument -- 't'"))?
+                        } else { rest };
+                        set_separator(&mut opts, &val)?;
                         break;
                     }
-                    _ => return Err(format!("invalid option -- '{}'", c)),
+                    _ => return Err(SortError::option(format!("invalid option -- '{}'", c))),
                 }
             }
         } else {
@@ -508,25 +586,19 @@ fn field_bounds(line: &[u8], sep: Option<u8>) -> Vec<(usize, usize)> {
         }
         fields.push((start, line.len()));
     } else {
-        // Default separator: blanks separate fields, but leading blanks are
-        // significant and belong to field 1 (GNU sort behavior).
+        // Default separator: leading blanks are significant and belong to
+        // the field that follows them (GNU sort behavior).  Field 1 starts
+        // at byte 0; each later field starts where the previous one ended.
         let n = line.len();
         if n == 0 { return fields; }
-        let mut i = 0;
-        while i < n && (line[i] == b' ' || line[i] == b'\t') { i += 1; }
-        let first_end = if i >= n {
-            n
-        } else {
-            while i < n && line[i] != b' ' && line[i] != b'\t' { i += 1; }
-            i
-        };
-        fields.push((0, first_end));
-        while i < n {
+        let mut start = 0usize;
+        loop {
+            let mut i = start;
             while i < n && (line[i] == b' ' || line[i] == b'\t') { i += 1; }
-            if i >= n { break; }
-            let start = i;
             while i < n && line[i] != b' ' && line[i] != b'\t' { i += 1; }
             fields.push((start, i));
+            if i >= n { break; }
+            start = i;
         }
     }
     fields
@@ -549,7 +621,17 @@ fn extract_key<'a>(line: &'a [u8], key: &KeySpec, opts: &Options) -> &'a [u8] {
     };
     let eff_start = skip(sf_start, sf_end);
     let start_char_idx = key.start_char.saturating_sub(1);
-    let s_off = eff_start + start_char_idx.min(sf_end.saturating_sub(eff_start));
+    let mut s_off = eff_start + start_char_idx.min(sf_end.saturating_sub(eff_start));
+    // Numeric conversions ignore leading blanks, and GNU's --debug marks
+    // only the converted part of such a key.
+    let numeric_key = key.numeric
+        || key.general
+        || matches!(opts.mode, Mode::Numeric | Mode::GeneralNumeric | Mode::Human);
+    if numeric_key {
+        while s_off < sf_end && (line[s_off] == b' ' || line[s_off] == b'\t') {
+            s_off += 1;
+        }
+    }
 
     let e_off = if let Some(ef) = key.end_field {
         let efi = ef.saturating_sub(1);
@@ -614,6 +696,19 @@ fn cmp_mode(a: &[u8], b: &[u8], mode: Mode, ignore_case: bool) -> Ordering {
     }
 }
 
+// GNU version sort gives '~' a rank below end-of-string, places other
+// punctuation after alphanumerics, and orders equal numbers with more
+// leading zeros first.
+fn version_rank(b: u8) -> (u8, u8) {
+    match b {
+        b'~' => (0, 0),
+        b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z' => (2, b),
+        _ => (3, b),
+    }
+}
+
+const VERSION_END: (u8, u8) = (1, 0);
+
 fn cmp_version(a: &[u8], b: &[u8]) -> Ordering {
     let mut ai = 0usize;
     let mut bi = 0usize;
@@ -623,18 +718,44 @@ fn cmp_version(a: &[u8], b: &[u8]) -> Ordering {
             let bs = bi;
             while ai < a.len() && a[ai].is_ascii_digit() { ai += 1; }
             while bi < b.len() && b[bi].is_ascii_digit() { bi += 1; }
-            let an = std::str::from_utf8(&a[as_..ai]).unwrap().trim_start_matches('0');
-            let bn = std::str::from_utf8(&b[bs..bi]).unwrap().trim_start_matches('0');
-            let cmp = an.len().cmp(&bn.len()).then_with(|| an.cmp(bn));
-            if cmp != Ordering::Equal { return cmp; }
-        } else {
-            let cmp = a[ai].cmp(&b[bi]);
-            if cmp != Ordering::Equal { return cmp; }
-            ai += 1;
-            bi += 1;
+            let an = &a[as_..ai];
+            let bn = &b[bs..bi];
+            let av = &an[an.iter().position(|&c| c != b'0').unwrap_or(an.len())..];
+            let bv = &bn[bn.iter().position(|&c| c != b'0').unwrap_or(bn.len())..];
+            let value_cmp = av.len().cmp(&bv.len()).then_with(|| av.cmp(bv));
+            if value_cmp != Ordering::Equal { return value_cmp; }
+            let zero_cmp = (bn.len() - bv.len()).cmp(&(an.len() - av.len()));
+            if zero_cmp != Ordering::Equal { return zero_cmp; }
+            continue;
+        }
+
+        let ra_start = ai;
+        let rb_start = bi;
+        while ai < a.len() && !a[ai].is_ascii_digit() { ai += 1; }
+        while bi < b.len() && !b[bi].is_ascii_digit() { bi += 1; }
+        let ra = &a[ra_start..ai];
+        let rb = &b[rb_start..bi];
+        let mut j = 0usize;
+        while j < ra.len() && j < rb.len() {
+            let ord = version_rank(ra[j]).cmp(&version_rank(rb[j]));
+            if ord != Ordering::Equal { return ord; }
+            j += 1;
+        }
+        if j == ra.len() && j < rb.len() {
+            let ord = VERSION_END.cmp(&version_rank(rb[j]));
+            if ord != Ordering::Equal { return ord; }
+        } else if j < ra.len() && j == rb.len() {
+            let ord = version_rank(ra[j]).cmp(&VERSION_END);
+            if ord != Ordering::Equal { return ord; }
         }
     }
-    a.len().cmp(&b.len())
+
+    match (ai < a.len(), bi < b.len()) {
+        (false, false) => Ordering::Equal,
+        (false, true) => VERSION_END.cmp(&version_rank(b[bi])),
+        (true, false) => version_rank(a[ai]).cmp(&VERSION_END),
+        (true, true) => Ordering::Equal,
+    }
 }
 
 fn leading_blanks(s: &[u8]) -> &[u8] {
@@ -695,36 +816,53 @@ fn compare_lines(a: &[u8], b: &[u8], opts: &Options) -> Ordering {
     if opts.reverse { last.reverse() } else { last }
 }
 
-fn debug_locale_message(opts: &Options) -> &'static str {
-    match opts.mode {
-        Mode::Numeric | Mode::GeneralNumeric | Mode::Human => "sort: numbers use '.' as a decimal point in this locale",
-        _ => "sort: text ordering performed using simple byte comparison",
+fn emit_debug_locale(opts: &Options) {
+    eprintln!("sort: text ordering performed using simple byte comparison");
+    if matches!(opts.mode, Mode::Numeric | Mode::GeneralNumeric | Mode::Human)
+        || opts.keys.iter().any(|k| k.numeric || k.general)
+    {
+        eprintln!("sort: numbers use '.' as a decimal point in this locale");
     }
 }
 
-fn emit_debug(lines: &[Vec<u8>], opts: &Options) {
-    eprintln!("{}", debug_locale_message(opts));
-    for line in lines {
-        let content = strip_delim(line, opts.zero_terminated);
-        let display = String::from_utf8_lossy(content);
-        eprintln!("{}", display);
+fn write_marks<W: Write>(writer: &mut W, content: &[u8], from: usize, to: usize) -> io::Result<()> {
+    let mut marks = vec![b' '; content.len().max(1)];
+    for i in from..to.min(marks.len()) {
+        marks[i] = b'_';
+    }
+    writer.write_all(&marks)?;
+    writer.write_all(b"\n")
+}
+
+// GNU --debug interleaves the annotation with the sorted lines on stdout;
+// locale comments go to stderr.
+fn emit_debug_line<W: Write>(writer: &mut W, line: &[u8], opts: &Options) -> io::Result<()> {
+    let content = strip_delim(line, opts.zero_terminated);
+    writer.write_all(content)?;
+    writer.write_all(b"\n")?;
+
+    let keyed = !opts.keys.is_empty()
+        || opts.ignore_blanks
+        || opts.ignore_case
+        || opts.mode != Mode::Default;
+    if keyed {
         if opts.keys.is_empty() {
             let used = if opts.ignore_blanks { leading_blanks(content) } else { content };
             let pad = used.as_ptr() as usize - content.as_ptr() as usize;
-            eprintln!("{}{}", " ".repeat(pad), "_".repeat(used.len().max(1)));
+            write_marks(writer, content, pad, pad + used.len())?;
         } else {
-            let mut marks = vec![b' '; content.len().max(1)];
             for key in &opts.keys {
                 let k = extract_key(content, key, opts);
                 if k.is_empty() { continue; }
                 let start = k.as_ptr() as usize - content.as_ptr() as usize;
-                let end = (start + k.len()).min(marks.len());
-                for i in start..end { marks[i] = b'_'; }
+                write_marks(writer, content, start, start + k.len())?;
             }
-            let s: String = marks.iter().map(|&c| c as char).collect();
-            eprintln!("{}", s);
         }
+        write_marks(writer, content, 0, content.len())?;
+    } else {
+        write_marks(writer, content, 0, content.len())?;
     }
+    Ok(())
 }
 
 fn strip_delim(line: &[u8], zero: bool) -> &[u8] {
@@ -744,10 +882,15 @@ fn equal_for_unique(a: &[u8], b: &[u8], opts: &Options) -> bool {
 fn main() -> ExitCode {
     let opts = match parse_args() {
         Ok(o) => o,
-        Err(e) => { eprintln!("sort: {}", e); return ExitCode::from(1); }
+        Err(e) => {
+            eprintln!("sort: {}", e.msg);
+            if e.try_help {
+                eprintln!("Try 'sort --help' for more information.");
+            }
+            return ExitCode::from(e.code);
+        }
     };
 
-    let mut lines: Vec<Vec<u8>> = Vec::new();
     let delim = if opts.zero_terminated { b'\0' } else { b'\n' };
 
     let read_input = |lines: &mut Vec<Vec<u8>>, path: Option<&PathBuf>, delim: u8| -> io::Result<()> {
@@ -764,28 +907,60 @@ fn main() -> ExitCode {
         Ok(())
     };
 
+    if opts.check != CheckMode::None {
+        if opts.files.len() > 1 {
+            eprintln!("sort: extra operand '{}' not allowed with -c", opts.files[1].display());
+            return ExitCode::from(2);
+        }
+        if opts.output.is_some() {
+            eprintln!("sort: options '-co' are incompatible");
+            return ExitCode::from(2);
+        }
+        let mut inputs: Vec<(String, Vec<Vec<u8>>)> = Vec::new();
+        if opts.files.is_empty() {
+            let mut lines = Vec::new();
+            if let Err(e) = read_input(&mut lines, None, delim) {
+                eprintln!("sort: read error: {}", e);
+                return ExitCode::from(1);
+            }
+            inputs.push(("-".to_string(), lines));
+        } else {
+            let path = &opts.files[0];
+            let mut lines = Vec::new();
+            if let Err(e) = read_input(&mut lines, Some(path), delim) {
+                eprintln!("sort: cannot read '{}': {}", path.display(), e);
+                return ExitCode::from(1);
+            }
+            inputs.push((path.display().to_string(), lines));
+        }
+        for (name, lines) in &inputs {
+            for i in 1..lines.len() {
+                let prev = &lines[i - 1];
+                let cur = &lines[i];
+                let disorder = (opts.unique && equal_for_unique(prev, cur, &opts))
+                    || compare_lines(prev, cur, &opts) == Ordering::Greater;
+                if disorder {
+                    if opts.check == CheckMode::DiagnoseFirst {
+                        let content = strip_delim(cur, opts.zero_terminated);
+                        let mut err = io::stderr().lock();
+                        let _ = write!(err, "sort: {}:{}: disorder: ", name, i + 1);
+                        let _ = err.write_all(content);
+                        let _ = err.write_all(&[delim]);
+                    }
+                    return ExitCode::from(1);
+                }
+            }
+        }
+        return ExitCode::from(0);
+    }
+
+    let mut lines: Vec<Vec<u8>> = Vec::new();
     if !opts.merge && opts.files.is_empty() {
         if let Err(e) = read_input(&mut lines, None, delim) { eprintln!("sort: read error: {}", e); return ExitCode::from(1); }
     } else if !opts.merge {
         for f in &opts.files {
             if let Err(e) = read_input(&mut lines, Some(f), delim) { eprintln!("sort: cannot read '{}': {}", f.display(), e); return ExitCode::from(1); }
         }
-    }
-
-    if opts.check {
-        for pair in lines.windows(2) {
-            if compare_lines(&pair[0], &pair[1], &opts) == Ordering::Greater {
-                let bad = String::from_utf8_lossy(strip_delim(&pair[1], opts.zero_terminated));
-                eprintln!("sort: disorder: {}", bad);
-                return ExitCode::from(1);
-            }
-        }
-        return ExitCode::from(0);
-    }
-
-    if opts.merge && !opts.keys.is_empty() {
-        eprintln!("sort: options '--merge' and '--key' are mutually exclusive");
-        return ExitCode::from(1);
     }
 
     let mut writer: Box<dyn Write> = match &opts.output {
@@ -823,9 +998,9 @@ fn main() -> ExitCode {
                 inputs.push(v);
             }
         }
+        if opts.debug { emit_debug_locale(&opts); }
         let mut indices = vec![0usize; inputs.len()];
         let mut prev: Option<Vec<u8>> = None;
-        let mut merged: Vec<Vec<u8>> = Vec::new();
         loop {
             let mut best: Option<usize> = None;
             for (idx, input) in inputs.iter().enumerate() {
@@ -842,19 +1017,13 @@ fn main() -> ExitCode {
             if opts.unique && prev.as_deref().is_some_and(|p| equal_for_unique(p, line, &opts)) {
                 continue;
             }
-            if opts.debug {
-                merged.push(line.clone());
-            } else if let Err(e) = write_line(&mut writer, line) {
-                eprintln!("sort: {}", e);
-                return ExitCode::from(1);
-            }
+            let result = if opts.debug {
+                emit_debug_line(&mut writer, line, &opts)
+            } else {
+                write_line(&mut writer, line)
+            };
+            if let Err(e) = result { eprintln!("sort: {}", e); return ExitCode::from(1); }
             if opts.unique { prev = Some(line.clone()); }
-        }
-        if opts.debug {
-            emit_debug(&merged, &opts);
-            for line in &merged {
-                if let Err(e) = write_line(&mut writer, line) { eprintln!("sort: {}", e); return ExitCode::from(1); }
-            }
         }
         return ExitCode::from(0);
     }
@@ -879,9 +1048,14 @@ fn main() -> ExitCode {
     } else {
         for line in &lines { output.push(line.clone()); }
     }
-    if opts.debug { emit_debug(&output, &opts); }
+    if opts.debug { emit_debug_locale(&opts); }
     for line in &output {
-        if let Err(e) = write_line(&mut writer, line) { eprintln!("sort: {}", e); return ExitCode::from(1); }
+        let result = if opts.debug {
+            emit_debug_line(&mut writer, line, &opts)
+        } else {
+            write_line(&mut writer, line)
+        };
+        if let Err(e) = result { eprintln!("sort: {}", e); return ExitCode::from(1); }
     }
 
     ExitCode::from(0)
