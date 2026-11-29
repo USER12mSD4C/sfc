@@ -482,6 +482,20 @@ fn split_script(script: &str) -> Vec<(String, usize)> {
     // delimited command and swallow a following `;`.
     let mut skipped_sy = false;
     while i < bytes.len() {
+        // GNU sed reads the argument of `e` up to the end of the script line:
+        // semicolons in it belong to the shell command, not to the sed
+        // script. This must be checked before the `;` arm below can split it.
+        if leading_command(&bytes[start..=i]) == Some(b'e') {
+            let (part_end, next_start) = match bytes[i..].iter().position(|&b| b == b'\n') {
+                Some(off) => (i + off, i + off + 1),
+                None => (bytes.len(), bytes.len()),
+            };
+            push_part(&mut out, &script[start..part_end], start);
+            start = next_start;
+            i = start;
+            skipped_sy = false;
+            continue;
+        }
         match bytes[i] {
             b'\\' => i += 2,
             b'{' => {
@@ -502,24 +516,8 @@ fn split_script(script: &str) -> Vec<(String, usize)> {
                 i += 1;
             }
             _ => {
-                // The letter `e` itself must be inspected here, before a
-                // following `;` can split the shell command from its letter.
                 // Keep the prefix form for delimiter skipping: `s` and `y`
                 // are detected at their opening delimiter, one byte later.
-                if leading_command(&bytes[start..=i]) == Some(b'e') {
-                    // GNU sed reads the argument of `e` up to the end of the
-                    // script line: semicolons in it belong to the shell
-                    // command, not to the sed script.
-                    let (part_end, next_start) = match bytes[i..].iter().position(|&b| b == b'\n') {
-                        Some(off) => (i + off, i + off + 1),
-                        None => (bytes.len(), bytes.len()),
-                    };
-                    push_part(&mut out, &script[start..part_end], start);
-                    start = next_start;
-                    i = start;
-                    skipped_sy = false;
-                    continue;
-                }
                 let (fields, plain) = match leading_command(&bytes[start..i]) {
                     // `s/pat/repl/flags` and `y/src/dst/` each have two
                     // more delimiters after the opening one. `y` lists treat
