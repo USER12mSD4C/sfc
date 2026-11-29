@@ -160,6 +160,9 @@ enum Inst {
     Match,
 }
 
+/// Capture slots: a zero-width start/end mark per slot, paired by group.
+type Caps = Vec<Option<(usize, usize)>>;
+
 /// A compiled regular expression.
 #[derive(Clone)]
 pub struct Regex {
@@ -169,6 +172,9 @@ pub struct Regex {
     /// Upper bound on the number of characters the expression can consume.
     /// Used to bound the starting positions tried by lookbehind.
     max_width: usize,
+    /// POSIX ERE/BRE select the longest match at the leftmost start; Perl
+    /// mode keeps the traditional first-match (leftmost-first) behaviour.
+    posix: bool,
 }
 
 fn is_word(c: char) -> bool {
@@ -367,7 +373,7 @@ impl Parser {
                 if self.next() != Some(')') {
                     return Err("unmatched lookahead assertion".to_string());
                 }
-                let sub = Regex::compile_ast(&inner, 2 * (self.groups + 1));
+                let sub = Regex::compile_ast(&inner, 2 * (self.groups + 1), self.mode);
                 if neg { Ast::NegLookAhead(sub) } else { Ast::LookAhead(sub) }
             }
             '(' if self.mode == Mode::Perl
@@ -383,7 +389,7 @@ impl Parser {
                 if self.next() != Some(')') {
                     return Err("unmatched lookbehind assertion".to_string());
                 }
-                let sub = Regex::compile_ast(&inner, 2 * (self.groups + 1));
+                let sub = Regex::compile_ast(&inner, 2 * (self.groups + 1), self.mode);
                 if neg { Ast::NegLookBehind(sub) } else { Ast::LookBehind(sub) }
             }
             '(' if self.mode == Mode::Perl && self.inline_flag().is_some() => {
@@ -805,7 +811,7 @@ impl Regex {
         let mut parser = Parser::new(pattern, mode);
         let ast = parser.parse()?;
         let cap_base = 2 * (parser.groups + 1);
-        let mut re = Self::compile_ast(&ast, cap_base);
+        let mut re = Self::compile_ast(&ast, cap_base, mode);
         re.ngroups = parser.groups;
         Ok(re)
     }
@@ -813,7 +819,7 @@ impl Regex {
     /// Compile an already parsed expression.  `cap_base` is large enough to
     /// cover all capture slots the expression may write; lookaround
     /// sub-expressions reuse their parent's numbering.
-    fn compile_ast(ast: &Ast, cap_base: usize) -> Self {
+    fn compile_ast(ast: &Ast, cap_base: usize, mode: Mode) -> Self {
         let max_width = ast_max_width(ast);
         let mut compiler = Compiler {
             prog: Vec::new(),
@@ -830,12 +836,17 @@ impl Regex {
             ngroups: 0,
             ncaps: compiler.cap_base + compiler.marks,
             max_width,
+            posix: matches!(mode, Mode::Ere | Mode::Bre),
         }
     }
 
     /// Compile a fixed literal string as a regex that matches it exactly.
     pub fn literal(text: &str) -> Self {
-        Self::compile_ast(&Ast::Concat(text.chars().map(Ast::Lit).collect()), 2)
+        Self::compile_ast(
+            &Ast::Concat(text.chars().map(Ast::Lit).collect()),
+            2,
+            Mode::Ere,
+        )
     }
 
     pub fn group_count(&self) -> usize {
@@ -846,8 +857,10 @@ impl Regex {
         self.find(text).is_some()
     }
 
-    /// Find the leftmost match, trying positions in order.  Returns capture
-    /// slots: slot 0 is the whole match, then one pair per group.
+    /// Find the leftmost match, trying positions in order.  POSIX modes
+    /// return the longest match at that start; Perl mode returns the first.
+    /// Returns capture slots: slot 0 is the whole match, then one pair per
+    /// group.
     pub fn find(&self, text: &str) -> Option<Vec<Option<(usize, usize)>>> {
         self.find_at(text, 0)
     }
@@ -869,20 +882,25 @@ impl Regex {
     /// Run the VM from `start`.  When `required_end` is set, only paths that
     /// finish exactly there succeed; this is how lookbehind anchors a match
     /// to the current position.
+    ///
+    /// POSIX ERE/BRE enumerate every path from `start` and keep the longest
+    /// match; ties keep the path found first (alternation branch order).
+    /// Perl mode returns the first match, preserving leftmost-first semantics.
     fn run_to(
         &self,
         chars: &[char],
         start: usize,
         required_end: Option<usize>,
     ) -> Option<Vec<Option<(usize, usize)>>> {
-        let mut caps = vec![None; self.ncaps];
-        let mut stack: Vec<(usize, usize, Vec<Option<(usize, usize)>>)> =
-            vec![(0, start, caps.clone())];
+        let mut best: Option<(usize, Caps)> = None;
+        let mut stack: Vec<(usize, usize, Caps)> = vec![(0, start, vec![None; self.ncaps])];
         let mut steps = 0usize;
         while let Some((pc, pos, mut c)) = stack.pop() {
             steps += 1;
             if steps > 4_000_000 {
-                return None;
+                // Keep any match already found instead of losing it to the
+                // step guard when a POSIX pattern has many equivalent paths.
+                break;
             }
             match &self.prog[pc] {
                 Inst::Char(ch) => {
@@ -1024,12 +1042,20 @@ impl Regex {
                     if required_end.is_some_and(|end| end != pos) {
                         continue;
                     }
-                    caps = c;
-                    return Some(caps);
+                    if !self.posix {
+                        return Some(c);
+                    }
+                    let replace = match &best {
+                        None => true,
+                        Some((end, _)) => pos > *end,
+                    };
+                    if replace {
+                        best = Some((pos, c));
+                    }
                 }
             }
         }
-        None
+        best.map(|(_, caps)| caps)
     }
 }
 
