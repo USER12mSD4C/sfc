@@ -5,6 +5,9 @@ use std::io::{self, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
+const TERSE_FORMAT: &str = "%n %s %b %f %u %g %D %i %h %t %T %X %Y %Z %W %o";
+const TERSE_FS_FORMAT: &str = "%n %i %l %t %s %S %b %f %a %c %d";
+
 fn format_time_full(secs: i64, nsec: i64) -> String {
     let mut tm = unsafe { std::mem::zeroed::<libc::tm>() };
     let raw_time = secs as libc::time_t;
@@ -210,7 +213,13 @@ fn statfs(path: &Path) -> Option<libc::statfs> {
     }
 }
 
-fn expand_fs_format(fmt: &str, path: &Path) -> String {
+fn fs_id_string(st: &libc::statfs) -> String {
+    // GNU prints the two halves of f_fsid as lowercase hex, low half first.
+    let words = unsafe { *(&st.f_fsid as *const libc::fsid_t as *const [u32; 2]) };
+    format!("{:x}{:08x}", words[0], words[1])
+}
+
+fn expand_fs_format(fmt: &str, path: &Path, escapes: bool) -> String {
     let st = match statfs(path) {
         Some(st) => st,
         None => return String::new(),
@@ -218,25 +227,44 @@ fn expand_fs_format(fmt: &str, path: &Path) -> String {
     let mut out = String::new();
     let mut chars = fmt.chars().peekable();
     while let Some(c) = chars.next() {
-        if c != '%' {
-            out.push(c);
-            continue;
-        }
-        match chars.next() {
-            Some('%') => out.push('%'),
-            Some('n') => out.push_str(&path.to_string_lossy()),
-            Some('T') => out.push_str(fs_type_name(st.f_type)),
-            Some('a') => out.push_str(&(st.f_bavail as u64 * st.f_bsize as u64).to_string()),
-            Some('b') => out.push_str(&(st.f_blocks as u64 * st.f_bsize as u64).to_string()),
-            Some('f') => out.push_str(&(st.f_bfree as u64 * st.f_bsize as u64).to_string()),
-            Some('s') | Some('S') => out.push_str(&st.f_bsize.to_string()),
-            Some('c') => out.push_str(&(st.f_ffree as u64).to_string()),
-            Some('d') => out.push_str(&(st.f_files as u64).to_string()),
-            Some(other) => {
-                out.push('%');
-                out.push(other);
-            }
-            None => out.push('%'),
+        match c {
+            '%' => match chars.next() {
+                Some('%') => out.push('%'),
+                Some('n') => out.push_str(&path.to_string_lossy()),
+                Some('T') => out.push_str(fs_type_name(st.f_type)),
+                Some('t') => out.push_str(&format!("{:x}", st.f_type)),
+                Some('i') => out.push_str(&fs_id_string(&st)),
+                Some('l') => out.push_str(&st.f_namelen.to_string()),
+                Some('a') => out.push_str(&st.f_bavail.to_string()),
+                Some('b') => out.push_str(&st.f_blocks.to_string()),
+                Some('f') => out.push_str(&st.f_bfree.to_string()),
+                Some('s') => out.push_str(&st.f_bsize.to_string()),
+                Some('S') => out.push_str(&st.f_frsize.to_string()),
+                Some('c') => out.push_str(&(st.f_files as u64).to_string()),
+                Some('d') => out.push_str(&(st.f_ffree as u64).to_string()),
+                Some(other) => {
+                    out.push('%');
+                    out.push(other);
+                }
+                None => out.push('%'),
+            },
+            '\\' if escapes => match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some('r') => out.push('\r'),
+                Some('a') => out.push('\x07'),
+                Some('b') => out.push('\x08'),
+                Some('f') => out.push('\x0c'),
+                Some('v') => out.push('\x0b'),
+                Some('0') => out.push('\0'),
+                Some('\\') => out.push('\\'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            },
+            other => out.push(other),
         }
     }
     out
@@ -327,6 +355,12 @@ fn expand_format(
     result
 }
 
+fn option_error(message: &str) -> ! {
+    eprintln!("stat: {message}");
+    eprintln!("Try 'stat --help' for more information.");
+    std::process::exit(1)
+}
+
 fn take_value(attached: &str, args: &[OsString], i: &mut usize) -> Option<String> {
     if !attached.is_empty() {
         return Some(attached.to_string());
@@ -347,6 +381,7 @@ fn main() -> io::Result<()> {
     let mut files: Vec<OsString> = Vec::new();
     let mut dereference = false;
     let mut fs_mode = false;
+    let mut terse = false;
     let mut i = 1;
     while i < args.len() {
         let s = args[i].to_string_lossy().into_owned();
@@ -360,48 +395,53 @@ fn main() -> io::Result<()> {
         } else if s == "--format" {
             match take_value("", &args, &mut i) {
                 Some(value) => format = Some((value, true, false)),
-                None => {
-                    eprintln!("stat: option '--format' requires an argument");
-                    std::process::exit(1);
-                }
+                None => option_error("option '--format' requires an argument"),
             }
         } else if let Some(value) = s.strip_prefix("--printf=") {
             format = Some((value.to_string(), false, true));
         } else if s == "--printf" {
             match take_value("", &args, &mut i) {
                 Some(value) => format = Some((value, false, true)),
-                None => {
-                    eprintln!("stat: option '--printf' requires an argument");
-                    std::process::exit(1);
-                }
+                None => option_error("option '--printf' requires an argument"),
             }
-        } else if s == "-c" {
-            match take_value("", &args, &mut i) {
-                Some(value) => format = Some((value, true, false)),
-                None => {
-                    eprintln!("stat: option '-c' requires an argument");
-                    std::process::exit(1);
-                }
-            }
-        } else if let Some(value) = s.strip_prefix("-c") {
-            if !value.is_empty() {
-                format = Some((value.to_string(), true, false));
-            }
-        } else if s == "-f" || s == "--file-system" {
+        } else if s == "--file-system" {
             fs_mode = true;
-        } else if s == "-t" || s == "--terse" {
-            format = Some((
-                "%n %s %b %f %u %g %D %i %h %t %T %X %Y %Z %W %o".to_string(),
-                true,
-                false,
-            ));
-        } else if s == "-L" || s == "-H" || s == "--dereference" {
+        } else if s == "--terse" {
+            terse = true;
+        } else if s == "--dereference" {
             dereference = true;
         } else if s == "--no-dereference" {
             dereference = false;
-        } else if s.starts_with('-') && s.len() > 1 {
-            eprintln!("stat: invalid option: {s}");
-            std::process::exit(1);
+        } else if let Some(short) = s.strip_prefix('-') {
+            if short.is_empty() {
+                // A lone "-" is an operand, not an option.
+                files.push(args[i - 1].clone());
+                continue;
+            }
+            if short.starts_with('-') {
+                option_error(&format!("unrecognized option '{s}'"));
+            }
+            // GNU-style short options may be combined: -LcFMT, -tf, -fL, ...
+            let mut chars = short.char_indices().peekable();
+            while let Some((_, c)) = chars.next() {
+                match c {
+                    'L' | 'H' => dereference = true,
+                    'f' => fs_mode = true,
+                    't' => terse = true,
+                    'c' => {
+                        // Any remaining characters belong to -c; if there are
+                        // none, the format is the next argument (even if it
+                        // begins with '-').
+                        let attached = chars.peek().map(|&(idx, _)| &short[idx..]).unwrap_or("");
+                        while chars.next().is_some() {}
+                        match take_value(attached, &args, &mut i) {
+                            Some(value) => format = Some((value.to_string(), true, false)),
+                            None => option_error("option requires an argument -- 'c'"),
+                        }
+                    }
+                    other => option_error(&format!("invalid option -- '{other}'")),
+                }
+            }
         } else {
             files.push(args[i - 1].clone());
         }
@@ -412,6 +452,20 @@ fn main() -> io::Result<()> {
         eprintln!("Try 'stat --help' for more information.");
         std::process::exit(1);
     }
+
+    // An explicit -c/--format/--printf wins over -t; otherwise -t selects the
+    // terse format appropriate for the current (file or file-system) mode.
+    let format = format.or_else(|| {
+        if terse {
+            Some((
+                if fs_mode { TERSE_FS_FORMAT } else { TERSE_FORMAT }.to_string(),
+                true,
+                false,
+            ))
+        } else {
+            None
+        }
+    });
 
     if let Some((fmt, add_newline, escapes)) = format {
         let stdout = io::stdout();
@@ -433,7 +487,7 @@ fn main() -> io::Result<()> {
                 }
             };
             let mut line = if fs_mode {
-                expand_fs_format(&fmt, path)
+                expand_fs_format(&fmt, path, escapes)
             } else {
                 expand_format(&fmt, path, &meta, escapes, dereference)
             };
@@ -453,10 +507,11 @@ fn main() -> io::Result<()> {
         for file in &files {
             let path = Path::new(file);
             if let Some(st) = statfs(path) {
-                println!("  File: {}", display_name(&path.to_string_lossy()));
+                // In file-system mode GNU always quotes the name with double quotes.
+                println!("  File: \"{}\"", path.to_string_lossy());
                 println!(
-                    "    ID: {:x} Namelen: {}     Type: {}",
-                    0,
+                    "    ID: {} Namelen: {}     Type: {}",
+                    fs_id_string(&st),
                     st.f_namelen,
                     fs_type_name(st.f_type)
                 );
