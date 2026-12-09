@@ -8,6 +8,105 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// contain NUL, so this is safe as an internal sentinel.
 pub const ARRAY_UNSET: &str = "\u{0}";
 
+/// Associative array storage that reproduces bash's iteration order exactly.
+///
+/// bash keeps a chained hash table: FNV-1 (32-bit) over the key, 1024 buckets
+/// initially, growing to `buckets * 4` when an insert would exceed twice the
+/// bucket count. New keys are pushed at the head of their bucket chain, so a
+/// bucket iterates newest-first; buckets iterate ascending. Rehashing walks
+/// the old table in iteration order and head-inserts each key into the new
+/// one, which is why the order cannot be recomputed from the key set alone -
+/// the table state is maintained incrementally here.
+#[derive(Clone, Debug)]
+pub struct AssocMap {
+    map: HashMap<String, String>,
+    buckets: Vec<Vec<String>>,
+    nbuckets: usize,
+}
+
+/// FNV-1 32-bit, the hash bash uses for associative-array keys.
+pub fn assoc_hash(key: &str) -> u64 {
+    let mut h: u32 = 2_166_136_261;
+    for b in key.as_bytes() {
+        h = h.wrapping_mul(16_777_619);
+        h ^= *b as u32;
+    }
+    h as u64
+}
+
+impl AssocMap {
+    pub fn new() -> Self {
+        Self {
+            map: HashMap::new(),
+            buckets: vec![Vec::new(); 1024],
+            nbuckets: 1024,
+        }
+    }
+
+    fn rehash(&mut self) {
+        let old = self.ordered_keys();
+        self.nbuckets *= 4;
+        self.buckets = vec![Vec::new(); self.nbuckets];
+        for key in old {
+            let b = (assoc_hash(&key) % self.nbuckets as u64) as usize;
+            self.buckets[b].insert(0, key);
+        }
+    }
+
+    pub fn insert(&mut self, key: String, value: String) {
+        if self.map.contains_key(&key) {
+            // Updating an existing key keeps its place in the table.
+            self.map.insert(key, value);
+            return;
+        }
+        if self.map.len() + 1 > 2 * self.nbuckets {
+            self.rehash();
+        }
+        let b = (assoc_hash(&key) % self.nbuckets as u64) as usize;
+        self.buckets[b].insert(0, key.clone());
+        self.map.insert(key, value);
+    }
+
+    pub fn remove(&mut self, key: &str) -> Option<String> {
+        let old = self.map.remove(key);
+        if old.is_some() {
+            let b = (assoc_hash(key) % self.nbuckets as u64) as usize;
+            if let Some(chain) = self.buckets.get_mut(b) {
+                if let Some(pos) = chain.iter().position(|k| k == key) {
+                    chain.remove(pos);
+                }
+            }
+        }
+        old
+    }
+
+    /// Keys in bash's iteration order: buckets ascending, chains head-first.
+    pub fn ordered_keys(&self) -> Vec<String> {
+        let mut out = Vec::with_capacity(self.map.len());
+        for chain in &self.buckets {
+            for key in chain {
+                if self.map.contains_key(key) {
+                    out.push(key.clone());
+                }
+            }
+        }
+        out
+    }
+}
+
+impl Default for AssocMap {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::ops::Deref for AssocMap {
+    type Target = HashMap<String, String>;
+    fn deref(&self) -> &Self::Target {
+        &self.map
+    }
+}
+
 /// `shopt` options that are enabled in a fresh shell. Bash publishes the
 /// enabled options through `$BASHOPTS`; sfsh keeps only explicitly changed
 /// options in `shopt_opts`, so the defaults are listed here as well.
@@ -89,7 +188,7 @@ pub struct ShellVars {
     /// `declare -x NAME`). They must not appear as empty-valued variables.
     pub exported_unset: HashSet<String>,
     pub arrays: HashMap<String, Vec<String>>,
-    pub assoc: HashMap<String, HashMap<String, String>>,
+    pub assoc: HashMap<String, AssocMap>,
     pub positional: Vec<String>,
     pub last_status: i32,
     /// Set when an unbound variable is expanded with `set -u`.
@@ -785,7 +884,7 @@ impl ShellVars {
         self.arrays.get(&name)
     }
 
-    pub fn get_assoc(&self, name: &str) -> Option<&HashMap<String, String>> {
+    pub fn get_assoc(&self, name: &str) -> Option<&AssocMap> {
         let name = self.resolve_nameref(name);
         self.assoc.get(&name)
     }
@@ -865,17 +964,9 @@ impl ShellVars {
             .unwrap_or(0)
     }
 
-    /// Order associative keys the way bash's hash-table walk does for the
-    /// common cases: single-character keys come back in reverse character
-    /// order, while longer keys keep a stable lexical order.
-    pub fn assoc_keys_ordered(map: &HashMap<String, String>) -> Vec<String> {
-        let mut keys: Vec<String> = map.keys().cloned().collect();
-        if keys.iter().all(|key| key.chars().count() == 1) {
-            keys.sort_by(|a, b| b.cmp(a));
-        } else {
-            keys.sort();
-        }
-        keys
+    /// Order associative keys exactly as bash's hash-table walk does.
+    pub fn assoc_keys_ordered(map: &AssocMap) -> Vec<String> {
+        map.ordered_keys()
     }
 
     pub fn remove_array_elem(&mut self, name: &str, idx: usize) {
