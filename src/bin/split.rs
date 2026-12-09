@@ -6,6 +6,7 @@ use std::process::ExitCode;
 
 #[derive(Clone, Copy)]
 enum NumberMode {
+    Size,
     Lines,
     RoundRobin,
 }
@@ -14,6 +15,7 @@ struct Options {
     lines: Option<usize>,
     bytes: Option<usize>,
     number: Option<(NumberMode, usize)>,
+    chunk: Option<usize>,
     suffix_len: usize,
     suffix_start: usize,
     numeric_suffixes: bool,
@@ -36,23 +38,44 @@ fn parse_size(s: &str) -> Result<usize, String> {
     n.checked_mul(mult).ok_or_else(|| format!("size too large: '{}'", s))
 }
 
-fn parse_number(s: &str) -> Result<(NumberMode, usize), String> {
-    let (mode, num) = if let Some(rest) = s.strip_prefix("l/") {
-        (NumberMode::Lines, rest)
-    } else if let Some(rest) = s.strip_prefix("r/") {
-        (NumberMode::RoundRobin, rest)
-    } else {
-        return Err(format!("invalid number of chunks: '{}'", s));
-    };
-    let n: usize = num.parse().map_err(|_| format!("invalid number of chunks: '{}'", s))?;
-    if n == 0 { return Err(format!("invalid number of chunks: '{}'", s)); }
-    Ok((mode, n))
+fn parse_chunk_count(num: &str) -> Result<usize, String> {
+    let n: usize = num.parse().map_err(|_| format!("invalid number of chunks: '{}'", num))?;
+    if n == 0 { return Err(format!("invalid number of chunks: '{}'", num)); }
+    Ok(n)
+}
+
+fn parse_number(s: &str) -> Result<(NumberMode, usize, Option<usize>), String> {
+    if let Some(rest) = s.strip_prefix("l/") {
+        return Ok((NumberMode::Lines, parse_chunk_count(rest)?, None));
+    }
+    if let Some(rest) = s.strip_prefix("r/") {
+        return Ok((NumberMode::RoundRobin, parse_chunk_count(rest)?, None));
+    }
+    if let Some((k, n)) = s.split_once('/') {
+        let n = parse_chunk_count(n)?;
+        let k: usize = k.parse().map_err(|_| format!("invalid chunk number: '{}'", k))?;
+        if k == 0 || k > n {
+            return Err(format!("invalid chunk number: '{}'", k));
+        }
+        return Ok((NumberMode::Size, n, Some(k - 1)));
+    }
+    Ok((NumberMode::Size, parse_chunk_count(s)?, None))
+}
+
+fn claim_mode(seen: &mut bool) -> Result<(), String> {
+    if *seen {
+        return Err("cannot split in more than one way".to_string());
+    }
+    *seen = true;
+    Ok(())
 }
 
 fn parse_args() -> Result<Options, String> {
     let mut lines: Option<usize> = None;
     let mut bytes: Option<usize> = None;
     let mut number: Option<(NumberMode, usize)> = None;
+    let mut chunk: Option<usize> = None;
+    let mut mode_seen = false;
     let mut suffix_len: usize = 2;
     let mut suffix_start: usize = 0;
     let mut numeric_suffixes = false;
@@ -69,27 +92,33 @@ fn parse_args() -> Result<Options, String> {
             if let Some(p) = rest.get(1) { prefix = Some(p.to_string_lossy().to_string()); }
             break;
         } else if arg == "-l" || arg == "--lines" {
+            claim_mode(&mut mode_seen)?;
             let val = args.next().ok_or("option requires an argument -- 'l'")?;
             let s = val.to_string_lossy().to_string();
             lines = Some(s.parse().map_err(|_| format!("invalid number of lines: '{}'", s))?);
             bytes = None;
         } else if let Some(rest) = arg.strip_prefix("-l") {
             if rest.is_empty() { return Err("option requires an argument -- 'l'".to_string()); }
+            claim_mode(&mut mode_seen)?;
             lines = Some(rest.parse().map_err(|_| format!("invalid number of lines: '{}'", rest))?);
             bytes = None;
         } else if let Some(val) = arg.strip_prefix("--lines=") {
+            claim_mode(&mut mode_seen)?;
             lines = Some(val.parse().map_err(|_| format!("invalid number of lines: '{}'", val))?);
             bytes = None;
         } else if arg == "-b" || arg == "--bytes" {
+            claim_mode(&mut mode_seen)?;
             let val = args.next().ok_or("option requires an argument -- 'b'")?;
             let s = val.to_string_lossy().to_string();
             bytes = Some(parse_size(&s)?);
             lines = None;
         } else if let Some(rest) = arg.strip_prefix("-b") {
             if rest.is_empty() { return Err("option requires an argument -- 'b'".to_string()); }
+            claim_mode(&mut mode_seen)?;
             bytes = Some(parse_size(rest)?);
             lines = None;
         } else if let Some(val) = arg.strip_prefix("--bytes=") {
+            claim_mode(&mut mode_seen)?;
             bytes = Some(parse_size(val)?);
             lines = None;
         } else if arg == "-a" || arg == "--suffix-length" {
@@ -104,16 +133,25 @@ fn parse_args() -> Result<Options, String> {
         } else if arg == "-n" || arg == "--number" {
             let val = args.next().ok_or("option requires an argument -- 'n'")?;
             let s = val.to_string_lossy().to_string();
-            number = Some(parse_number(&s)?);
+            let (m, n, k) = parse_number(&s)?;
+            claim_mode(&mut mode_seen)?;
+            number = Some((m, n));
+            chunk = k;
             lines = None;
             bytes = None;
         } else if let Some(rest) = arg.strip_prefix("-n") {
             if rest.is_empty() { return Err("option requires an argument -- 'n'".to_string()); }
-            number = Some(parse_number(rest)?);
+            let (m, n, k) = parse_number(rest)?;
+            claim_mode(&mut mode_seen)?;
+            number = Some((m, n));
+            chunk = k;
             lines = None;
             bytes = None;
         } else if let Some(val) = arg.strip_prefix("--number=") {
-            number = Some(parse_number(val)?);
+            let (m, n, k) = parse_number(val)?;
+            claim_mode(&mut mode_seen)?;
+            number = Some((m, n));
+            chunk = k;
             lines = None;
             bytes = None;
         } else if let Some(val) = arg.strip_prefix("--additional-suffix=") {
@@ -201,6 +239,7 @@ fn parse_args() -> Result<Options, String> {
         lines,
         bytes,
         number,
+        chunk,
         suffix_len,
         suffix_start,
         numeric_suffixes,
@@ -249,7 +288,7 @@ fn main() -> ExitCode {
         Err(e) => { eprintln!("split: {}", e); return ExitCode::from(1); }
     };
 
-    let reader: Box<dyn Read> = match &opts.file {
+    let mut reader: Box<dyn Read> = match &opts.file {
         None => Box::new(io::stdin()),
         Some(p) if p.as_os_str() == "-" => Box::new(io::stdin()),
         Some(p) => match File::open(p) {
@@ -263,6 +302,47 @@ fn main() -> ExitCode {
 
     let mut suffix_num: usize = 0;
     let mut had_error = false;
+
+    if let Some((mode, n_chunks)) = opts.number {
+        if let NumberMode::Size = mode {
+            let mut data: Vec<u8> = Vec::new();
+            if let Err(e) = reader.read_to_end(&mut data) {
+                eprintln!("split: {}", e);
+                return ExitCode::from(1);
+            }
+            let total = data.len();
+            let base = total / n_chunks;
+            let extra = total % n_chunks;
+            match opts.chunk {
+                Some(k) => {
+                    let start = k * base + std::cmp::min(k, extra);
+                    let take = base + if k < extra { 1 } else { 0 };
+                    let mut out = io::stdout();
+                    if let Err(e) = out.write_all(&data[start..start + take]) {
+                        eprintln!("split: {}", e);
+                        return ExitCode::from(1);
+                    }
+                    let _ = out.flush();
+                }
+                None => {
+                    let mut pos = 0usize;
+                    for i in 0..n_chunks {
+                        let take = base + if i < extra { 1 } else { 0 };
+                        let mut f = match next_writer(&opts, i) {
+                            Ok(f) => f,
+                            Err(e) => { eprintln!("split: {}", e); return ExitCode::from(1); }
+                        };
+                        if let Err(e) = f.write_all(&data[pos..pos + take]) {
+                            eprintln!("split: {}", e);
+                            return ExitCode::from(1);
+                        }
+                        pos += take;
+                    }
+                }
+            }
+            return ExitCode::from(0);
+        }
+    }
 
     if let Some((mode, n_chunks)) = opts.number {
         let mut buf_reader = BufReader::new(reader);
@@ -298,6 +378,7 @@ fn main() -> ExitCode {
                     }
                 }
             }
+            NumberMode::Size => {}
         }
     } else if let Some(bytes_limit) = opts.bytes {
         let mut buf = vec![0u8; 64 * 1024];
