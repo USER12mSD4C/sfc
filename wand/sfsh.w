@@ -420,6 +420,11 @@ sect.sh
     u64 lem_rm_err = 0;
     u64 lem_resolved_p = 0;
     u64 lem_resolved_l = 0;
+    u64 repl_histp = 0;
+    u64 repl_histl = 0;
+    u64 repl_saved_ok = 0;
+    u64 repl_skip_lf = 0;
+    u8 repl_saved[64];
 EOS
 
 fn sh_init_ops() {
@@ -19757,6 +19762,1009 @@ fn source_if_exists2(u64 pptr, u64 plen) -> u64 {
     return(1);
 }
 
+// ---------- interactive REPL (raw-mode line editor, mirrors Rust main loop) ----------
+fn repl_contains(u64 p, u64 l, u64 needle, u64 nlen) -> u64 {
+    u64 i = 0;
+    u8* s = (u8*)p;
+    u8* nd = (u8*)needle;
+    u64 j = 0;
+    u64 ok = 0;
+    if (nlen == 0) { return(1); }
+    if (nlen > l) { return(0); }
+    while (i + nlen <= l) {
+        j = 0;
+        ok = 1;
+        while (j < nlen) {
+            if (s[i + j] != nd[j]) { ok = 0; break; }
+            j = j + 1;
+        }
+        if (ok == 1) { return(1); }
+        i = i + 1;
+    }
+    return(0);
+}
+
+fn repl_color_level() -> u64 {
+    u64 termp = 0;
+    u64 terml = 0;
+    u64 ctp = 0;
+    u64 ctl = 0;
+    if (fd_isatty(1) == 0) { return(0); }
+    vars_get_wrapped((u64)"NO_COLOR", 8);
+    if (sh:vg_found == 1) { return(0); }
+    vars_get_wrapped((u64)"TERM", 4);
+    if (sh:vg_found == 1) {
+        termp = dup_bytes(sh:vg_ptr, sh:vg_len);
+        terml = sh:vg_len;
+    }
+    if (str_eq_lit(termp, terml, "dumb") == 1) { return(0); }
+    vars_get_wrapped((u64)"COLORTERM", 9);
+    if (sh:vg_found == 1) {
+        ctp = dup_bytes(sh:vg_ptr, sh:vg_len);
+        ctl = sh:vg_len;
+    }
+    if (str_eq_lit(ctp, ctl, "truecolor") == 1 || str_eq_lit(ctp, ctl, "24bit") == 1) { return(3); }
+    if (repl_contains(termp, terml, (u64)"kitty", 5) == 1) { return(3); }
+    if (repl_contains(termp, terml, (u64)"truecolor", 9) == 1) { return(3); }
+    if (repl_contains(termp, terml, (u64)"direct", 6) == 1) { return(3); }
+    if (repl_contains(termp, terml, (u64)"24bit", 5) == 1) { return(3); }
+    if (repl_contains(termp, terml, (u64)"256color", 8) == 1) { return(2); }
+    return(1);
+}
+
+fn repl_color(u64 sb, u64 lvl, u64 kind) {
+    if (lvl == 0) { return; }
+    if (kind == 0) { sb_puts(sb, (u8*)"\033[0m"); return; }
+    if (lvl == 1) {
+        if (kind == 1) { sb_puts(sb, (u8*)"\033[32m"); }
+        if (kind == 2) { sb_puts(sb, (u8*)"\033[31m"); }
+        if (kind == 3) { sb_puts(sb, (u8*)"\033[35m"); }
+        if (kind == 4) { sb_puts(sb, (u8*)"\033[34m"); }
+        return;
+    }
+    if (lvl == 2) {
+        if (kind == 1) { sb_puts(sb, (u8*)"\033[38;5;114m"); }
+        if (kind == 2) { sb_puts(sb, (u8*)"\033[38;5;167m"); }
+        if (kind == 3) { sb_puts(sb, (u8*)"\033[38;5;183m"); }
+        if (kind == 4) { sb_puts(sb, (u8*)"\033[38;5;117m"); }
+        return;
+    }
+    if (kind == 1) { sb_puts(sb, (u8*)"\033[38;2;166;227;161m"); }
+    if (kind == 2) { sb_puts(sb, (u8*)"\033[38;2;243;139;168m"); }
+    if (kind == 3) { sb_puts(sb, (u8*)"\033[38;2;203;166;247m"); }
+    if (kind == 4) { sb_puts(sb, (u8*)"\033[38;2;137;180;250m"); }
+}
+
+fn repl_hostname_sb(u64 sb) {
+    u64 content = read_file_sb((u64)"/proc/sys/kernel/hostname", 25);
+    u64 ln = 0;
+    u64 i = 0;
+    if (content == 0) {
+        sb_puts(sb, (u8*)"unknown");
+        return;
+    }
+    ln = sb_len(content);
+    while (ln > 0) {
+        u8 c = sb_byte(content, ln - 1);
+        if (c == 10 || c == 13 || c == 32 || c == 9) { ln = ln - 1; } else { break; }
+    }
+    while (i < ln) {
+        u8 c = sb_byte(content, i);
+        if (c == 10 || c == 13 || c == 32 || c == 9) { break; }
+        sb_putc(sb, c);
+        i = i + 1;
+    }
+    if (sb_len(sb) == 0) { sb_puts(sb, (u8*)"unknown"); }
+}
+
+fn repl_cwd_sb(u64 sb) {
+    u8 buf[4096];
+    u64 r = sys_getcwd(buf*adr, 4096);
+    if (syscall_error(r) == 0) {
+        sb_puts(sb, buf*adr);
+    }
+}
+
+fn repl_num_sb(u64 sb, u64 v) {
+    u8 nb[24];
+    utoa(v, nb*adr);
+    sb_puts(sb, nb*adr);
+}
+
+fn repl_expand_ps(u64 out, u64 p, u64 l) {
+    u64 i = 0;
+    u8* s = (u8*)p;
+    u8 c = 0;
+    u8 nc = 0;
+    u64 tmp = 0;
+    while (i < l) {
+        c = s[i];
+        if (c == 92 && i + 1 < l) {
+            nc = s[i + 1];
+            if (nc == 117) {
+                vars_get_wrapped((u64)"USER", 4);
+                if (sh:vg_found == 1) { sb_putn(out, sh:vg_ptr, sh:vg_len); }
+            } else if (nc == 104) {
+                repl_hostname_sb(out);
+            } else if (nc == 119) {
+                tmp = sb_new();
+                repl_cwd_sb(tmp);
+                sb_putn(out, sb_ptr(tmp), sb_len(tmp));
+            } else if (nc == 87) {
+                tmp = sb_new();
+                repl_cwd_sb(tmp);
+                if (sb_len(tmp) == 0) {
+                    sb_putc(out, 126);
+                } else {
+                    u64 tl = sb_len(tmp);
+                    u64 last = 0;
+                    u64 seen = 0;
+                    u64 j = 0;
+                    while (tl > 1 && sb_byte(tmp, tl - 1) == 47) { tl = tl - 1; }
+                    while (j < tl) {
+                        if (sb_byte(tmp, j) == 47) { last = j + 1; seen = 1; }
+                        j = j + 1;
+                    }
+                    if (seen == 1 && last < tl) {
+                        sb_putn(out, sb_ptr(tmp) + last, tl - last);
+                    } else if (tl == 1 && sb_byte(tmp, 0) == 47) {
+                        sb_putc(out, 126);
+                    } else {
+                        sb_putn(out, sb_ptr(tmp), tl);
+                    }
+                }
+            } else if (nc == 36) {
+                sb_putc(out, 36);
+            } else if (nc == 33) {
+                repl_num_sb(out, sh:v_lastbg);
+            } else if (nc == 63) {
+                repl_num_sb(out, sh:v_status);
+            } else if (nc == 115) {
+                sb_puts(out, (u8*)"sfsh");
+            } else if (nc == 118) {
+                sb_puts(out, (u8*)"0.1");
+            } else {
+                sb_putc(out, 92);
+                sb_putc(out, nc);
+            }
+            i = i + 2;
+        } else if (c == 36 && i + 1 < l && s[i + 1] == 63) {
+            repl_num_sb(out, sh:v_status);
+            i = i + 2;
+        } else {
+            sb_putc(out, c);
+            i = i + 1;
+        }
+    }
+}
+
+fn repl_prompt_sb(u64 out, u64 cont) {
+    u64 lvl = repl_color_level();
+    u64 homep = 0;
+    u64 homel = 0;
+    u64 ps1p = 0;
+    u64 ps1l = 0;
+    u64 have_ps1 = 0;
+    vars_get_wrapped((u64)"PS1", 3);
+    if (sh:vg_found == 1 && sh:vg_len > 0) {
+        have_ps1 = 1;
+        ps1p = dup_bytes(sh:vg_ptr, sh:vg_len);
+        ps1l = sh:vg_len;
+    }
+    if (cont == 1) {
+        repl_color(out, lvl, 4);
+        sb_puts(out, (u8*)">> ");
+        repl_color(out, lvl, 0);
+        return;
+    }
+    if (have_ps1 == 1) {
+        repl_expand_ps(out, ps1p, ps1l);
+        return;
+    }
+    vars_get_wrapped((u64)"HOME", 4);
+    if (sh:vg_found == 1) {
+        homep = dup_bytes(sh:vg_ptr, sh:vg_len);
+        homel = sh:vg_len;
+    }
+    if (1) {
+        u64 uid = sys_getuid();
+        u64 userp = 0;
+        u64 userl = 0;
+        u64 dflt_user = 0;
+        u64 dirsb = sb_new();
+        u64 cwd = sb_new();
+        u64 hosts = sb_new();
+        u64 lemp = 0;
+        u64 leml = 0;
+        u64 have_lem = 0;
+        u64 colkind = 1;
+        repl_cwd_sb(cwd);
+        if (uid == 0) {
+            userp = (u64)"root";
+            userl = 4;
+        } else {
+            vars_get_wrapped((u64)"USER", 4);
+            if (sh:vg_found == 1) {
+                userp = dup_bytes(sh:vg_ptr, sh:vg_len);
+                userl = sh:vg_len;
+            } else {
+                userp = (u64)"user";
+                userl = 4;
+                dflt_user = 1;
+            }
+        }
+        vars_get_wrapped((u64)"LEM_ENV", 7);
+        if (sh:vg_found == 1 && sh:vg_len > 0) {
+            have_lem = 1;
+            lemp = dup_bytes(sh:vg_ptr, sh:vg_len);
+            leml = sh:vg_len;
+        }
+        if (have_lem == 1) {
+            sb_putn(hosts, lemp, leml);
+        } else {
+            repl_hostname_sb(hosts);
+        }
+        if (homel > 0 && sb_len(cwd) == homel && memcmp((u8*)sb_ptr(cwd), (u8*)homep, homel) == 0) {
+            sb_putc(dirsb, 126);
+        } else if (homel > 0 && sb_len(cwd) > homel && memcmp((u8*)sb_ptr(cwd), (u8*)homep, homel) == 0) {
+            sb_putc(dirsb, 126);
+            sb_putn(dirsb, sb_ptr(cwd) + homel, sb_len(cwd) - homel);
+        } else if (sb_len(cwd) > 0) {
+            sb_putn(dirsb, sb_ptr(cwd), sb_len(cwd));
+        } else {
+            sb_putc(dirsb, 126);
+        }
+        if (sh:v_status != 0) { colkind = 2; }
+        repl_color(out, lvl, 3);
+        sb_putc(out, 123);
+        repl_color(out, lvl, 0);
+        sb_putn(out, userp, userl);
+        sb_putc(out, 64);
+        sb_putn(out, sb_ptr(hosts), sb_len(hosts));
+        sb_puts(out, (u8*)"; ");
+        sb_putn(out, sb_ptr(dirsb), sb_len(dirsb));
+        repl_color(out, lvl, 3);
+        sb_putc(out, 125);
+        repl_color(out, lvl, 0);
+        repl_color(out, lvl, colkind);
+        if (uid == 0) { sb_putc(out, 35); } else { sb_putc(out, 36); }
+        repl_color(out, lvl, 0);
+        sb_putc(out, 32);
+        if (dflt_user == 1) { userl = userl; }
+    }
+}
+
+fn repl_raw_on() -> u64 {
+    u8 buf[64];
+    u8* p = buf*adr;
+    u64 i = 0;
+    u64 r = 0;
+    if (sh:repl_saved_ok == 1) { return(1); }
+    r = sys_ioctl(0, 21505, buf*adr);
+    if (syscall_error(r) == 1) { return(0); }
+    while (i < 64) {
+        sh:repl_saved[i] = p[i];
+        i = i + 1;
+    }
+    p[0] = (u8)(p[0] & 205);
+    p[1] = (u8)(p[1] & 238);
+    p[4] = (u8)(p[4] & 254);
+    p[9] = (u8)(p[9] & 253);
+    p[8] = (u8)(p[8] | 48);
+    p[12] = (u8)(p[12] & 244);
+    p[13] = (u8)(p[13] & 127);
+    p[22] = 0;
+    p[23] = 1;
+    r = sys_ioctl(0, 21506, buf*adr);
+    if (syscall_error(r) == 1) { return(0); }
+    sh:repl_saved_ok = 1;
+    return(1);
+}
+
+fn repl_raw_off() {
+    u8 buf[64];
+    u8* p = buf*adr;
+    u64 i = 0;
+    if (sh:repl_saved_ok == 0) { return; }
+    while (i < 64) {
+        p[i] = sh:repl_saved[i];
+        i = i + 1;
+    }
+    sys_ioctl(0, 21506, buf*adr);
+    sh:repl_saved_ok = 0;
+}
+
+fn repl_hist_load(u64 hist) {
+    u64 homep = 0;
+    u64 homel = 0;
+    u64 path = sb_new();
+    u64 content = 0;
+    u64 i = 0;
+    u64 start = 0;
+    u64 ln = 0;
+    u8* s = null;
+    vars_get_wrapped((u64)"HOME", 4);
+    if (sh:vg_found == 0 || sh:vg_len == 0) { return; }
+    homep = dup_bytes(sh:vg_ptr, sh:vg_len);
+    homel = sh:vg_len;
+    sb_putn(path, homep, homel);
+    sb_puts(path, (u8*)"/.sf_history");
+    sh:repl_histp = dup_bytes(sb_ptr(path), sb_len(path));
+    sh:repl_histl = sb_len(path);
+    content = read_file_sb(sb_ptr(path), sb_len(path));
+    if (content == 0) { return; }
+    s = (u8*)sb_ptr(content);
+    ln = sb_len(content);
+    start = 0;
+    i = 0;
+    while (i <= ln) {
+        if (i == ln || s[i] == 10) {
+            u64 el = i - start;
+            if (el > 0 && s[start + el - 1] == 13) { el = el - 1; }
+            if (el > 0) {
+                ub_push(hist, dup_bytes((u64)(s + start), el));
+                ub_push(hist, el);
+            }
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+}
+
+fn repl_hist_add(u64 hist, u64 p, u64 l) {
+    u64 n = ub_len(hist) / 2;
+    if (l == 0) { return; }
+    if (n > 0) {
+        if (ub_at(hist, (n - 1) * 2 + 1) == l && (l == 0 || memcmp((u8*)ub_at(hist, (n - 1) * 2), (u8*)p, l) == 0)) { return; }
+    }
+    ub_push(hist, dup_bytes(p, l));
+    ub_push(hist, l);
+}
+
+fn repl_hist_save(u64 hist) {
+    u64 fd = 0;
+    u64 i = 0;
+    u64 sb = sb_new();
+    if (sh:repl_histp == 0) { return; }
+    while (i < ub_len(hist) / 2) {
+        sb_putn(sb, ub_at(hist, i * 2), ub_at(hist, i * 2 + 1));
+        sb_putc(sb, 10);
+        i = i + 1;
+    }
+    fd = sys_open((u8*)sh:repl_histp, O_WRONLY | O_CREAT | O_TRUNC, 420);
+    if (syscall_error(fd) == 1) { return; }
+    write_all(fd, sb_ptr(sb), sb_len(sb));
+    sys_close(fd);
+}
+
+fn repl_hist_expand(u64 out, u64 p, u64 l, u64 lastp, u64 lastl) {
+    u64 i = 0;
+    u64 ws = 0;
+    u64 we = 0;
+    u8* s = (u8*)p;
+    u8* ls = (u8*)lastp;
+    if (l >= 2 && s[0] == 33 && s[1] == 33) {
+        sb_putn(out, lastp, lastl);
+        sb_putn(out, p + 2, l - 2);
+        return;
+    }
+    if (l >= 2 && s[0] == 33 && s[1] == 36) {
+        we = lastl;
+        while (we > 0 && (ls[we - 1] == 32 || ls[we - 1] == 9)) { we = we - 1; }
+        ws = we;
+        while (ws > 0 && ls[ws - 1] != 32 && ls[ws - 1] != 9 && ls[ws - 1] != 10) { ws = ws - 1; }
+        if (we > ws) {
+            sb_putn(out, lastp + ws, we - ws);
+            sb_putn(out, p + 2, l - 2);
+            return;
+        }
+    }
+    if (l >= 3 && s[0] == 33 && s[1] == 45 && s[2] == 49) {
+        sb_putn(out, lastp, lastl);
+        sb_putn(out, p + 3, l - 3);
+        return;
+    }
+    i = i;
+    sb_putn(out, p, l);
+}
+
+fn repl_ends_cont(u64 p, u64 l) -> u64 {
+    u64 n = 0;
+    u8* s = (u8*)p;
+    while (n < l && s[l - 1 - n] == 92) { n = n + 1; }
+    if ((n & 1) == 1) { return(1); }
+    return(0);
+}
+
+fn repl_del_range(u64 line, u64 a, u64 b) {
+    u64 tmp = sb_new();
+    sb_putn(tmp, sb_ptr(line), a);
+    if (b < sb_len(line)) { sb_putn(tmp, sb_ptr(line) + b, sb_len(line) - b); }
+    sb_set_from(line, sb_ptr(tmp), sb_len(tmp));
+}
+
+fn repl_ins_at(u64 line, u64 pos, u64 ptr, u64 len) {
+    u64 tmp = sb_new();
+    sb_putn(tmp, sb_ptr(line), pos);
+    sb_putn(tmp, ptr, len);
+    if (pos < sb_len(line)) { sb_putn(tmp, sb_ptr(line) + pos, sb_len(line) - pos); }
+    sb_set_from(line, sb_ptr(tmp), sb_len(tmp));
+}
+
+fn repl_left_pos(u64 line, u64 pos) -> u64 {
+    u8* s = (u8*)sb_ptr(line);
+    if (pos == 0) { return(0); }
+    pos = pos - 1;
+    while (pos > 0 && (s[pos] & 192) == 128) { pos = pos - 1; }
+    return(pos);
+}
+
+fn repl_right_pos(u64 line, u64 pos) -> u64 {
+    u8* s = (u8*)sb_ptr(line);
+    u64 l = sb_len(line);
+    if (pos >= l) { return(l); }
+    pos = pos + 1;
+    while (pos < l && (s[pos] & 192) == 128) { pos = pos + 1; }
+    return(pos);
+}
+
+fn repl_redraw(u64 prompt, u64 line, u64 pos) {
+    u64 rem = 0;
+    u64 escsb = sb_new();
+    write_all(2, (u64)"\r", 1);
+    write_all(2, sb_ptr(prompt), sb_len(prompt));
+    write_all(2, sb_ptr(line), sb_len(line));
+    write_all(2, (u64)"\033[K", 3);
+    rem = sb_len(line) - pos;
+    if (rem > 0) {
+        sb_puts(escsb, (u8*)"\033[");
+        repl_num_sb(escsb, rem);
+        sb_putc(escsb, 68);
+        write_all(2, sb_ptr(escsb), sb_len(escsb));
+    }
+}
+
+fn repl_complete(u64 line, u64 pos, u64 prompt) -> u64 {
+    u64 start = pos;
+    u64 i = 0;
+    u8* s = (u8*)sb_ptr(line);
+    u64 wordp = 0;
+    u64 wordl = 0;
+    u64 exp = sb_new();
+    u64 homep = 0;
+    u64 homel = 0;
+    u64 slash = 0;
+    u64 have_slash = 0;
+    u64 dirp = 0;
+    u64 dirl = 0;
+    u64 prefixp = 0;
+    u64 prefixl = 0;
+    u64 typed_dirl = 0;
+    u8 c = 0;
+    u64 j = 0;
+    u8 buf[8192];
+    u8* bp = buf*adr;
+    i64 nr = 0;
+    u64 dirzp = sb_new();
+    u64 fd = 0;
+    u64 matches = ub_new();
+    u64 nmatch = 0;
+    u64 common = sb_new();
+    u64 first = 1;
+    u64 off = 0;
+    u64 total = 0;
+    u64 reclen = 0;
+    u64 dtype = 0;
+    u64 nlen = 0;
+    u64 isdir = 0;
+    u64 nc0 = 0;
+    u64 m_ok = 0;
+    u64 k = 0;
+    u64 cand = sb_new();
+    u64 stf = 0;
+    u64 ml = 0;
+    u64 cl = 0;
+    u64 lim = 0;
+    u64 repl = sb_new();
+    u64 newpos = 0;
+    u64 si = 0;
+    u64 sj = 0;
+    u64 na_p = 0;
+    u64 na_l = 0;
+    u64 nb_p = 0;
+    u64 nb_l = 0;
+    u64 cmn = 0;
+    u64 ck = 0;
+    u64 cmpgt = 0;
+    u64 tmp_p = 0;
+    u64 tmp_l = 0;
+    u64 tmp_d = 0;
+    while (start > 0) {
+        c = s[start - 1];
+        if (c == 32 || c == 9 || c == 59 || c == 124 || c == 38 || c == 40 || c == 41 || c == 60 || c == 62) { break; }
+        start = start - 1;
+    }
+    wordp = sb_ptr(line) + start;
+    wordl = pos - start;
+    if (wordl > 0 && byte_at(wordp, 0) == 126 && (wordl == 1 || byte_at(wordp, 1) == 47)) {
+        vars_get_wrapped((u64)"HOME", 4);
+        if (sh:vg_found == 1) {
+            homep = dup_bytes(sh:vg_ptr, sh:vg_len);
+            homel = sh:vg_len;
+        }
+        sb_putn(exp, homep, homel);
+        if (wordl > 1) { sb_putn(exp, wordp + 1, wordl - 1); }
+    } else {
+        sb_putn(exp, wordp, wordl);
+    }
+    i = 0;
+    while (i < sb_len(exp)) {
+        if (sb_byte(exp, i) == 47) {
+            slash = i;
+            have_slash = 1;
+        }
+        i = i + 1;
+    }
+    typed_dirl = 0;
+    j = 0;
+    while (j < wordl) {
+        if (byte_at(wordp, j) == 47) { typed_dirl = j + 1; }
+        j = j + 1;
+    }
+    if (have_slash == 1) {
+        dirp = sb_ptr(exp);
+        dirl = slash;
+        if (dirl == 0) { dirl = 1; }
+        prefixp = sb_ptr(exp) + slash + 1;
+        prefixl = sb_len(exp) - slash - 1;
+    } else {
+        dirp = (u64)".";
+        dirl = 1;
+        prefixp = sb_ptr(exp);
+        prefixl = sb_len(exp);
+    }
+    sb_putn(dirzp, dirp, dirl);
+    sb_putc(dirzp, 0);
+    fd = sys_open((u8*)sb_ptr(dirzp), O_RDONLY, 0);
+    if (syscall_error(fd) == 1) { return(pos); }
+    while (1) {
+        nr = sys_getdents64(fd, buf*adr, 8192);
+        if (nr <= 0) { break; }
+        total = (u64)nr;
+        off = 0;
+        while (off < total) {
+            reclen = (u64)bp[off + 16] | (((u64)bp[off + 17]) << 8);
+            dtype = (u64)bp[off + 18];
+            nlen = 0;
+            isdir = 0;
+            if (reclen == 0) { break; }
+            while (off + 19 + nlen < off + reclen && bp[off + 19 + nlen] != 0) { nlen = nlen + 1; }
+            if (nlen > 0) {
+                nc0 = (u64)bp[off + 19];
+                m_ok = 1;
+                k = 0;
+                if (nlen == 1 && nc0 == 46) { m_ok = 0; }
+                if (nlen == 2 && nc0 == 46 && bp[off + 20] == 46) { m_ok = 0; }
+                if (nc0 == 46 && prefixl == 0) { m_ok = 0; }
+                if (nc0 == 46 && prefixl > 0 && sb_byte(exp, sb_len(exp) - prefixl) != 46) { m_ok = 0; }
+                if (prefixl > nlen) { m_ok = 0; }
+                while (k < prefixl && k < nlen) {
+                    if (bp[off + 19 + k] != byte_at(prefixp, k)) { m_ok = 0; break; }
+                    k = k + 1;
+                }
+                if (m_ok == 1) {
+                    if (dtype == 4) {
+                        isdir = 1;
+                    } else if (dtype == 0) {
+                        store_u64_at((u8*)cand, 1, 0);
+                        sb_putn(cand, dirp, dirl);
+                        if (byte_at(dirp, dirl - 1) != 47) { sb_putc(cand, 47); }
+                        sb_putn(cand, (u64)(bp + off + 19), nlen);
+                        stf = stat_buf(sb_ptr(cand), sb_len(cand), 1);
+                        if (sh:st_found == 1 && ((stat_mode(stf) & 61440) == 16384)) { isdir = 1; }
+                    }
+                    ub_push(matches, dup_bytes((u64)(bp + off + 19), nlen));
+                    ub_push(matches, nlen);
+                    ub_push(matches, isdir);
+                    nmatch = nmatch + 1;
+                }
+            }
+            off = off + reclen;
+        }
+    }
+    sys_close(fd);
+    if (nmatch == 0) { return(pos); }
+    si = 0;
+    while (si < nmatch) {
+        sj = 0;
+        while (sj + 1 < nmatch - si) {
+            na_p = ub_at(matches, sj * 3);
+            na_l = ub_at(matches, sj * 3 + 1);
+            nb_p = ub_at(matches, (sj + 1) * 3);
+            nb_l = ub_at(matches, (sj + 1) * 3 + 1);
+            cmn = na_l;
+            if (nb_l < cmn) { cmn = nb_l; }
+            ck = 0;
+            cmpgt = 0;
+            while (ck < cmn) {
+                if (byte_at(na_p, ck) > byte_at(nb_p, ck)) {
+                    cmpgt = 1;
+                    break;
+                }
+                if (byte_at(na_p, ck) < byte_at(nb_p, ck)) { break; }
+                ck = ck + 1;
+            }
+            if (ck == cmn && na_l > nb_l) { cmpgt = 1; }
+            if (cmpgt == 1) {
+                tmp_p = ub_at(matches, sj * 3);
+                tmp_l = ub_at(matches, sj * 3 + 1);
+                tmp_d = ub_at(matches, sj * 3 + 2);
+                store_u64_at((u8*)load_u64_at((u8*)matches, 0), sj * 3, ub_at(matches, (sj + 1) * 3));
+                store_u64_at((u8*)load_u64_at((u8*)matches, 0), sj * 3 + 1, ub_at(matches, (sj + 1) * 3 + 1));
+                store_u64_at((u8*)load_u64_at((u8*)matches, 0), sj * 3 + 2, ub_at(matches, (sj + 1) * 3 + 2));
+                store_u64_at((u8*)load_u64_at((u8*)matches, 0), (sj + 1) * 3, tmp_p);
+                store_u64_at((u8*)load_u64_at((u8*)matches, 0), (sj + 1) * 3 + 1, tmp_l);
+                store_u64_at((u8*)load_u64_at((u8*)matches, 0), (sj + 1) * 3 + 2, tmp_d);
+            }
+            sj = sj + 1;
+        }
+        si = si + 1;
+    }
+    i = 0;
+    while (i < nmatch) {
+        ml = ub_at(matches, i * 3 + 1);
+        if (first == 1) {
+            sb_putn(common, ub_at(matches, i * 3), ml);
+            first = 0;
+        } else {
+            cl = sb_len(common);
+            lim = cl;
+            if (ml < lim) { lim = ml; }
+            while (lim > 0) {
+                k = 0;
+                while (k < lim) {
+                    if (sb_byte(common, k) != byte_at(ub_at(matches, i * 3), k)) { break; }
+                    k = k + 1;
+                }
+                if (k == lim) { break; }
+                lim = k;
+            }
+            store_u64_at((u8*)common, 1, lim);
+        }
+        i = i + 1;
+    }
+    if (nmatch == 1) {
+        store_u64_at((u8*)repl, 1, 0);
+        if (typed_dirl > 0) { sb_putn(repl, wordp, typed_dirl); }
+        sb_putn(repl, ub_at(matches, 0), ub_at(matches, 1));
+        if (ub_at(matches, 2) == 1) { sb_putc(repl, 47); } else { sb_putc(repl, 32); }
+        repl_ins_at(line, start, sb_ptr(repl), sb_len(repl));
+        repl_del_range(line, start + sb_len(repl), start + sb_len(repl) + wordl);
+        newpos = start + sb_len(repl);
+        return(newpos);
+    }
+    if (sb_len(common) > prefixl) {
+        store_u64_at((u8*)repl, 1, 0);
+        if (typed_dirl > 0) { sb_putn(repl, wordp, typed_dirl); }
+        sb_putn(repl, sb_ptr(common), sb_len(common));
+        repl_ins_at(line, start, sb_ptr(repl), sb_len(repl));
+        repl_del_range(line, start + sb_len(repl), start + sb_len(repl) + wordl);
+        newpos = start + sb_len(repl);
+        return(newpos);
+    }
+    write_all(2, (u64)"\r\n", 2);
+    i = 0;
+    while (i < nmatch) {
+        write_all(2, ub_at(matches, i * 3), ub_at(matches, i * 3 + 1));
+        if (ub_at(matches, i * 3 + 2) == 1) { write_all(2, (u64)"/", 1); }
+        write_all(2, (u64)"  ", 2);
+        i = i + 1;
+    }
+    write_all(2, (u64)"\r\n", 2);
+    return(pos);
+}
+
+fn repl_hd_scan(u64 p, u64 l, u64 out) {
+    u8* s = (u8*)p;
+    u64 i = 0;
+    u64 quote = 0;
+    while (i < l) {
+        u8 c = s[i];
+        if (quote == 39) {
+            if (c == 39) { quote = 0; }
+            i = i + 1;
+            continue;
+        }
+        if (quote == 34) {
+            if (c == 92 && i + 1 < l) { i = i + 2; continue; }
+            if (c == 34) { quote = 0; }
+            i = i + 1;
+            continue;
+        }
+        if (c == 39 || c == 34) {
+            quote = (u64)c;
+            i = i + 1;
+            continue;
+        }
+        if (c == 92) {
+            i = i + 2;
+            continue;
+        }
+        if (c == 60 && i + 1 < l && s[i + 1] == 60) {
+            u64 strip = 0;
+            u64 j = 0;
+            u64 delim = sb_new();
+            if (i + 2 < l && s[i + 2] == 60) {
+                i = i + 3;
+                continue;
+            }
+            j = i + 2;
+            if (j < l && s[j] == 45) {
+                strip = 1;
+                j = j + 1;
+            }
+            while (j < l && (s[j] == 32 || s[j] == 9)) { j = j + 1; }
+            while (j < l) {
+                u8 cj = s[j];
+                if (cj == 39 || cj == 34) {
+                    u64 qc = (u64)cj;
+                    j = j + 1;
+                    while (j < l && (u64)s[j] != qc) {
+                        if (s[j] == 92 && j + 1 < l) {
+                            sb_putc(delim, s[j + 1]);
+                            j = j + 2;
+                        } else {
+                            sb_putc(delim, s[j]);
+                            j = j + 1;
+                        }
+                    }
+                    if (j < l) { j = j + 1; }
+                    continue;
+                }
+                if (cj == 32 || cj == 9 || cj == 59 || cj == 124 || cj == 38 || cj == 40 || cj == 41 || cj == 60 || cj == 62 || cj == 92) { break; }
+                sb_putc(delim, cj);
+                j = j + 1;
+            }
+            if (sb_len(delim) > 0) {
+                ub_push(out, dup_bytes(sb_ptr(delim), sb_len(delim)));
+                ub_push(out, sb_len(delim));
+                ub_push(out, strip);
+            }
+            i = j;
+            continue;
+        }
+        i = i + 1;
+    }
+}
+
+// returns 1 accepted, 0 eof, 2 interrupted. out gets line without newline.
+fn repl_read_line(u64 prompt, u64 hist, u64 out) -> u64 {
+    u64 line = sb_new();
+    u64 stash = sb_new();
+    u64 pos = 0;
+    u64 hidx = ub_len(hist) / 2;
+    u64 hn = ub_len(hist) / 2;
+    u8 one[2];
+    i64 rr = 0;
+    u64 c = 0;
+    u64 act = 0;
+    u64 b2 = 0;
+    u64 b3 = 0;
+    u64 np = 0;
+    u64 a = 0;
+    u64 b = 0;
+    u8* ls = null;
+    write_all(2, sb_ptr(prompt), sb_len(prompt));
+    while (1) {
+        rr = sys_read(0, one*adr, 1);
+        if (rr <= 0) {
+            write_all(2, (u64)"\r\n", 2);
+            if (sb_len(line) == 0) { return(0); }
+            sb_set_from(out, sb_ptr(line), sb_len(line));
+            return(1);
+        }
+        c = (u64)one[0];
+        if (sh:repl_skip_lf == 1) {
+            sh:repl_skip_lf = 0;
+            if (c == 10) { continue; }
+        }
+        act = 0;
+        if (c == 10 || c == 13) {
+            if (c == 13) { sh:repl_skip_lf = 1; }
+            write_all(2, (u64)"\r\n", 2);
+            sb_set_from(out, sb_ptr(line), sb_len(line));
+            return(1);
+        }
+        if (c == 3) {
+            write_all(2, (u64)"^C\r\n", 4);
+            return(2);
+        }
+        if (c == 4) {
+            if (sb_len(line) == 0) {
+                write_all(2, (u64)"\r\n", 2);
+                return(0);
+            }
+            if (pos < sb_len(line)) {
+                np = repl_right_pos(line, pos);
+                repl_del_range(line, pos, np);
+                repl_redraw(prompt, line, pos);
+            }
+            continue;
+        }
+        if (c == 1) { act = 5; }
+        else if (c == 5) { act = 6; }
+        else if (c == 2) { act = 3; }
+        else if (c == 6) { act = 4; }
+        else if (c == 16) { act = 1; }
+        else if (c == 14) { act = 2; }
+        else if (c == 11) {
+            store_u64_at((u8*)line, 1, pos);
+            repl_redraw(prompt, line, pos);
+            continue;
+        }
+        else if (c == 21) {
+            store_u64_at((u8*)line, 1, 0);
+            pos = 0;
+            repl_redraw(prompt, line, pos);
+            continue;
+        }
+        else if (c == 23) {
+            ls = (u8*)sb_ptr(line);
+            a = pos;
+            while (a > 0 && (ls[a - 1] == 32 || ls[a - 1] == 9)) { a = a - 1; }
+            while (a > 0 && ls[a - 1] != 32 && ls[a - 1] != 9) { a = a - 1; }
+            repl_del_range(line, a, pos);
+            pos = a;
+            repl_redraw(prompt, line, pos);
+            continue;
+        }
+        else if (c == 12) {
+            write_all(2, (u64)"\033[H\033[2J", 7);
+            repl_redraw(prompt, line, pos);
+            continue;
+        }
+        else if (c == 127 || c == 8) {
+            if (pos > 0) {
+                np = repl_left_pos(line, pos);
+                repl_del_range(line, np, pos);
+                pos = np;
+                repl_redraw(prompt, line, pos);
+            }
+            continue;
+        }
+        else if (c == 9) {
+            pos = repl_complete(line, pos, prompt);
+            repl_redraw(prompt, line, pos);
+            continue;
+        }
+        else if (c == 27) {
+            rr = sys_read(0, one*adr, 1);
+            if (rr <= 0) { return(0); }
+            b2 = (u64)one[0];
+            if (b2 == 91) {
+                rr = sys_read(0, one*adr, 1);
+                if (rr <= 0) { return(0); }
+                b3 = (u64)one[0];
+                if (b3 == 65) { act = 1; }
+                else if (b3 == 66) { act = 2; }
+                else if (b3 == 67) { act = 4; }
+                else if (b3 == 68) { act = 3; }
+                else if (b3 == 72) { act = 5; }
+                else if (b3 == 70) { act = 6; }
+                else if (b3 >= 48 && b3 <= 57) {
+                    rr = sys_read(0, one*adr, 1);
+                    if (rr <= 0) { return(0); }
+                    b2 = (u64)one[0];
+                    if (b2 == 126) {
+                        if (b3 == 51) { act = 7; }
+                        else if (b3 == 49 || b3 == 55) { act = 5; }
+                        else if (b3 == 52 || b3 == 56) { act = 6; }
+                    } else {
+                        while (b2 < 64 || b2 > 126) {
+                            rr = sys_read(0, one*adr, 1);
+                            if (rr <= 0) { return(0); }
+                            b2 = (u64)one[0];
+                        }
+                        if (b2 == 67) { act = 8; }
+                        if (b2 == 68) { act = 9; }
+                    }
+                }
+            } else if (b2 == 79) {
+                rr = sys_read(0, one*adr, 1);
+                if (rr <= 0) { return(0); }
+                b3 = (u64)one[0];
+                if (b3 == 65) { act = 1; }
+                else if (b3 == 66) { act = 2; }
+                else if (b3 == 67) { act = 4; }
+                else if (b3 == 68) { act = 3; }
+                else if (b3 == 72) { act = 5; }
+                else if (b3 == 70) { act = 6; }
+            }
+        }
+        else if (c >= 32) {
+            repl_ins_at(line, pos, (u64)(one*adr), 1);
+            pos = pos + 1;
+            repl_redraw(prompt, line, pos);
+            continue;
+        }
+        else {
+            continue;
+        }
+        if (act == 1) {
+            if (hidx > 0) {
+                if (hidx == hn) { sb_set_from(stash, sb_ptr(line), sb_len(line)); }
+                hidx = hidx - 1;
+                sb_set_from(line, ub_at(hist, hidx * 2), ub_at(hist, hidx * 2 + 1));
+                pos = sb_len(line);
+                repl_redraw(prompt, line, pos);
+            }
+            continue;
+        }
+        if (act == 2) {
+            if (hidx < hn) {
+                hidx = hidx + 1;
+                if (hidx == hn) {
+                    sb_set_from(line, sb_ptr(stash), sb_len(stash));
+                } else {
+                    sb_set_from(line, ub_at(hist, hidx * 2), ub_at(hist, hidx * 2 + 1));
+                }
+                pos = sb_len(line);
+                repl_redraw(prompt, line, pos);
+            }
+            continue;
+        }
+        if (act == 3) {
+            pos = repl_left_pos(line, pos);
+            repl_redraw(prompt, line, pos);
+            continue;
+        }
+        if (act == 4) {
+            pos = repl_right_pos(line, pos);
+            repl_redraw(prompt, line, pos);
+            continue;
+        }
+        if (act == 5) {
+            pos = 0;
+            repl_redraw(prompt, line, pos);
+            continue;
+        }
+        if (act == 6) {
+            pos = sb_len(line);
+            repl_redraw(prompt, line, pos);
+            continue;
+        }
+        if (act == 7) {
+            if (pos < sb_len(line)) {
+                np = repl_right_pos(line, pos);
+                repl_del_range(line, pos, np);
+                repl_redraw(prompt, line, pos);
+            }
+            continue;
+        }
+        if (act == 8) {
+            ls = (u8*)sb_ptr(line);
+            a = pos;
+            while (a < sb_len(line) && (ls[a] == 32 || ls[a] == 9)) { a = a + 1; }
+            while (a < sb_len(line) && ls[a] != 32 && ls[a] != 9) { a = a + 1; }
+            pos = a;
+            repl_redraw(prompt, line, pos);
+            continue;
+        }
+        if (act == 9) {
+            ls = (u8*)sb_ptr(line);
+            a = pos;
+            while (a > 0 && (ls[a - 1] == 32 || ls[a - 1] == 9)) { a = a - 1; }
+            while (a > 0 && ls[a - 1] != 32 && ls[a - 1] != 9) { a = a - 1; }
+            pos = a;
+            repl_redraw(prompt, line, pos);
+            continue;
+        }
+        b = b;
+    }
+    return(0);
+}
+
+
 fn shell_main(u64 argc, u64 argv, u64 envp) -> u64 {
     u64 cmdp = 0;
     u64 cmdl = 0;
@@ -19773,6 +20781,9 @@ fn shell_main(u64 argc, u64 argv, u64 envp) -> u64 {
     u64 login = 0;
     u64 i = 1;
     u64 code = 0;
+    u64 rcfilep = 0;
+    u64 rcfilel = 0;
+    u64 have_rcfile = 0;
     if (argc > 0) {
         u8* a0 = get_arg(argv, 0);
         u64 a0l = strlen(a0);
@@ -19866,7 +20877,14 @@ fn shell_main(u64 argc, u64 argv, u64 envp) -> u64 {
                 continue;
             }
             if (str_eq_lit((u64)arg, alen, "--rcfile") == 1 || str_eq_lit((u64)arg, alen, "--init-file") == 1) {
-                i = i + 2;
+                i = i + 1;
+                if (i < argc) {
+                    u8* rv = get_arg(argv, i);
+                    rcfilep = dup_bytes((u64)rv, strlen(rv));
+                    rcfilel = strlen(rv);
+                    have_rcfile = 1;
+                }
+                i = i + 1;
                 continue;
             }
             i = i + 1;
@@ -20052,22 +21070,134 @@ fn shell_main(u64 argc, u64 argv, u64 envp) -> u64 {
         }
     }
     vars_set_positional(positional);
-    while (1) {
-        u64 line = sb_new();
-        u64 prompt = sb_new();
-        u64 n = 0;
-        vars_get_wrapped((u64)"PS1", 3);
-        if (sh:vg_found == 1 && sh:vg_len > 0) {
-            u64 wid = parse_word_range(sh:vg_ptr, sh:vg_len, 1);
-            u64 v = expand_assignment(wid);
-            sb_putn(prompt, sb_ptr(v), sb_len(v));
-        } else {
-            sb_puts(prompt, "$ ");
+    if (1) {
+        u64 hist = ub_new();
+        u64 accumulated = sb_new();
+        u64 last_sb = sb_new();
+        u64 cont = 0;
+        u64 prompt = 0;
+        u64 line = 0;
+        u64 full = 0;
+        u64 expanded = 0;
+        u64 processed = 0;
+        u64 hdlist = 0;
+        u64 hdprompt = 0;
+        u64 hdline = 0;
+        u64 r = 0;
+        u64 code2 = 0;
+        u64 trimlen = 0;
+        u64 trimoff = 0;
+        u64 abort_hd = 0;
+        u64 hdi = 0;
+        u64 delim_p = 0;
+        u64 delim_l = 0;
+        u64 stripf = 0;
+        u64 tstart = 0;
+        u64 rcpath = sb_new();
+        repl_hist_load(hist);
+        if (have_rcfile == 1) {
+            source_if_exists2(rcfilep, rcfilel);
         }
-        write_all(2, sb_ptr(prompt), sb_len(prompt));
-        n = read_line_fd0(line);
-        if (n == 0) { break; }
-        execute_script_text(sb_ptr(line), sb_len(line));
+        vars_get_wrapped((u64)"HOME", 4);
+        if (sh:vg_found == 1 && sh:vg_len > 0) {
+            sb_putn(rcpath, sh:vg_ptr, sh:vg_len);
+            sb_puts(rcpath, (u8*)"/.sfsrc");
+            source_if_exists2(sb_ptr(rcpath), sb_len(rcpath));
+        }
+        while (1) {
+            jobs_poll_all();
+            run_pending_traps();
+            prompt = sb_new();
+            line = sb_new();
+            repl_prompt_sb(prompt, cont);
+            repl_raw_on();
+            r = repl_read_line(prompt, hist, line);
+            if (r == 2) {
+                cont = 0;
+                store_u64_at((u8*)accumulated, 1, 0);
+                continue;
+            }
+            if (r == 0) {
+                repl_raw_off();
+                write_all(2, (u64)"exit\n", 5);
+                break;
+            }
+            while (sb_len(line) > 0) {
+                u8 lb = sb_byte(line, sb_len(line) - 1);
+                if (lb == 32 || lb == 9 || lb == 13) {
+                    store_u64_at((u8*)line, 1, sb_len(line) - 1);
+                } else { break; }
+            }
+            if (repl_ends_cont(sb_ptr(line), sb_len(line)) == 1) {
+                store_u64_at((u8*)line, 1, sb_len(line) - 1);
+                sb_putn(accumulated, sb_ptr(line), sb_len(line));
+                sb_putc(accumulated, 32);
+                cont = 1;
+                continue;
+            }
+            if (cont == 1) {
+                sb_putn(accumulated, sb_ptr(line), sb_len(line));
+            } else {
+                sb_set_from(accumulated, sb_ptr(line), sb_len(line));
+            }
+            cont = 0;
+            trimlen = trim_range(sb_ptr(accumulated), sb_len(accumulated));
+            trimoff = sh:pa_offset;
+            if (trimlen == 0) {
+                store_u64_at((u8*)accumulated, 1, 0);
+                continue;
+            }
+            full = sb_new();
+            sb_putn(full, sb_ptr(accumulated) + trimoff, trimlen);
+            store_u64_at((u8*)accumulated, 1, 0);
+            repl_hist_add(hist, sb_ptr(full), sb_len(full));
+            repl_hist_save(hist);
+            expanded = sb_new();
+            repl_hist_expand(expanded, sb_ptr(full), sb_len(full), sb_ptr(last_sb), sb_len(last_sb));
+            sb_set_from(last_sb, sb_ptr(expanded), sb_len(expanded));
+            processed = sb_new();
+            sb_putn(processed, sb_ptr(expanded), sb_len(expanded));
+            hdlist = ub_new();
+            repl_hd_scan(sb_ptr(expanded), sb_len(expanded), hdlist);
+            abort_hd = 0;
+            hdi = 0;
+            while (hdi < ub_len(hdlist) / 3 && abort_hd == 0) {
+                delim_p = ub_at(hdlist, hdi * 3);
+                delim_l = ub_at(hdlist, hdi * 3 + 1);
+                stripf = ub_at(hdlist, hdi * 3 + 2);
+                sb_putc(processed, 10);
+                while (1) {
+                    hdprompt = sb_new();
+                    sb_putn(hdprompt, delim_p, delim_l);
+                    sb_puts(hdprompt, (u8*)"> ");
+                    hdline = sb_new();
+                    r = repl_read_line(hdprompt, hist, hdline);
+                    if (r == 2) {
+                        abort_hd = 1;
+                        break;
+                    }
+                    if (r == 0) { break; }
+                    tstart = 0;
+                    if (stripf == 1) {
+                        while (tstart < sb_len(hdline) && (sb_byte(hdline, tstart) == 32 || sb_byte(hdline, tstart) == 9)) { tstart = tstart + 1; }
+                    }
+                    if (sb_len(hdline) - tstart == delim_l && memcmp((u8*)(sb_ptr(hdline) + tstart), (u8*)delim_p, delim_l) == 0) {
+                        sb_putn(processed, sb_ptr(hdline), sb_len(hdline));
+                        sb_putc(processed, 10);
+                        break;
+                    }
+                    sb_putn(processed, sb_ptr(hdline), sb_len(hdline));
+                    sb_putc(processed, 10);
+                }
+                hdi = hdi + 1;
+            }
+            if (abort_hd == 1) { continue; }
+            repl_raw_off();
+            sh:v_noexec = 0;
+            sh:v_noexec_stop = 0;
+            code2 = execute_script_text(sb_ptr(processed), sb_len(processed));
+            sh:v_status = code2;
+        }
     }
     return(sh:v_status);
 }
