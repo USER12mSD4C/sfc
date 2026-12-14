@@ -481,6 +481,25 @@ fn extract_best_literal(u8* pat, u64 plen, u64 ere, u64 icase) {
         }
         if (offs2 != null) { mfree(offs2); }
     }
+    if (branch == 0 && nruns > 0 && grepct:lit_mode == 0) {
+        poff_ok2 = 0;
+        all_ascii2 = 1;
+        if (run_poff[0] == 0) { poff_ok2 = 1; }
+        if (plen > 0 && pat[0] == 94 && run_poff[0] == 1) { poff_ok2 = 1; }
+        if (poff_ok2 == 1) {
+            bi2 = 0;
+            while (bi2 < run_len[0]) {
+                if (runbuf[run_off[0] + bi2] >= 128) { all_ascii2 = 0; break; }
+                bi2 = bi2 + 1;
+            }
+            if (all_ascii2 == 1) {
+                memcpy(best, runbuf + run_off[0], run_len[0]);
+                bestlen = run_len[0];
+                grepct:lit_start_ok = 1;
+                grepct:lit_mode = 1;
+            }
+        }
+    }
     mfree(br_start);
     mfree(cur);
     mfree(run_poff);
