@@ -1395,7 +1395,20 @@ fn re_run(u64 h, u64 start_pos, u64* caps_out) -> u64 {
                 scr2[k] = caps[k];
                 k = k + 1;
             }
-            stack_len = push_frame2(stack_len, y, pos, scr2);
+if (stack_len < regex:vm_cap) {
+                fb = stack_len * stride;
+                vstack = (u64*)regex:vm_stack;
+                vstack[fb] = y;
+                vstack[fb + 1] = pos;
+                k = 0;
+                while (k < ncaps) {
+                    vstack[fb + 2 + k] = scr2[k];
+                    k = k + 1;
+                }
+                stack_len = stack_len + 1;
+            } else {
+                stack_len = push_frame2(stack_len, y, pos, scr2);
+            }
             vstack = (u64*)regex:vm_stack;
             caps = vstack + (fidx * stride + 2) * 8;
             if (stack_len < regex:vm_cap) {
@@ -1431,19 +1444,71 @@ fn re_run(u64 h, u64 start_pos, u64* caps_out) -> u64 {
                 }
             }
             if (greedy == 1) {
+                if (stack_len < regex:vm_cap) {
+                fb = stack_len * stride;
+                vstack = (u64*)regex:vm_stack;
+                vstack[fb] = y;
+                vstack[fb + 1] = pos;
+                k = 0;
+                while (k < ncaps) {
+                    vstack[fb + 2 + k] = caps[k];
+                    k = k + 1;
+                }
+                stack_len = stack_len + 1;
+            } else {
                 stack_len = push_frame2(stack_len, y, pos, caps);
+            }
                 if (stalled == 0) {
                     vstack = (u64*)regex:vm_stack;
                     caps = vstack + (fidx * stride + 2) * 8;
-                    stack_len = push_frame2(stack_len, x, pos, scr2);
+                    if (stack_len < regex:vm_cap) {
+                fb = stack_len * stride;
+                vstack = (u64*)regex:vm_stack;
+                vstack[fb] = x;
+                vstack[fb + 1] = pos;
+                k = 0;
+                while (k < ncaps) {
+                    vstack[fb + 2 + k] = scr2[k];
+                    k = k + 1;
+                }
+                stack_len = stack_len + 1;
+            } else {
+                stack_len = push_frame2(stack_len, x, pos, scr2);
+            }
                 }
             } else {
                 if (stalled == 0) {
-                    stack_len = push_frame2(stack_len, x, pos, scr2);
+                    if (stack_len < regex:vm_cap) {
+                fb = stack_len * stride;
+                vstack = (u64*)regex:vm_stack;
+                vstack[fb] = x;
+                vstack[fb + 1] = pos;
+                k = 0;
+                while (k < ncaps) {
+                    vstack[fb + 2 + k] = scr2[k];
+                    k = k + 1;
+                }
+                stack_len = stack_len + 1;
+            } else {
+                stack_len = push_frame2(stack_len, x, pos, scr2);
+            }
                     vstack = (u64*)regex:vm_stack;
                     caps = vstack + (fidx * stride + 2) * 8;
                 }
+                if (stack_len < regex:vm_cap) {
+                fb = stack_len * stride;
+                vstack = (u64*)regex:vm_stack;
+                vstack[fb] = y;
+                vstack[fb + 1] = pos;
+                k = 0;
+                while (k < ncaps) {
+                    vstack[fb + 2 + k] = caps[k];
+                    k = k + 1;
+                }
+                stack_len = stack_len + 1;
+            } else {
                 stack_len = push_frame2(stack_len, y, pos, caps);
+            }
             }
             continue;
         } else if (kind == 9) {
@@ -1568,6 +1633,8 @@ fn re_match_at_bytepos(u64 h, u8* text, u64 textlen, u64 bytepos_want) -> u64 {
     cp = cplen;
     if (bytepos_want == textlen) {
         cp = cplen;
+    } else if (bytepos != null && bytepos_want < cplen && bytepos[bytepos_want] == bytepos_want) {
+        cp = bytepos_want;
     } else if (bytepos != null) {
         u64 i = 0;
         cp = cplen + 1;
