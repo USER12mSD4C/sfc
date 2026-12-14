@@ -159,6 +159,30 @@ fn utf8_decode(u8* bytes, u64 len) -> u64 {
         return(0);
     }
     while (i < len) {
+        if (i + 8 <= len) {
+            u64 wbits = load_u64_at(bytes + i, 0);
+            if ((wbits & 0x8080808080808080) == 0) {
+                cps[n] = (wbits) & 255;
+                pos[n] = i;
+                cps[n + 1] = (wbits >> 8) & 255;
+                pos[n + 1] = i + 1;
+                cps[n + 2] = (wbits >> 16) & 255;
+                pos[n + 2] = i + 2;
+                cps[n + 3] = (wbits >> 24) & 255;
+                pos[n + 3] = i + 3;
+                cps[n + 4] = (wbits >> 32) & 255;
+                pos[n + 4] = i + 4;
+                cps[n + 5] = (wbits >> 40) & 255;
+                pos[n + 5] = i + 5;
+                cps[n + 6] = (wbits >> 48) & 255;
+                pos[n + 6] = i + 6;
+                cps[n + 7] = (wbits >> 56) & 255;
+                pos[n + 7] = i + 7;
+                n = n + 8;
+                i = i + 8;
+                continue;
+            }
+        }
         b = (u64)bytes[i];
         need = 1;
         cp = b;
@@ -1112,29 +1136,43 @@ fn push_frame2(u64 cur_len, u64 pc, u64 pos, u64* caps_src) -> u64 {
     u64 stride = regex:vm_stride;
     u64 ncaps = regex:vm_ncaps_cur;
     u64 k = 0;
-    if (caps_src != null) {
-        while (k < ncaps) {
-            scr[k] = caps_src[k];
-            k = k + 1;
-        }
-    } else {
-        while (k < ncaps) {
-            scr[k] = 0;
-            k = k + 1;
-        }
-    }
     if (len >= regex:vm_cap) {
+        if (caps_src != null) {
+            while (k < ncaps) {
+                scr[k] = caps_src[k];
+                k = k + 1;
+            }
+        } else {
+            while (k < ncaps) {
+                scr[k] = 0;
+                k = k + 1;
+            }
+        }
         u64 nb = grow_array((u8*)stack, regex:vm_cap, len + 1, stride * 8);
         stack = (u64*)nb;
         regex:vm_stack = nb;
         regex:vm_cap = regex:vm_cap * 2;
+        stack[len * stride] = pc;
+        stack[len * stride + 1] = pos;
+        k = 0;
+        while (k < ncaps) {
+            stack[len * stride + 2 + k] = scr[k];
+            k = k + 1;
+        }
+        return(len + 1);
     }
     stack[len * stride] = pc;
     stack[len * stride + 1] = pos;
-    k = 0;
-    while (k < ncaps) {
-        stack[len * stride + 2 + k] = scr[k];
-        k = k + 1;
+    if (caps_src != null) {
+        while (k < ncaps) {
+            stack[len * stride + 2 + k] = caps_src[k];
+            k = k + 1;
+        }
+    } else {
+        while (k < ncaps) {
+            stack[len * stride + 2 + k] = 0;
+            k = k + 1;
+        }
     }
     return(len + 1);
 }
