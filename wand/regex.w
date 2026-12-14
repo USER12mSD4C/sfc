@@ -1207,6 +1207,7 @@ fn re_run(u64 h, u64 start_pos, u64* caps_out) -> u64 {
     u64 afterw = 0;
     u64 stride = ncaps + 2;
     u64 fidx = 0;
+    u64 fb = 0;
     regex:vm_stride = stride;
     regex:vm_ncaps_cur = ncaps;
     if (regex:vm_stack != 0 && regex:vm_built_stride != stride) {
@@ -1255,27 +1256,92 @@ fn re_run(u64 h, u64 start_pos, u64* caps_out) -> u64 {
             break;
         } else if (kind == 0) {
             if (pos < cplen && cps[pos] == x) {
+                if (stack_len < regex:vm_cap) {
+                fb = stack_len * stride;
+                vstack = (u64*)regex:vm_stack;
+                vstack[fb] = pc + 1;
+                vstack[fb + 1] = pos + 1;
+                k = 0;
+                while (k < ncaps) {
+                    vstack[fb + 2 + k] = caps[k];
+                    k = k + 1;
+                }
+                stack_len = stack_len + 1;
+            } else {
                 stack_len = push_frame2(stack_len, pc + 1, pos + 1, caps);
+            }
                 continue;
             }
         } else if (kind == 1) {
             if (pos < cplen && cps[pos] != 10) {
+                if (stack_len < regex:vm_cap) {
+                fb = stack_len * stride;
+                vstack = (u64*)regex:vm_stack;
+                vstack[fb] = pc + 1;
+                vstack[fb + 1] = pos + 1;
+                k = 0;
+                while (k < ncaps) {
+                    vstack[fb + 2 + k] = caps[k];
+                    k = k + 1;
+                }
+                stack_len = stack_len + 1;
+            } else {
                 stack_len = push_frame2(stack_len, pc + 1, pos + 1, caps);
+            }
                 continue;
             }
         } else if (kind == 2) {
             if (pos < cplen && re_class_matches(h, x, cps[pos]) == 1) {
+                if (stack_len < regex:vm_cap) {
+                fb = stack_len * stride;
+                vstack = (u64*)regex:vm_stack;
+                vstack[fb] = pc + 1;
+                vstack[fb + 1] = pos + 1;
+                k = 0;
+                while (k < ncaps) {
+                    vstack[fb + 2 + k] = caps[k];
+                    k = k + 1;
+                }
+                stack_len = stack_len + 1;
+            } else {
                 stack_len = push_frame2(stack_len, pc + 1, pos + 1, caps);
+            }
                 continue;
             }
         } else if (kind == 3) {
             if (pos == 0 || cps[pos - 1] == 10) {
+                if (stack_len < regex:vm_cap) {
+                fb = stack_len * stride;
+                vstack = (u64*)regex:vm_stack;
+                vstack[fb] = pc + 1;
+                vstack[fb + 1] = pos;
+                k = 0;
+                while (k < ncaps) {
+                    vstack[fb + 2 + k] = caps[k];
+                    k = k + 1;
+                }
+                stack_len = stack_len + 1;
+            } else {
                 stack_len = push_frame2(stack_len, pc + 1, pos, caps);
+            }
                 continue;
             }
         } else if (kind == 4) {
             if (pos == cplen || cps[pos] == 10) {
+                if (stack_len < regex:vm_cap) {
+                fb = stack_len * stride;
+                vstack = (u64*)regex:vm_stack;
+                vstack[fb] = pc + 1;
+                vstack[fb + 1] = pos;
+                k = 0;
+                while (k < ncaps) {
+                    vstack[fb + 2 + k] = caps[k];
+                    k = k + 1;
+                }
+                stack_len = stack_len + 1;
+            } else {
                 stack_len = push_frame2(stack_len, pc + 1, pos, caps);
+            }
                 continue;
             }
         } else if (kind == 5) {
@@ -1288,14 +1354,40 @@ fn re_run(u64 h, u64 start_pos, u64* caps_out) -> u64 {
                 afterw = 1;
             }
             if ((before != afterw) == (x == 0)) {
+                if (stack_len < regex:vm_cap) {
+                fb = stack_len * stride;
+                vstack = (u64*)regex:vm_stack;
+                vstack[fb] = pc + 1;
+                vstack[fb + 1] = pos;
+                k = 0;
+                while (k < ncaps) {
+                    vstack[fb + 2 + k] = caps[k];
+                    k = k + 1;
+                }
+                stack_len = stack_len + 1;
+            } else {
                 stack_len = push_frame2(stack_len, pc + 1, pos, caps);
+            }
                 continue;
             }
         } else if (kind == 6) {
             if (x < ncaps) {
                 caps[x] = pos + 1;
             }
-            stack_len = push_frame2(stack_len, pc + 1, pos, caps);
+            if (stack_len < regex:vm_cap) {
+                fb = stack_len * stride;
+                vstack = (u64*)regex:vm_stack;
+                vstack[fb] = pc + 1;
+                vstack[fb + 1] = pos;
+                k = 0;
+                while (k < ncaps) {
+                    vstack[fb + 2 + k] = caps[k];
+                    k = k + 1;
+                }
+                stack_len = stack_len + 1;
+            } else {
+                stack_len = push_frame2(stack_len, pc + 1, pos, caps);
+            }
             continue;
         } else if (kind == 7) {
             k = 0;
@@ -1306,7 +1398,20 @@ fn re_run(u64 h, u64 start_pos, u64* caps_out) -> u64 {
             stack_len = push_frame2(stack_len, y, pos, scr2);
             vstack = (u64*)regex:vm_stack;
             caps = vstack + (fidx * stride + 2) * 8;
-            stack_len = push_frame2(stack_len, x, pos, caps);
+            if (stack_len < regex:vm_cap) {
+                fb = stack_len * stride;
+                vstack = (u64*)regex:vm_stack;
+                vstack[fb] = x;
+                vstack[fb + 1] = pos;
+                k = 0;
+                while (k < ncaps) {
+                    vstack[fb + 2 + k] = caps[k];
+                    k = k + 1;
+                }
+                stack_len = stack_len + 1;
+            } else {
+                stack_len = push_frame2(stack_len, x, pos, caps);
+            }
             continue;
         } else if (kind == 8) {
             mark = z / 2;
@@ -1342,7 +1447,20 @@ fn re_run(u64 h, u64 start_pos, u64* caps_out) -> u64 {
             }
             continue;
         } else if (kind == 9) {
-            stack_len = push_frame2(stack_len, x, pos, caps);
+            if (stack_len < regex:vm_cap) {
+                fb = stack_len * stride;
+                vstack = (u64*)regex:vm_stack;
+                vstack[fb] = x;
+                vstack[fb + 1] = pos;
+                k = 0;
+                while (k < ncaps) {
+                    vstack[fb + 2 + k] = caps[k];
+                    k = k + 1;
+                }
+                stack_len = stack_len + 1;
+            } else {
+                stack_len = push_frame2(stack_len, x, pos, caps);
+            }
             continue;
         } else if (kind == 10) {
             ok = 0;
@@ -1363,7 +1481,20 @@ fn re_run(u64 h, u64 start_pos, u64* caps_out) -> u64 {
                 }
             }
             if (ok == 1) {
+                if (stack_len < regex:vm_cap) {
+                fb = stack_len * stride;
+                vstack = (u64*)regex:vm_stack;
+                vstack[fb] = pc + 1;
+                vstack[fb + 1] = pos + blen;
+                k = 0;
+                while (k < ncaps) {
+                    vstack[fb + 2 + k] = caps[k];
+                    k = k + 1;
+                }
+                stack_len = stack_len + 1;
+            } else {
                 stack_len = push_frame2(stack_len, pc + 1, pos + blen, caps);
+            }
                 continue;
             }
         }
