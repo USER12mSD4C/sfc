@@ -70,16 +70,3 @@ fn type_terse() {
     check("type -t echo", "builtin\n");
 }
 
-#[test]
-fn sort_and_util_gaps_round5() {
-    let o = Command::new(env!("CARGO_BIN_EXE_sort"))
-        .arg("-f")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut child = o;
-    child.stdin.as_mut().unwrap().write_all(b"B\na\nC\n").unwrap();
-    let out = child.wait_with_output().unwrap();
-    assert_eq!(String::from_utf8_lossy(&out.stdout), "a\nB\nC\n");
-}

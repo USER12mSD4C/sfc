@@ -2146,7 +2146,7 @@ fn printf_format_time(format: &str, epoch: i64) -> String {
     let Ok(cformat) = std::ffi::CString::new(format) else {
         return String::new();
     };
-    let mut buf = [0i8; 512];
+    let mut buf = [0 as libc::c_char; 512];
     let n = unsafe {
         libc::strftime(
             buf.as_mut_ptr(),
@@ -3020,6 +3020,11 @@ fn builtin_caller(args: &[String], vars: &ShellVars) -> i32 {
     0
 }
 
+#[cfg(target_env = "musl")]
+type RlimitResource = libc::c_int;
+#[cfg(not(target_env = "musl"))]
+type RlimitResource = libc::__rlimit_resource_t;
+
 fn builtin_ulimit(args: &[String]) -> i32 {
     let mut hard = false;
     let mut soft = false;
@@ -3031,7 +3036,7 @@ fn builtin_ulimit(args: &[String]) -> i32 {
             "-H" => hard = true,
             "-S" => soft = true,
             "-a" => {
-                fn rlim(resource: libc::__rlimit_resource_t, use_hard: bool) -> String {
+                fn rlim(resource: RlimitResource, use_hard: bool) -> String {
                     let mut lim: libc::rlimit = unsafe { std::mem::zeroed() };
                     if unsafe { libc::getrlimit(resource, &mut lim) } != 0 {
                         return "0".to_string();

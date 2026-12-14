@@ -1,0 +1,116 @@
+CC = /home/user12ms/Projects/wand2c/target/release/wand2c
+CFLAGS = -fp
+OUT = build
+
+build:
+    mkdir -p $(OUT)
+    $(CC) $(CFLAGS) -o $(OUT)/arch arch.w
+    $(CC) $(CFLAGS) -o $(OUT)/awk awk.w
+    $(CC) $(CFLAGS) -o $(OUT)/basename basename.w
+    $(CC) $(CFLAGS) -o $(OUT)/cat cat.w
+    $(CC) $(CFLAGS) -o $(OUT)/chmod chmod.w
+    $(CC) $(CFLAGS) -o $(OUT)/chroot chroot.w
+    $(CC) $(CFLAGS) -o $(OUT)/cksum cksum.w
+    $(CC) $(CFLAGS) -o $(OUT)/clear clear.w
+    $(CC) $(CFLAGS) -o $(OUT)/cmp cmp.w
+    $(CC) $(CFLAGS) -o $(OUT)/comm comm.w
+    $(CC) $(CFLAGS) -o $(OUT)/cp cp.w
+    $(CC) $(CFLAGS) -o $(OUT)/cut cut.w
+    $(CC) $(CFLAGS) -o $(OUT)/date date.w
+    $(CC) $(CFLAGS) -o $(OUT)/df df.w
+    $(CC) $(CFLAGS) -o $(OUT)/dir ls.w
+    $(CC) $(CFLAGS) -o $(OUT)/dircolors dircolors.w
+    $(CC) $(CFLAGS) -o $(OUT)/dirname dirname.w
+    $(CC) $(CFLAGS) -o $(OUT)/du du.w
+    $(CC) $(CFLAGS) -o $(OUT)/echo echo.w
+    $(CC) $(CFLAGS) -o $(OUT)/env env.w
+    $(CC) $(CFLAGS) -o $(OUT)/expand expand.w
+    $(CC) $(CFLAGS) -o $(OUT)/false false.w
+    $(CC) $(CFLAGS) -o $(OUT)/fasterfetch fasterfetch.w
+    $(CC) $(CFLAGS) -o $(OUT)/find find.w
+    $(CC) $(CFLAGS) -o $(OUT)/fold fold.w
+    $(CC) $(CFLAGS) -o $(OUT)/grep grep.w
+    $(CC) $(CFLAGS) -o $(OUT)/groups groups.w
+    $(CC) $(CFLAGS) -o $(OUT)/head head.w
+    $(CC) $(CFLAGS) -o $(OUT)/hostid hostid.w
+    $(CC) $(CFLAGS) -o $(OUT)/hostname hostname.w
+    $(CC) $(CFLAGS) -o $(OUT)/id id.w
+    $(CC) $(CFLAGS) -o $(OUT)/kill kill.w
+    $(CC) $(CFLAGS) -o $(OUT)/link link.w
+    $(CC) $(CFLAGS) -o $(OUT)/ln ln.w
+    $(CC) $(CFLAGS) -o $(OUT)/logname logname.w
+    $(CC) $(CFLAGS) -o $(OUT)/ls ls.w
+    $(CC) $(CFLAGS) -o $(OUT)/mkdir mkdir.w
+    $(CC) $(CFLAGS) -o $(OUT)/mkfifo mkfifo.w
+    $(CC) $(CFLAGS) -o $(OUT)/mknod mknod.w
+    $(CC) $(CFLAGS) -o $(OUT)/mktemp mktemp.w
+    $(CC) $(CFLAGS) -o $(OUT)/mv mv.w
+    $(CC) $(CFLAGS) -o $(OUT)/nice nice.w
+    $(CC) $(CFLAGS) -o $(OUT)/nl nl.w
+    $(CC) $(CFLAGS) -o $(OUT)/nohup nohup.w
+    $(CC) $(CFLAGS) -o $(OUT)/nproc nproc.w
+    $(CC) $(CFLAGS) -o $(OUT)/paste paste.w
+    $(CC) $(CFLAGS) -o $(OUT)/pathchk pathchk.w
+    $(CC) $(CFLAGS) -o $(OUT)/printenv printenv.w
+    $(CC) $(CFLAGS) -o $(OUT)/printf printf.w
+    $(CC) $(CFLAGS) -o $(OUT)/pwd pwd.w
+    $(CC) $(CFLAGS) -o $(OUT)/readlink readlink.w
+    $(CC) $(CFLAGS) -o $(OUT)/realpath realpath.w
+    $(CC) $(CFLAGS) -o $(OUT)/rev rev.w
+    $(CC) $(CFLAGS) -o $(OUT)/rm rm.w
+    $(CC) $(CFLAGS) -o $(OUT)/rmdir rmdir.w
+    $(CC) $(CFLAGS) -o $(OUT)/seq seq.w
+    $(CC) $(CFLAGS) -o $(OUT)/shred shred.w
+    $(CC) $(CFLAGS) -o $(OUT)/sleep sleep.w
+    $(CC) $(CFLAGS) -o $(OUT)/sfsh sfsh.w
+    $(CC) $(CFLAGS) -o $(OUT)/sort sort.w
+    $(CC) $(CFLAGS) -o $(OUT)/stat stat.w
+    $(CC) $(CFLAGS) -o $(OUT)/stdbuf stdbuf.w
+    $(CC) $(CFLAGS) -o $(OUT)/chcon chcon.w
+    $(CC) $(CFLAGS) -o $(OUT)/runcon runcon.w
+    $(CC) $(CFLAGS) -o $(OUT)/watchup watchup.w
+    $(CC) $(CFLAGS) -o $(OUT)/hex hex.w
+    $(CC) $(CFLAGS) -o $(OUT)/pinky pinky.w
+    $(CC) $(CFLAGS) -o $(OUT)/pgrep pgrep.w
+    $(CC) $(CFLAGS) -o $(OUT)/pkill pkill.w
+    $(CC) $(CFLAGS) -o $(OUT)/killall killall.w
+    $(CC) $(CFLAGS) -o $(OUT)/clip clip.w
+    $(CC) $(CFLAGS) -o $(OUT)/cbench cbench.w
+    $(CC) $(CFLAGS) -o $(OUT)/fsize fsize.w
+    $(CC) $(CFLAGS) -o $(OUT)/port port.w
+    $(CC) $(CFLAGS) -o $(OUT)/fsearch fsearch.w
+    $(CC) $(CFLAGS) -o $(OUT)/passwd passwd.w
+    $(CC) $(CFLAGS) -o $(OUT)/sed sed.w
+    $(CC) $(CFLAGS) -o $(OUT)/sld sld.w
+    $(CC) $(CFLAGS) -o $(OUT)/split split.w
+    $(CC) $(CFLAGS) -o $(OUT)/stty stty.w
+    $(CC) $(CFLAGS) -o $(OUT)/sync sync.w
+    $(CC) $(CFLAGS) -o $(OUT)/tac tac.w
+    $(CC) $(CFLAGS) -o $(OUT)/tail tail.w
+    $(CC) $(CFLAGS) -o $(OUT)/tee tee.w
+    $(CC) $(CFLAGS) -o $(OUT)/test test_cmd.w
+    $(CC) $(CFLAGS) -o $(OUT)/touch touch.w
+    $(CC) $(CFLAGS) -o $(OUT)/tr tr.w
+    $(CC) $(CFLAGS) -o $(OUT)/true true.w
+    $(CC) $(CFLAGS) -o $(OUT)/truncate truncate.w
+    $(CC) $(CFLAGS) -o $(OUT)/tsort tsort.w
+    $(CC) $(CFLAGS) -o $(OUT)/tty tty.w
+    $(CC) $(CFLAGS) -o $(OUT)/uname uname.w
+    $(CC) $(CFLAGS) -o $(OUT)/unexpand unexpand.w
+    $(CC) $(CFLAGS) -o $(OUT)/uniq uniq.w
+    $(CC) $(CFLAGS) -o $(OUT)/unlink unlink.w
+    $(CC) $(CFLAGS) -o $(OUT)/users users.w
+    $(CC) $(CFLAGS) -o $(OUT)/uptime uptime.w
+    $(CC) $(CFLAGS) -o $(OUT)/vdir ls.w
+    $(CC) $(CFLAGS) -o $(OUT)/wc wc.w
+    $(CC) $(CFLAGS) -o $(OUT)/whoami whoami.w
+    $(CC) $(CFLAGS) -o $(OUT)/xargs xargs.w
+    $(CC) $(CFLAGS) -o $(OUT)/who who.w
+    $(CC) $(CFLAGS) -o $(OUT)/yes yes.w
+    ln -sf test $(OUT)/[
+    echo "=== wand coreutils built ==="
+eoc
+
+clean:
+    rm -f $(OUT)/*
+eoc

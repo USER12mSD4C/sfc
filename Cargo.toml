@@ -17,10 +17,3 @@ codegen-units = 1
 panic = "abort"
 strip = "symbols"
 
-[[bin]]
-name = "touch"
-path = "src/touch_impl.rs"
-
-[[bin]]
-name = "id"
-path = "src/id_impl.rs"

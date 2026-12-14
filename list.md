@@ -31,6 +31,33 @@ Current sfc coverage: shell (`sfsh`), coreutils replacements (`ls`, `cp`,
   `a=x b= c=y`). POSIX and other shells preserve empty fields. This broke
   the installer's users.tsv parsing; the installer now parses with `cut`.
 
+## Found while building comrun7 (2026-12-13, wand find)
+
+- `sfsh` cannot parse GNU Autoconf `configure` scripts:
+  `sfsh pkg-config-0.29.2/configure` dies with
+  `syntax error: expected 'fi' but found Eof` (rc=2) before
+  running anything. This blocks every autotools-based upac recipe
+  on comrun7 (pkg-config, libpng, lcms2, expat, libxml2, ...):
+  the recipe itself is fine, but its `build()` runs
+  `./configure` under /bin/sh = sfsh. Minimal constructs pass
+  (nested if, `case ... #(` comments, heredocs incl. inside if,
+  functions), so something in the full autoconf script's
+  construct mix trips the parser. Bisecting that is the fix.
+  Meson/python-based recipes are unaffected.
+- `sfsh` globbing: partially-quoted patterns are not expanded
+  (`for d in '/tmp/x'/*` iterates once with the literal `/*`).
+  POSIX shells expand the unquoted part. upac's generated build
+  scripts now avoid quoted globs.
+
+
+- `find`: `-mindepth` is ignored (the start directory itself is
+  printed even with `-mindepth 1`; `-maxdepth` and `-type d` work).
+  This broke upac's extract-dir detection on the LiveCD
+  (`find DIR -maxdepth 1 -mindepth 1 -type d | head -1` returned
+  DIR, so builds ran in the wrong directory and `./configure` was
+  "not found"). upac now uses a glob loop instead; find should
+  still honor -mindepth for POSIX compatibility.
+
 ## Already covered elsewhere
 
 - `mkswap`, `swapon`, `swapoff` - util-linux, not coreutils.
