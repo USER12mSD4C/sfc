@@ -34,9 +34,13 @@ class Session:
         }
         if extra_env:
             env.update(extra_env)
+        def _preexec():
+            os.setsid()
+            fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+
         self.proc = subprocess.Popen(
             [BIN], stdin=slave, stdout=slave, stderr=slave,
-            cwd=cwd, env=env, close_fds=True,
+            cwd=cwd, env=env, close_fds=True, preexec_fn=_preexec,
         )
         os.close(slave)
         self.buf = b""
@@ -67,6 +71,18 @@ class Session:
                 return True
             self.pump(0.3)
         return False
+
+    def expect_bg(self, timeout=TIMEOUT):
+        """Expect a '[id] pid' job-launch line; return (jobid, pid) or (0, 0)."""
+        import re
+        end = time.time() + timeout
+        while time.time() < end:
+            m = re.search(rb"\[(\d+)\] (\d+)", self.buf[self.pos:])
+            if m:
+                self.pos = self.pos + m.end()
+                return int(m.group(1)), int(m.group(2))
+            self.pump(0.3)
+        return 0, 0
 
     def send(self, data):
         if isinstance(data, str):
@@ -267,6 +283,60 @@ def main():
         s3.expect("exit", timeout=3)
     finally:
         s3.close()
+
+    # ---- interactive job control (tcsetpgrp terminal handoff) ----
+    s5 = Session(work, home)
+    try:
+        check("jobctl prompt", s5.expect("tester@"))
+        s5.send("sleep 30 &\r")
+        bgid1, bgpid1 = s5.expect_bg()
+        check("bg job launch", bgpid1 > 0)
+        s5.send("jobs\r")
+        check("jobs shows Running", s5.expect("Running"))
+        check("jobs shows sleep", s5.expect("sleep 30"))
+        s5.send("fg\r")
+        check("fg echoes cmd", s5.expect("sleep 30"))
+        s5.pump(0.6)
+        s5.send("\x1a")  # Ctrl-Z: SIGTSTP to foreground pgrp (the job)
+        check("ctrl-z stops fg job", s5.expect("Stopped"))
+        check("prompt after ctrl-z", s5.expect("tester@"))
+        s5.send("jobs\r")
+        check("jobs shows Stopped", s5.expect("Stopped"))
+        s5.send("fg\r")
+        check("fg resumes stopped job", s5.expect("sleep 30"))
+        s5.pump(0.6)
+        s5.send("\x03")  # Ctrl-C: SIGINT to fg pgrp (job only, not shell)
+        check("prompt after ctrl-c on fg", s5.expect("tester@"))
+        s5.send("echo int-rc=$?\r")
+        check("ctrl-c status 130", s5.expect("int-rc=130"))
+        # bg / fg / ctrl-z / bg cycle
+        s5.send("sleep 30 &\r")
+        bgid2, bgpid2 = s5.expect_bg()
+        check("second bg launch", bgpid2 > 0)
+        s5.send("fg\r")
+        check("second fg echoes", s5.expect("sleep 30"))
+        s5.pump(0.6)
+        s5.send("\x1a")
+        check("ctrl-z second job", s5.expect("Stopped"))
+        s5.expect("tester@")
+        s5.send("bg\r")
+        s5.pump(0.5)
+        s5.send("jobs\r")
+        check("bg resumes running", s5.expect("Running"))
+        s5.send(f"kill {bgpid2}\r")
+        s5.pump(0.8)
+        s5.send("echo cleanup-ok\r")
+        check("shell alive after bg kill", s5.expect("cleanup-ok"))
+        # foreground external process must own the tty to read input
+        s5.send("python3 -c 'import sys; print(\"pygot:\"+sys.stdin.readline().strip())'\r")
+        s5.pump(1.0)
+        s5.send("hello-tty\r")
+        check("fg reader gets tty input", s5.expect("pygot:hello-tty"))
+        s5.expect("tester@")
+        s5.send("\x04")
+        check("jobctl ctrl-d exit", s5.expect("exit", timeout=3))
+    finally:
+        s5.close()
 
     print(f"\nSUMMARY ok={passes} fail={len(fails)} total={passes + len(fails)}")
     if fails:

@@ -425,6 +425,8 @@ sect.sh
     u64 repl_saved_ok = 0;
     u64 repl_skip_lf = 0;
     u8 repl_saved[64];
+    u64 shell_pgid = 0;
+    u64 jobctl_on = 0;
 EOS
 
 fn sh_init_ops() {
@@ -13202,18 +13204,34 @@ fn builtin_fg(u64 args) -> i64 {
     out_write((u8*)cmdp, cmdl);
     out_char(10);
     out_flush();
+    jobctl_give_term(pgid);
     sys_kill(pgid, 18);
     if (wait_raw_blocking(pgid, 2) == 1) {
+        u64 wcode = sh:wr_code;
+        u64 wkind = sh:wr_kind;
+        jobctl_reclaim();
         slot = jobs_find_slot(id);
-        if (sh:wr_kind == 3) {
+        if (wkind == 3) {
             if (slot >= 0) {
                 store_u64_at((u8*)load_u64_at((u8*)sh:jobtab, 0), (u64)slot * 8 + 6, 1);
+                store_u64_at((u8*)load_u64_at((u8*)sh:jobtab, 0), (u64)slot * 8 + 7, wcode);
+            }
+            if (sh:jobctl_on == 1) {
+                u8 nb[24];
+                out_char(91);
+                utoa(id, nb*adr);
+                out_str(nb*adr);
+                out_str("] Stopped ");
+                out_write((u8*)cmdp, cmdl);
+                out_char(10);
+                out_flush();
             }
             return(0);
         }
         if (slot >= 0) { jobs_remove_slot((u64)slot); }
-        return((i64)sh:wr_code);
+        return((i64)wcode);
     }
+    jobctl_reclaim();
     return(0);
 }
 
@@ -13339,6 +13357,66 @@ fn sig_install(u64 signum, u64 use_handler) {
         store_u64_at(act*adr, 2, sig_get_restorer());
     }
     sys_rt_sigaction(signum, act*adr, 0, 8);
+}
+
+fn sig_ignore(u64 signum) {
+    u8 act[64];
+    memset(act*adr, 0, 64);
+    store_u64_at(act*adr, 0, 1);
+    store_u64_at(act*adr, 1, 67108864);
+    store_u64_at(act*adr, 2, sig_get_restorer());
+    sys_rt_sigaction(signum, act*adr, 0, 8);
+}
+
+fn tcgetpgrp0() -> u64 {
+    u32 cell[1];
+    u64 r = 0;
+    cell[0] = 0;
+    r = sys_ioctl(0, 21519, cell*adr);
+    if (syscall_error(r) == 1) { return(0); }
+    return((u64)cell[0]);
+}
+
+fn tcsetpgrp0(u64 pgid) -> u64 {
+    u32 cell[1];
+    u64 r = 0;
+    cell[0] = (u32)pgid;
+    r = sys_ioctl(0, 21520, cell*adr);
+    if (syscall_error(r) == 1) { return(0); }
+    return(1);
+}
+
+fn jobctl_child_reset() {
+    sig_install(2, 0);
+    sig_install(3, 0);
+    sig_install(20, 0);
+    sig_install(21, 0);
+    sig_install(22, 0);
+}
+
+fn jobctl_init() {
+    u64 mypid = 0;
+    u64 got = 0;
+    if (sh:jobctl_on == 1) { return; }
+    if (fd_isatty(0) == 0) { return; }
+    sig_ignore(20);
+    sig_ignore(21);
+    sig_ignore(22);
+    sys_setpgid(0, 0);
+    mypid = sys_getpid();
+    sh:shell_pgid = mypid;
+    if (tcsetpgrp0(mypid) == 1) {
+        got = tcgetpgrp0();
+        if (got == mypid) { sh:jobctl_on = 1; }
+    }
+}
+
+fn jobctl_give_term(u64 pgid) {
+    if (sh:jobctl_on == 1) { tcsetpgrp0(pgid); }
+}
+
+fn jobctl_reclaim() {
+    if (sh:jobctl_on == 1 && sh:shell_pgid != 0) { tcsetpgrp0(sh:shell_pgid); }
 }
 
 fn run_pending_traps() {
@@ -15311,6 +15389,7 @@ fn builtin_coproc(u64 args) -> i64 {
         u64 pids = ub_new();
         if (syscall_error(pid) == 1) { return(0); }
         if (pid == 0) {
+            if (sh:jobctl_on == 1) { sys_setpgid(0, 0); }
             i64 fd = open_path_flags((u64)"/dev/null", 9, 1, 0);
             if (fd >= 0) { dup_fd_to((u64)fd, 1); }
             shell_exit((i64)execute_script_text(sb_ptr(cmd), sb_len(cmd)));
@@ -18548,6 +18627,11 @@ fn args_from_expanded(u64 expanded) -> u64 {
 }
 
 fn execute_external(u64 args, u64 assign_ub, u64 rfirst, u64 rcnt, u64 background, u64 pgid_opt) -> u64 {
+    u64 jpids3 = ub_new();
+    u64 jcmd3 = 0;
+    u64 jid3 = 0;
+    u64 st3 = 0;
+    u64 slot3 = 0;
     u64 pid = fork_flush();
     if (syscall_error(pid) == 1) {
         eprint("fork: ");
@@ -18560,6 +18644,7 @@ fn execute_external(u64 args, u64 assign_ub, u64 rfirst, u64 rcnt, u64 backgroun
         u64 i = 0;
         if (pgid_opt != 0) { my_pgid = pgid_opt; }
         sys_setpgid(0, my_pgid);
+        if (sh:jobctl_on == 1) { jobctl_child_reset(); }
         if (apply_redirects(rfirst, rcnt) == 0) { shell_exit(1); }
         exec_search(args, 0, assign_ub);
         if (sh:exec_errno == 8 || sh:exec_errno == 13) {
@@ -18615,6 +18700,33 @@ fn execute_external(u64 args, u64 assign_ub, u64 rfirst, u64 rcnt, u64 backgroun
                 out_flush();
             }
             sh:v_lastbg = pid;
+            return(ex_pack(0, 0));
+        }
+        if (sh:jobctl_on == 1 && pgid_opt == 0) {
+            tcsetpgrp0(use_pgid);
+            if (wait_raw_blocking(pid, 2) == 1) {
+                st3 = sh:wr_code;
+                tcsetpgrp0(sh:shell_pgid);
+                if (sh:wr_kind == 3) {
+                    u8 nb3[24];
+                    ub_push(jpids3, pid);
+                    jcmd3 = args_join_from(args, 0);
+                    jid3 = jobs_add2(use_pgid, jpids3, sb_ptr(jcmd3), sb_len(jcmd3));
+                    slot3 = (u64)jobs_find_slot(jid3);
+                    store_u64_at((u8*)load_u64_at((u8*)sh:jobtab, 0), slot3 * 8 + 6, 1);
+                    store_u64_at((u8*)load_u64_at((u8*)sh:jobtab, 0), slot3 * 8 + 7, st3);
+                    out_char(91);
+                    utoa(jid3, nb3*adr);
+                    out_str(nb3*adr);
+                    out_str("] Stopped ");
+                    out_write((u8*)sb_ptr(jcmd3), sb_len(jcmd3));
+                    out_char(10);
+                    out_flush();
+                    return(ex_pack(0, (i64)st3));
+                }
+                return(ex_pack(0, (i64)st3));
+            }
+            tcsetpgrp0(sh:shell_pgid);
             return(ex_pack(0, 0));
         }
         return(ex_pack(0, (i64)wait_pid_status(pid)));
@@ -18855,10 +18967,12 @@ fn execute_simple_body(u64 cid, u64 background, u64 pgid_opt) -> u64 {
                     return(ex_pack(0, 1));
                 }
                 if (pid == 0) {
+                    if (sh:jobctl_on == 1) { sys_setpgid(0, 0); }
                     u64 r2 = execute_builtin_or_func(args, assign_ub, rfirst, rcnt, func_cid);
                     run_exit_trap_once();
                     shell_exit(ex_valr(r2));
                 }
+                if (sh:jobctl_on == 1) { sys_setpgid(pid, pid); }
                 if (1) {
                     u64 jpids2 = ub_new();
                     u64 jcmd2 = args_join_from(args, 0);
@@ -19060,6 +19174,7 @@ fn execute_pipeline(u64 cid, u64 background) -> u64 {
     u64 have_inline = 0;
     u64 lastpipe = 0;
     u64 last_status = 0;
+    u64 any_stopped = 0;
     u64 i = 0;
     u64 j = 0;
     u64 statuses = ub_new();
@@ -19121,6 +19236,7 @@ fn execute_pipeline(u64 cid, u64 background) -> u64 {
                     j = j + 1;
                 }
                 sys_setpgid(0, pgid);
+                if (sh:jobctl_on == 1) { jobctl_child_reset(); }
                 if (cmd_kind_of(sub) == 0) { sh:pipe_simple = 1; }
                 r2 = execute_command(sub, 0, pgid);
                 shell_exit(ex_valr(r2));
@@ -19156,16 +19272,42 @@ fn execute_pipeline(u64 cid, u64 background) -> u64 {
     if (1) {
         u64 pipefail = sh:opt_p;
         u64 k = 0;
+        if (sh:jobctl_on == 1) { tcsetpgrp0(pgid); }
         while (k < ub_len(children)) {
-            i64 st = wait_pid_status(ub_at(children, k));
+            u64 st = 0;
             u8 nb2[24];
             u64 mag = 0;
-            if (st < 0) { mag = (u64)(0 - st); sb_putc(sb_new(), 45); }
-            utoa((u64)st, nb2*adr);
+            if (sh:jobctl_on == 1) {
+                if (wait_raw_blocking(ub_at(children, k), 2) == 1) {
+                    st = sh:wr_code;
+                    if (sh:wr_kind == 3) { any_stopped = 1; }
+                }
+            } else {
+                st = (u64)wait_pid_status(ub_at(children, k));
+            }
+            mag = mag;
+            utoa(st, nb2*adr);
             ub_push(statuses, dup_bytes(nb2*adr, strlen(nb2*adr)));
             ub_push(statuses, strlen(nb2*adr));
-            if (pipefail == 0 || st != 0) { last_status = (u64)st; }
+            if (pipefail == 0 || st != 0) { last_status = st; }
             k = k + 1;
+        }
+        if (sh:jobctl_on == 1) {
+            tcsetpgrp0(sh:shell_pgid);
+            if (any_stopped == 1) {
+                u64 id3 = jobs_add2(pgid, children, (u64)"pipeline", 8);
+                u64 slot3 = (u64)jobs_find_slot(id3);
+                u8 nb3[24];
+                store_u64_at((u8*)load_u64_at((u8*)sh:jobtab, 0), slot3 * 8 + 6, 1);
+                store_u64_at((u8*)load_u64_at((u8*)sh:jobtab, 0), slot3 * 8 + 7, 148);
+                out_char(91);
+                utoa(id3, nb3*adr);
+                out_str(nb3*adr);
+                out_str("] Stopped pipeline");
+                out_char(10);
+                out_flush();
+                last_status = 148;
+            }
         }
     }
     if (have_inline == 1) {
@@ -19518,10 +19660,12 @@ fn execute_command(u64 cid, u64 background, u64 pgid_opt) -> u64 {
         u64 pid = fork_flush();
         if (syscall_error(pid) == 1) { return(ex_pack(0, 1)); }
         if (pid == 0) {
+            if (sh:jobctl_on == 1 && pgid_opt == 0) { sys_setpgid(0, 0); }
             u64 r = execute_command(a, 0, pgid_opt);
             run_exit_trap_once();
             shell_exit(ex_valr(r));
         }
+        if (sh:jobctl_on == 1 && pgid_opt == 0) { sys_setpgid(pid, pid); }
         if (background == 1) {
             u64 spids = ub_new();
             ub_push(spids, pid);
@@ -19538,6 +19682,35 @@ fn execute_command(u64 cid, u64 background, u64 pgid_opt) -> u64 {
                 out_flush();
             }
             sh:v_lastbg = pid;
+            return(ex_pack(0, 0));
+        }
+        if (sh:jobctl_on == 1 && pgid_opt == 0) {
+            u64 spids3 = ub_new();
+            u64 id3 = 0;
+            u64 slot3 = 0;
+            u64 st3 = 0;
+            u8 nb3[24];
+            tcsetpgrp0(pid);
+            if (wait_raw_blocking(pid, 2) == 1) {
+                st3 = sh:wr_code;
+                tcsetpgrp0(sh:shell_pgid);
+                if (sh:wr_kind == 3) {
+                    ub_push(spids3, pid);
+                    id3 = jobs_add2(pid, spids3, (u64)"subshell", 8);
+                    slot3 = (u64)jobs_find_slot(id3);
+                    store_u64_at((u8*)load_u64_at((u8*)sh:jobtab, 0), slot3 * 8 + 6, 1);
+                    store_u64_at((u8*)load_u64_at((u8*)sh:jobtab, 0), slot3 * 8 + 7, st3);
+                    out_char(91);
+                    utoa(id3, nb3*adr);
+                    out_str(nb3*adr);
+                    out_str("] Stopped subshell");
+                    out_char(10);
+                    out_flush();
+                    return(ex_pack(0, (i64)st3));
+                }
+                return(ex_pack(0, (i64)st3));
+            }
+            tcsetpgrp0(sh:shell_pgid);
             return(ex_pack(0, 0));
         }
         return(ex_pack(0, (i64)wait_pid_status(pid)));
@@ -19565,6 +19738,7 @@ fn execute_command(u64 cid, u64 background, u64 pgid_opt) -> u64 {
             r = execute_command(d, 0, 0);
             shell_exit(ex_valr(r));
         }
+        if (sh:jobctl_on == 1) { sys_setpgid(pid, pid); }
         if (1) {
             u64 cpids = ub_new();
             ub_push(cpids, pid);
@@ -21095,6 +21269,7 @@ fn shell_main(u64 argc, u64 argv, u64 envp) -> u64 {
         u64 tstart = 0;
         u64 rcpath = sb_new();
         repl_hist_load(hist);
+        jobctl_init();
         if (have_rcfile == 1) {
             source_if_exists2(rcfilep, rcfilel);
         }
@@ -21119,6 +21294,7 @@ fn shell_main(u64 argc, u64 argv, u64 envp) -> u64 {
             }
             if (r == 0) {
                 repl_raw_off();
+                jobctl_reclaim();
                 write_all(2, (u64)"exit\n", 5);
                 break;
             }
