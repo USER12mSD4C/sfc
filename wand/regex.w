@@ -1098,31 +1098,32 @@ fn caps_clone(u8* src, u64 nslots) -> u8* {
 
 // Runs the VM from start position. On success copies slot positions
 // (pos+1 encoding, 0=unset) into caps_out and returns 1.
-fn push_frame2(u64 cur_len, u64 pc, u64 pos, u8* caps) -> u64 {
-    u8* stack = (u8*)regex:vm_stack;
+fn push_frame2(u64 cur_len, u64 pc, u64 pos, u64* caps) -> u64 {
+    u64* stack = (u64*)regex:vm_stack;
     u64 len = cur_len;
     if (len >= regex:vm_cap) {
-        u64 nb = grow_array(stack, regex:vm_cap, len + 1, 24);
-        stack = (u8*)nb;
+        u64 nb = grow_array((u8*)stack, regex:vm_cap, len + 1, 24);
+        stack = (u64*)nb;
         regex:vm_stack = nb;
         regex:vm_cap = regex:vm_cap * 2;
     }
-    store_u64_at(stack, len * 3, pc);
-    store_u64_at(stack, len * 3 + 1, pos);
-    store_u64_at(stack, len * 3 + 2, (u64)caps);
+    stack[len * 3] = pc;
+    stack[len * 3 + 1] = pos;
+    stack[len * 3 + 2] = (u64)caps;
     return(len + 1);
 }
 
 fn re_run(u64 h, u64 start_pos, u64* caps_out) -> u64 {
-    u8* prog = (u8*)load_u64_at(h_addr(h), 0);
+    u64* prog = (u64*)load_u64_at(h_addr(h), 0);
     u64 ncaps = load_u64_at(h_addr(h), 3);
-    u8* cps = (u8*)regex:dec_cps;
+    u64* cps = (u64*)regex:dec_cps;
     u64 cplen = regex:dec_len;
     u64 stack_len = 0;
     u64 steps = 0;
     u64 pc = 0;
     u64 pos = 0;
-    u8* caps = null;
+    u64* caps = null;
+    u64* vstack = null;
     u64 kind = 0;
     u64 x = 0;
     u64 y = 0;
@@ -1132,7 +1133,7 @@ fn re_run(u64 h, u64 start_pos, u64* caps_out) -> u64 {
     u64 stalled = 0;
     u64 mark = 0;
     u64 greedy = 0;
-    u8* body_caps = null;
+    u64* body_caps = null;
     u64 a1 = 0;
     u64 b1 = 0;
     u64 blen = 0;
@@ -1144,86 +1145,87 @@ fn re_run(u64 h, u64 start_pos, u64* caps_out) -> u64 {
         regex:vm_stack = (u64)malloc(1024 * 24);
         regex:vm_cap = 1024;
     }
-    caps = malloc(ncaps * 8);
+    caps = (u64*)malloc(ncaps * 8);
     if (caps == null || regex:vm_stack == 0) {
         return(0);
     }
     i = 0;
     while (i < ncaps) {
-        store_u64_at(caps, i, 0);
+        caps[i] = 0;
         i = i + 1;
     }
     stack_len = push_frame2(0, 0, start_pos, caps);
     while (stack_len > 0 && found == 0) {
         stack_len = stack_len - 1;
-        pc = load_u64_at((u8*)regex:vm_stack, stack_len * 3);
-        pos = load_u64_at((u8*)regex:vm_stack, stack_len * 3 + 1);
-        caps = (u8*)load_u64_at((u8*)regex:vm_stack, stack_len * 3 + 2);
+        vstack = (u64*)regex:vm_stack;
+        pc = vstack[stack_len * 3];
+        pos = vstack[stack_len * 3 + 1];
+        caps = (u64*)vstack[stack_len * 3 + 2];
         steps = steps + 1;
         if (steps > 4000000) {
             break;
         }
-        kind = load_u64_at(prog, pc * 4);
-        x = load_u64_at(prog, pc * 4 + 1);
-        y = load_u64_at(prog, pc * 4 + 2);
-        z = load_u64_at(prog, pc * 4 + 3);
+        kind = prog[pc * 4];
+        x = prog[pc * 4 + 1];
+        y = prog[pc * 4 + 2];
+        z = prog[pc * 4 + 3];
         if (kind == 11) {
-            memcpy(caps_out, caps, ncaps * 8);
-            mfree(caps);
+            memcpy((u8*)caps_out, (u8*)caps, ncaps * 8);
+            mfree((u8*)caps);
             found = 1;
             break;
         } else if (kind == 0) {
-            if (pos < cplen && load_u64_at(cps, pos) == x) {
+            if (pos < cplen && cps[pos] == x) {
                 stack_len = push_frame2(stack_len, pc + 1, pos + 1, caps);
                 continue;
             }
-            mfree(caps);
+            mfree((u8*)caps);
         } else if (kind == 1) {
-            if (pos < cplen && load_u64_at(cps, pos) != 10) {
+            if (pos < cplen && cps[pos] != 10) {
                 stack_len = push_frame2(stack_len, pc + 1, pos + 1, caps);
                 continue;
             }
-            mfree(caps);
+            mfree((u8*)caps);
         } else if (kind == 2) {
-            if (pos < cplen && re_class_matches(h, x, load_u64_at(cps, pos)) == 1) {
+            if (pos < cplen && re_class_matches(h, x, cps[pos]) == 1) {
                 stack_len = push_frame2(stack_len, pc + 1, pos + 1, caps);
                 continue;
             }
-            mfree(caps);
+            mfree((u8*)caps);
         } else if (kind == 3) {
-            if (pos == 0 || load_u64_at(cps, pos - 1) == 10) {
+            if (pos == 0 || cps[pos - 1] == 10) {
                 stack_len = push_frame2(stack_len, pc + 1, pos, caps);
                 continue;
             }
-            mfree(caps);
+            mfree((u8*)caps);
         } else if (kind == 4) {
-            if (pos == cplen || load_u64_at(cps, pos) == 10) {
+            if (pos == cplen || cps[pos] == 10) {
                 stack_len = push_frame2(stack_len, pc + 1, pos, caps);
                 continue;
             }
-            mfree(caps);
+            mfree((u8*)caps);
         } else if (kind == 5) {
             before = 0;
             afterw = 0;
-            if (pos > 0 && is_word_cp(load_u64_at(cps, pos - 1)) == 1) {
+            if (pos > 0 && is_word_cp(cps[pos - 1]) == 1) {
                 before = 1;
             }
-            if (pos < cplen && is_word_cp(load_u64_at(cps, pos)) == 1) {
+            if (pos < cplen && is_word_cp(cps[pos]) == 1) {
                 afterw = 1;
             }
             if ((before != afterw) == (x == 0)) {
                 stack_len = push_frame2(stack_len, pc + 1, pos, caps);
                 continue;
             }
-            mfree(caps);
+            mfree((u8*)caps);
         } else if (kind == 6) {
             if (x < ncaps) {
-                store_u64_at(caps, x, pos + 1);
+                caps[x] = pos + 1;
             }
             stack_len = push_frame2(stack_len, pc + 1, pos, caps);
             continue;
         } else if (kind == 7) {
-            body_caps = caps_clone(caps, ncaps);
+            body_caps = (u64*)caps_clone((u8*)caps, ncaps);
             stack_len = push_frame2(stack_len, y, pos, body_caps);
             stack_len = push_frame2(stack_len, x, pos, caps);
             continue;
@@ -1231,14 +1233,14 @@ fn re_run(u64 h, u64 start_pos, u64* caps_out) -> u64 {
             mark = z / 2;
             greedy = z % 2;
             stalled = 0;
-            if (mark < ncaps && load_u64_at(caps, mark) == pos + 1) {
+            if (mark < ncaps && caps[mark] == pos + 1) {
                 stalled = 1;
             }
             body_caps = null;
             if (stalled == 0) {
-                body_caps = caps_clone(caps, ncaps);
+                body_caps = (u64*)caps_clone((u8*)caps, ncaps);
                 if (body_caps != null && mark < ncaps) {
-                    store_u64_at(body_caps, mark, pos + 1);
+                    body_caps[mark] = pos + 1;
                 }
             }
             if (greedy == 1) {
@@ -1259,14 +1261,14 @@ fn re_run(u64 h, u64 start_pos, u64* caps_out) -> u64 {
         } else if (kind == 10) {
             ok = 0;
             if (x * 2 + 1 < ncaps) {
-                a1 = load_u64_at(caps, x * 2);
-                b1 = load_u64_at(caps, x * 2 + 1);
+                a1 = caps[x * 2];
+                b1 = caps[x * 2 + 1];
                 if (a1 != 0 && b1 != 0) {
                     blen = (b1 - 1) - (a1 - 1);
                     ok = 1;
                     k = 0;
                     while (k < blen) {
-                        if (a1 - 1 + k >= cplen || pos + k >= cplen || load_u64_at(cps, a1 - 1 + k) != load_u64_at(cps, pos + k)) {
+                        if (a1 - 1 + k >= cplen || pos + k >= cplen || cps[a1 - 1 + k] != cps[pos + k]) {
                             ok = 0;
                             break;
                         }
@@ -1278,14 +1280,15 @@ fn re_run(u64 h, u64 start_pos, u64* caps_out) -> u64 {
                 stack_len = push_frame2(stack_len, pc + 1, pos + blen, caps);
                 continue;
             }
-            mfree(caps);
+            mfree((u8*)caps);
         } else {
-            mfree(caps);
+            mfree((u8*)caps);
         }
     }
     while (stack_len > 0) {
         stack_len = stack_len - 1;
-        mfree((u8*)load_u64_at((u8*)regex:vm_stack, stack_len * 3 + 2));
+        vstack = (u64*)regex:vm_stack;
+        mfree((u8*)vstack[stack_len * 3 + 2]);
     }
     // vm_stack persists across calls (grow-only via push_frame2).
     return(found);
@@ -1340,6 +1343,40 @@ fn re_find_at(u64 h, u8* text, u64 textlen, u64 start_param, u8* caps_bytes) -> 
     mfree(caps_slots);
     utf8_free();
     return(found);
+}
+
+fn re_match_at_bytepos(u64 h, u8* text, u64 textlen, u64 bytepos_want) -> u64 {
+    u64 ncaps = load_u64_at(h_addr(h), 3);
+    u8* caps_slots = malloc(ncaps * 8);
+    u64 cplen = 0;
+    u64* bytepos = null;
+    u64 cp = 0;
+    u64 r = 0;
+    if (caps_slots == null) {
+        return(0);
+    }
+    cplen = utf8_decode(text, textlen);
+    bytepos = (u64*)regex:dec_pos;
+    cp = cplen;
+    if (bytepos_want == textlen) {
+        cp = cplen;
+    } else if (bytepos != null) {
+        u64 i = 0;
+        cp = cplen + 1;
+        while (i < cplen) {
+            if (bytepos[i] == bytepos_want) {
+                cp = i;
+                break;
+            }
+            i = i + 1;
+        }
+    }
+    if (cp <= cplen) {
+        r = re_run(h, cp, (u64*)caps_slots);
+    }
+    mfree(caps_slots);
+    utf8_free();
+    return(r);
 }
 
 fn re_is_match(u64 h, u8* text, u64 textlen) -> u64 {

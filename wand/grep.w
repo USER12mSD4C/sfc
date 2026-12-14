@@ -25,6 +25,13 @@ sect.grepct
     u64 lineno_g = 0;
     u64 bin_pending = 0;
     u64 err_g = 0;
+    u64 lit_p = 0;
+    u64 lit_l = 0;
+    u64 litlow_p = 0;
+    u64 lit_start_ok = 0;
+    u64 patlow_p = 0;
+    u64 lowb_p = 0;
+    u64 lowb_cap = 0;
 EOS
 
 fn grep_low_init() {
@@ -42,34 +49,17 @@ fn grep_low_init() {
     }
 }
 
-fn memmem_simple(u8* hay, u64 hlen, u8* needle, u64 nlen, u64 icase) -> i64 {
-    u8* nlow = null;
+fn memmem_icase(u8* hay, u64 hlen, u8* needle_low, u64 nlen) -> i64 {
     u64 i = 0;
     u64 last = 0;
     u8 first = 0;
     if (nlen == 0) { return(0); }
     if (nlen > hlen) { return(-1); }
     grep_low_init();
-    if (icase == 1) {
-        u8* nb = malloc(nlen + 1);
-        u64 j = 0;
-        while (j < nlen) {
-            nb[j] = grepct:lowtab[needle[j]];
-            j = j + 1;
-        }
-        nb[nlen] = 0;
-        nlow = nb;
-        needle = nb;
-    }
-    first = needle[0];
+    first = needle_low[0];
     last = hlen - nlen;
     while (i <= last) {
-        if (icase == 1) {
-            if (grepct:lowtab[hay[i]] != first) {
-                i = i + 1;
-                continue;
-            }
-        } else if (hay[i] != first) {
+        if (grepct:lowtab[hay[i]] != first) {
             i = i + 1;
             continue;
         }
@@ -77,9 +67,7 @@ fn memmem_simple(u8* hay, u64 hlen, u8* needle, u64 nlen, u64 icase) -> i64 {
             u64 j = 1;
             u64 ok = 1;
             while (j < nlen) {
-                u8 hc = hay[i + j];
-                if (icase == 1) { hc = grepct:lowtab[hc]; }
-                if (hc != needle[j]) { ok = 0; break; }
+                if (grepct:lowtab[hay[i + j]] != needle_low[j]) { ok = 0; break; }
                 j = j + 1;
             }
             if (ok == 1) { return((i64)i); }
@@ -89,12 +77,31 @@ fn memmem_simple(u8* hay, u64 hlen, u8* needle, u64 nlen, u64 icase) -> i64 {
     return(-1);
 }
 
+fn lower_dup(u8* src, u64 len) -> u64 {
+    u8* nb = malloc(len + 1);
+    u64 j = 0;
+    if (nb == null) { return(0); }
+    grep_low_init();
+    while (j < len) {
+        nb[j] = grepct:lowtab[src[j]];
+        j = j + 1;
+    }
+    nb[len] = 0;
+    return((u64)nb);
+}
+
 fn grep_re_match(u8* line, u64 len) -> i64 {
     u8* buf = line;
     if (grepct:icase_g == 1) {
         u64 i = 0;
-        buf = malloc(len + 1);
-        if (buf == null) { return(-1); }
+        if (grepct:lowb_p == 0 || grepct:lowb_cap < len + 1) {
+            u8* nb = malloc(len + 1);
+            if (nb == null) { return(-1); }
+            if (grepct:lowb_p != 0) { mfree((u8*)grepct:lowb_p); }
+            grepct:lowb_p = (u64)nb;
+            grepct:lowb_cap = len + 1;
+        }
+        buf = (u8*)grepct:lowb_p;
         grep_low_init();
         while (i < len) {
             buf[i] = grepct:lowtab[line[i]];
@@ -103,10 +110,8 @@ fn grep_re_match(u8* line, u64 len) -> i64 {
         buf[len] = 0;
     }
     if (re_is_match(grepct:re_handle, buf, len) == 1) {
-        if (grepct:icase_g == 1) { mfree(buf); }
         return(0);
     }
-    if (grepct:icase_g == 1) { mfree(buf); }
     return(-1);
 }
 
@@ -194,18 +199,295 @@ fn memmem_fast(u8* bp, u64 ls, u64 le, u8* pat, u64 plen) -> i64 {
     return(-1);
 }
 
+fn extract_best_literal(u8* pat, u64 plen, u64 ere) {
+    u8* cur = malloc(plen + 1);
+    u8* best = malloc(plen + 1);
+    u8* runbuf = malloc(plen + 1);
+    u64* run_off = malloc((plen + 1) * 8);
+    u64* run_poff = malloc((plen + 1) * 8);
+    u64* run_len = malloc((plen + 1) * 8);
+    u64* run_br = malloc((plen + 1) * 8);
+    u64 curlen = 0;
+    u64 runbuf_len = 0;
+    u64 nruns = 0;
+    u64 branch = 0;
+    u64 depth = 0;
+    u64 run_depth = 0;
+    u64 run_poff_cur = 0;
+    u64 best_idx = 0;
+    u64 i = 0;
+    u8 c = 0;
+    u64 done = 0;
+    u64 bestlen = 0;
+    u64 r = 0;
+    u64 r2 = 0;
+    u64 b = 0;
+    u64 ok = 0;
+    u64 found = 0;
+    grepct:lit_p = 0;
+    grepct:lit_l = 0;
+    if (cur == null || best == null || runbuf == null || run_off == null || run_len == null || run_br == null) { return; }
+    while (i < plen && done == 0) {
+        c = pat[i];
+        if (c == 92) {
+            u8 nc = 0;
+            if (i + 1 >= plen) { break; }
+            nc = pat[i + 1];
+            if ((nc >= 65 && nc <= 90) || (nc >= 97 && nc <= 122) || (nc >= 48 && nc <= 57)) {
+                if (curlen > 0 && run_depth == 0) { memcpy(runbuf + runbuf_len, cur, curlen); run_off[nruns] = runbuf_len; run_len[nruns] = curlen; run_br[nruns] = branch; run_poff[nruns] = run_poff_cur; nruns = nruns + 1; runbuf_len = runbuf_len + curlen; }
+                curlen = 0;
+                i = i + 2;
+                continue;
+            }
+            if (ere == 0 && (nc == 43 || nc == 63)) {
+                if (curlen > 0) { curlen = curlen - 1; }
+                if (curlen > 0 && run_depth == 0) { memcpy(runbuf + runbuf_len, cur, curlen); run_off[nruns] = runbuf_len; run_len[nruns] = curlen; run_br[nruns] = branch; run_poff[nruns] = run_poff_cur; nruns = nruns + 1; runbuf_len = runbuf_len + curlen; }
+                curlen = 0;
+                i = i + 2;
+                continue;
+            }
+            if (ere == 0 && nc == 124) {
+                if (curlen > 0 && run_depth == 0) { memcpy(runbuf + runbuf_len, cur, curlen); run_off[nruns] = runbuf_len; run_len[nruns] = curlen; run_br[nruns] = branch; run_poff[nruns] = run_poff_cur; nruns = nruns + 1; runbuf_len = runbuf_len + curlen; }
+                curlen = 0;
+                if (depth == 0) { branch = branch + 1; }
+                i = i + 2;
+                continue;
+            }
+            if (ere == 0 && nc == 40) {
+                if (curlen > 0 && run_depth == 0) { memcpy(runbuf + runbuf_len, cur, curlen); run_off[nruns] = runbuf_len; run_len[nruns] = curlen; run_br[nruns] = branch; run_poff[nruns] = run_poff_cur; nruns = nruns + 1; runbuf_len = runbuf_len + curlen; }
+                curlen = 0;
+                depth = depth + 1;
+                i = i + 2;
+                continue;
+            }
+            if (ere == 0 && nc == 41) {
+                curlen = 0;
+                if (depth > 0) { depth = depth - 1; }
+                i = i + 2;
+                continue;
+            }
+            if (ere == 0 && nc == 125) {
+                if (curlen > 0 && run_depth == 0) { memcpy(runbuf + runbuf_len, cur, curlen); run_off[nruns] = runbuf_len; run_len[nruns] = curlen; run_br[nruns] = branch; run_poff[nruns] = run_poff_cur; nruns = nruns + 1; runbuf_len = runbuf_len + curlen; }
+                curlen = 0;
+                i = i + 2;
+                continue;
+            }
+            if (ere == 0 && nc == 123) {
+                u64 j = i + 2;
+                if (curlen > 0) { curlen = curlen - 1; }
+                if (curlen > 0 && run_depth == 0) { memcpy(runbuf + runbuf_len, cur, curlen); run_off[nruns] = runbuf_len; run_len[nruns] = curlen; run_br[nruns] = branch; run_poff[nruns] = run_poff_cur; nruns = nruns + 1; runbuf_len = runbuf_len + curlen; }
+                curlen = 0;
+                while (j < plen && pat[j] != 125) { j = j + 1; }
+                if (j >= plen) { done = 1; break; }
+                i = j + 1;
+                continue;
+            }
+            if (curlen == 0) { run_depth = depth; run_poff_cur = i; }
+            cur[curlen] = nc;
+            curlen = curlen + 1;
+            i = i + 2;
+            continue;
+        }
+        if (c == 91) {
+            u64 j = i + 1;
+            if (curlen > 0 && run_depth == 0) { memcpy(runbuf + runbuf_len, cur, curlen); run_off[nruns] = runbuf_len; run_len[nruns] = curlen; run_br[nruns] = branch; run_poff[nruns] = run_poff_cur; nruns = nruns + 1; runbuf_len = runbuf_len + curlen; }
+            curlen = 0;
+            if (j < plen && pat[j] == 94) { j = j + 1; }
+            if (j < plen && pat[j] == 93) { j = j + 1; }
+            while (j < plen && pat[j] != 93) {
+                if (pat[j] == 92 && j + 1 < plen) { j = j + 1; }
+                j = j + 1;
+            }
+            i = j + 1;
+            continue;
+        }
+        if (c == 46 || c == 94 || c == 36) {
+            if (curlen > 0 && run_depth == 0) { memcpy(runbuf + runbuf_len, cur, curlen); run_off[nruns] = runbuf_len; run_len[nruns] = curlen; run_br[nruns] = branch; run_poff[nruns] = run_poff_cur; nruns = nruns + 1; runbuf_len = runbuf_len + curlen; }
+            curlen = 0;
+            i = i + 1;
+            continue;
+        }
+        if (c == 42) {
+            if (curlen > 0) { curlen = curlen - 1; }
+            if (curlen > 0 && run_depth == 0) { memcpy(runbuf + runbuf_len, cur, curlen); run_off[nruns] = runbuf_len; run_len[nruns] = curlen; run_br[nruns] = branch; run_poff[nruns] = run_poff_cur; nruns = nruns + 1; runbuf_len = runbuf_len + curlen; }
+            curlen = 0;
+            i = i + 1;
+            continue;
+        }
+        if (ere == 1 && (c == 43 || c == 63)) {
+            if (curlen > 0) { curlen = curlen - 1; }
+            if (curlen > 0 && run_depth == 0) { memcpy(runbuf + runbuf_len, cur, curlen); run_off[nruns] = runbuf_len; run_len[nruns] = curlen; run_br[nruns] = branch; run_poff[nruns] = run_poff_cur; nruns = nruns + 1; runbuf_len = runbuf_len + curlen; }
+            curlen = 0;
+            i = i + 1;
+            continue;
+        }
+        if (ere == 1 && c == 124) {
+            if (curlen > 0 && run_depth == 0) { memcpy(runbuf + runbuf_len, cur, curlen); run_off[nruns] = runbuf_len; run_len[nruns] = curlen; run_br[nruns] = branch; run_poff[nruns] = run_poff_cur; nruns = nruns + 1; runbuf_len = runbuf_len + curlen; }
+            curlen = 0;
+            if (depth == 0) { branch = branch + 1; }
+            i = i + 1;
+            continue;
+        }
+        if (ere == 1 && c == 40) {
+            if (curlen > 0 && run_depth == 0) { memcpy(runbuf + runbuf_len, cur, curlen); run_off[nruns] = runbuf_len; run_len[nruns] = curlen; run_br[nruns] = branch; run_poff[nruns] = run_poff_cur; nruns = nruns + 1; runbuf_len = runbuf_len + curlen; }
+            curlen = 0;
+            depth = depth + 1;
+            i = i + 1;
+            continue;
+        }
+        if (ere == 1 && c == 41) {
+            curlen = 0;
+            if (depth > 0) { depth = depth - 1; }
+            i = i + 1;
+            continue;
+        }
+        if (ere == 1 && c == 123) {
+            u64 j = i + 1;
+            if (curlen > 0) { curlen = curlen - 1; }
+            if (curlen > 0 && run_depth == 0) { memcpy(runbuf + runbuf_len, cur, curlen); run_off[nruns] = runbuf_len; run_len[nruns] = curlen; run_br[nruns] = branch; run_poff[nruns] = run_poff_cur; nruns = nruns + 1; runbuf_len = runbuf_len + curlen; }
+            curlen = 0;
+            while (j < plen && pat[j] != 125) { j = j + 1; }
+            if (j >= plen) { done = 1; break; }
+            i = j + 1;
+            continue;
+        }
+        if (curlen == 0) { run_depth = depth; run_poff_cur = i; }
+        cur[curlen] = c;
+        curlen = curlen + 1;
+        i = i + 1;
+    }
+    if (curlen > 0 && run_depth == 0) {
+        memcpy(runbuf + runbuf_len, cur, curlen);
+        run_off[nruns] = runbuf_len;
+        run_len[nruns] = curlen;
+        run_br[nruns] = branch;
+        run_poff[nruns] = run_poff_cur;
+        nruns = nruns + 1;
+        runbuf_len = runbuf_len + curlen;
+    }
+    r = 0;
+    while (r < nruns) {
+        if (branch == 0 || run_br[r] == 0) {
+            ok = 1;
+            b = 1;
+            while (b <= branch) {
+                found = 0;
+                r2 = 0;
+                while (r2 < nruns) {
+                    if (run_br[r2] == b && run_len[r2] == run_len[r] && memcmp(runbuf + run_off[r2], runbuf + run_off[r], run_len[r]) == 0) {
+                        found = 1;
+                        break;
+                    }
+                    r2 = r2 + 1;
+                }
+                if (found == 0) { ok = 0; break; }
+                b = b + 1;
+            }
+            if (ok == 1 && run_br[r] == 0 && run_len[r] > bestlen) {
+                memcpy(best, runbuf + run_off[r], run_len[r]);
+                bestlen = run_len[r];
+                best_idx = r;
+            }
+            if (branch == 0 && run_len[r] > bestlen) {
+                memcpy(best, runbuf + run_off[r], run_len[r]);
+                bestlen = run_len[r];
+                best_idx = r;
+            }
+        }
+        r = r + 1;
+    }
+    if (branch == 0 && bestlen > 0 && best_idx == 0) {
+        u64 poff_ok = 0;
+        u64 all_ascii = 1;
+        u64 bi = 0;
+        if (run_poff[0] == 0) { poff_ok = 1; }
+        if (plen > 0 && pat[0] == 94 && run_poff[0] == 1) { poff_ok = 1; }
+        while (bi < bestlen) {
+            if (best[bi] >= 128) { all_ascii = 0; break; }
+            bi = bi + 1;
+        }
+        if (poff_ok == 1 && all_ascii == 1) {
+            grepct:lit_start_ok = 1;
+        }
+    }
+    mfree(cur);
+    mfree(run_poff);
+    mfree(runbuf);
+    mfree(run_off);
+    mfree(run_len);
+    mfree(run_br);
+    grepct:lit_p = (u64)best;
+    grepct:lit_l = bestlen;
+}
+
+fn grep_re_match_at(u8* line, u64 len, u64 startpos) -> i64 {
+    u8* buf = line;
+    if (grepct:icase_g == 1) {
+        u64 i = 0;
+        if (grepct:lowb_p == 0 || grepct:lowb_cap < len + 1) {
+            u8* nb = malloc(len + 1);
+            if (nb == null) { return(-1); }
+            if (grepct:lowb_p != 0) { mfree((u8*)grepct:lowb_p); }
+            grepct:lowb_p = (u64)nb;
+            grepct:lowb_cap = len + 1;
+        }
+        buf = (u8*)grepct:lowb_p;
+        grep_low_init();
+        while (i < len) {
+            buf[i] = grepct:lowtab[line[i]];
+            i = i + 1;
+        }
+        buf[len] = 0;
+    }
+    if (re_match_at_bytepos(grepct:re_handle, buf, len, startpos) == 1) {
+        return(0);
+    }
+    return(-1);
+}
+
 fn grep_process_line(u8* bp, u64 ls, u64 le, u8* label, u8* pat, u64 plen, u64 icase, u64 invert, u64 show_num, u64 show_name, u64 only_name, u64 quiet, u64 count_only, u64 suppress) -> u64 {
-    i64 pos = 0;
+    i64 pos = -1;
     u64 hit = 0;
     grepct:lineno_g = grepct:lineno_g + 1;
     if (grepct:mode_fixed == 1) {
         if (icase == 1) {
-            pos = memmem_simple(bp + ls, le - ls, pat, plen, 1);
+            pos = memmem_icase(bp + ls, le - ls, (u8*)grepct:patlow_p, plen);
         } else {
             pos = memmem_fast(bp, ls, le, pat, plen);
         }
     } else {
-        pos = grep_re_match(bp + ls, le - ls);
+        u64 skip_re = 0;
+        if (grepct:lit_start_ok == 1 && grepct:lit_l >= 1) {
+            u64 search_from = ls;
+            u64 occ_done = 0;
+            while (occ_done == 0) {
+                i64 occ = -1;
+                if (icase == 1) {
+                    i64 rel = memmem_icase(bp + search_from, le - search_from, (u8*)grepct:litlow_p, grepct:lit_l);
+                    if (rel >= 0) { occ = (i64)(search_from + (u64)rel); }
+                } else {
+                    occ = memmem_fast(bp, search_from, le, (u8*)grepct:lit_p, grepct:lit_l);
+                }
+                if (occ < 0) { break; }
+                if (grep_re_match_at(bp + ls, le - ls, (u64)occ - ls) == 0) {
+                    pos = 0;
+                    occ_done = 1;
+                    break;
+                }
+                search_from = (u64)occ + 1;
+                if (search_from > le) { break; }
+            }
+            if (occ_done == 0) { skip_re = 1; }
+        } else if (grepct:lit_l >= 1) {
+            if (icase == 1) {
+                if (memmem_icase(bp + ls, le - ls, (u8*)grepct:litlow_p, grepct:lit_l) < 0) { skip_re = 1; }
+            } else {
+                if (memmem_fast(bp, ls, le, (u8*)grepct:lit_p, grepct:lit_l) < 0) { skip_re = 1; }
+            }
+        }
+        if (skip_re == 0 && pos < 0) {
+            pos = grep_re_match(bp + ls, le - ls);
+        }
     }
     if (pos >= 0) { hit = 1; }
     if (invert == 1) { if (hit == 0) { hit = 1; } else { hit = 0; } }
@@ -490,6 +772,9 @@ fn main(u64 argc, u64 argv, u64 envp) -> u64 {
         }
         if (lit == 1) { fixed = 1; }
     }
+    if (icase == 1 && fixed == 1) {
+        grepct:patlow_p = lower_dup(pat, plen);
+    }
     grepct:mode_fixed = fixed;
     grepct:mode_ere = ere;
     grepct:icase_g = icase;
@@ -510,6 +795,12 @@ fn main(u64 argc, u64 argv, u64 envp) -> u64 {
             cplen = plen;
         }
         grepct:re_handle = re_new(cpat, cplen, ere, errb*adr, 256);
+        if (grepct:re_handle != 0) {
+            extract_best_literal(pat, plen, ere);
+            if (icase == 1 && grepct:lit_l >= 1) {
+                grepct:litlow_p = lower_dup((u8*)grepct:lit_p, grepct:lit_l);
+            }
+        }
         if (grepct:re_handle == 0) {
             eprint("grep: ");
             eprint(errb*adr);
