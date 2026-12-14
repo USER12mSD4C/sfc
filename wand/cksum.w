@@ -9,6 +9,7 @@ sc.true
 
 sect.ewil_ck
     u32 table[256];
+    u32 tab2[1792];
     u64 table_ready = 0;
     u32 crc = 0;
     u64 total = 0;
@@ -17,6 +18,10 @@ EOS
 fn crc_table_init() {
     u64 n = 0;
     u64 k = 0;
+    u64 kk = 1;
+    u64 base = 0;
+    u64 m = 0;
+    u32 pv = 0;
     if (ewil_ck:table_ready == 1) { return; }
     ewil_ck:table_ready = 1;
     while (n < 256) {
@@ -33,11 +38,34 @@ fn crc_table_init() {
         ewil_ck:table[n] = c;
         n = n + 1;
     }
+    while (kk < 8) {
+            base = (kk - 1) * 256;
+            m = 0;
+            while (m < 256) {
+                if (kk == 1) { pv = ewil_ck:table[m]; }
+                else { pv = ewil_ck:tab2[base - 256 + m]; }
+                ewil_ck:tab2[base + m] = (pv << 8) ^ ewil_ck:table[(pv >> 24) & 255];
+                m = m + 1;
+            }
+            kk = kk + 1;
+    }
 }
 
 fn crc_update(u8* data, u64 len) {
     u32 crc = ewil_ck:crc;
     u64 i = 0;
+    while (i + 8 <= len) {
+        u32 w = crc ^ (((u32)data[i] << 24) | ((u32)data[i + 1] << 16) | ((u32)data[i + 2] << 8) | (u32)data[i + 3]);
+        crc = ewil_ck:tab2[1536 + ((w >> 24) & 255)]
+            ^ ewil_ck:tab2[1280 + ((w >> 16) & 255)]
+            ^ ewil_ck:tab2[1024 + ((w >> 8) & 255)]
+            ^ ewil_ck:tab2[768 + (w & 255)]
+            ^ ewil_ck:tab2[512 + (u32)data[i + 4]]
+            ^ ewil_ck:tab2[256 + (u32)data[i + 5]]
+            ^ ewil_ck:tab2[(u32)data[i + 6]]
+            ^ ewil_ck:table[(u32)data[i + 7]];
+        i = i + 8;
+    }
     while (i < len) {
         crc = (crc << 8) ^ ewil_ck:table[((crc >> 24) ^ (u32)data[i]) & 255];
         i = i + 1;
@@ -47,7 +75,7 @@ fn crc_update(u8* data, u64 len) {
 }
 
 fn cksum_fd(u64 fd, u8* name, u64 show_name) -> u64 {
-    u8 buf[32768];
+    u8 buf[262144];
     i64 n = 0;
     u64 v = 0;
     u32 crc = 0;
@@ -55,7 +83,7 @@ fn cksum_fd(u64 fd, u8* name, u64 show_name) -> u64 {
     ewil_ck:crc = 0;
     ewil_ck:total = 0;
     while (1) {
-        n = sys_read(fd, buf*adr, 32768);
+        n = sys_read(fd, buf*adr, 262144);
         if (n < 0) {
             eprint("cksum: ");
             eprint(name);
