@@ -278,6 +278,12 @@ fn dec_fd(u64 fd, u64 ignore) -> u64 {
     u64 v = 0;
     i64 n = 0;
     u64 k = 0;
+    u64 qoff = 0;
+    u64 allok = 0;
+    u64 v0 = 0;
+    u64 v1 = 0;
+    u64 v2 = 0;
+    u64 v3 = 0;
     dec_tab_init();
     while (1) {
         n = sys_read(fd, buf*adr, 65536);
@@ -289,6 +295,32 @@ fn dec_fd(u64 fd, u64 ignore) -> u64 {
         if (n == 0) { break; }
         k = 0;
         while (k < (u64)n) {
+            if (qn == 0 && expect2 == 0 && k + 16 <= (u64)n) {
+                qoff = 0;
+                allok = 1;
+                while (qoff < 16) {
+                    v0 = (u64)b64dec:tab[buf[k + qoff]];
+                    v1 = (u64)b64dec:tab[buf[k + qoff + 1]];
+                    v2 = (u64)b64dec:tab[buf[k + qoff + 2]];
+                    v3 = (u64)b64dec:tab[buf[k + qoff + 3]];
+                    if (v0 == 255 || v1 == 255 || v2 == 255 || v3 == 255) {
+                        allok = 0;
+                        break;
+                    }
+                    ob[on] = (u8)((v0 << 2) | (v1 >> 4));
+                    ob[on + 1] = (u8)((v1 << 4) | (v2 >> 2));
+                    ob[on + 2] = (u8)((v2 << 6) | v3);
+                    on = on + 3;
+                    qoff = qoff + 4;
+                    if (on >= 262140) {
+                        write_all_out(ob*adr, on);
+                        on = 0;
+                    }
+                }
+                k = k + qoff;
+                if (allok == 1) { continue; }
+                if (k >= (u64)n) { break; }
+            }
             u8 c = buf[k];
             k = k + 1;
             if (c == 10) { continue; }
