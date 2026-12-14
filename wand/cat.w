@@ -7,9 +7,11 @@ sc.true
 #import <fileio>
 
 fn cat_fd(u64 fd, u8* name) -> u64 {
-    u8 buf[32768];
+    u8 buf[262144];
+    u64 off = 0;
+    u64 total = 0;
     while (1) {
-        i64 n = sys_read(fd, buf*adr, 32768);
+        i64 n = sys_read(fd, buf*adr, 262144);
         if (n == 0) {
             return(0);
         }
@@ -25,7 +27,22 @@ fn cat_fd(u64 fd, u8* name) -> u64 {
             eprint("\n");
             return(1);
         }
-        out_write(buf*adr, (u64)n);
+        total = (u64)n;
+        off = 0;
+        while (off < total) {
+            i64 wn = sys_write(1, buf*adr + off, total - off);
+            if (wn < 0) {
+                u64 werr = 0 - wn;
+                if (werr == EINTR) { continue; }
+                eprint("cat: ");
+                eprint(name);
+                eprint(": ");
+                eprint(strerror(werr));
+                eprint("\n");
+                return(1);
+            }
+            off = off + (u64)wn;
+        }
     }
     out_flush();
     return(0);
