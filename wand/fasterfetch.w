@@ -918,7 +918,7 @@ fn ff_readdir(DirIter* d) -> u8* {
 fn ff_closedir(DirIter* d) {
     if (d != null) {
         sys_close(d->fd);
-        mfree(d);
+        mfree_map(d);
     }
 }
 
@@ -978,7 +978,7 @@ fn count_plist_key(u8* path, u8* key) -> u64 {
     if (n > 0) {
         c = count_marker(buf, n, key);
     }
-    mfree(buf);
+    mfree_map(buf);
     return(c);
 }
 
@@ -2603,15 +2603,15 @@ fn try_image(u64 argc, u64 argv, u64 envp, Lines* info) -> u64 {
     }
     n = read_path(path*adr, data, 16777216);
     if (n == 0) {
-        mfree(data);
+        mfree_map(data);
         return(0);
     }
     if (image_dims(data, n, w*adr, h*adr, kind*adr) == 0) {
-        mfree(data);
+        mfree_map(data);
         return(0);
     }
     if (kind != 1 && supports_raster(envp) == 0) {
-        mfree(data);
+        mfree_map(data);
         return(0);
     }
     if (kind == 1 || kind == 2 || kind == 3) {
@@ -2621,7 +2621,7 @@ fn try_image(u64 argc, u64 argv, u64 envp, Lines* info) -> u64 {
     }
     fit_image(w, h, geom*adr, info_max_width(info), info->count, opts*adr, cols*adr, rows*adr);
     write_kitty(data, n, cols, rows, fmt);
-    mfree(data);
+    mfree_map(data);
     i = 0;
     while (i < info->count) {
         out_str("\033[");
