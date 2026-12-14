@@ -29,6 +29,11 @@ sect.grepct
     u64 lit_l = 0;
     u64 litlow_p = 0;
     u64 lit_start_ok = 0;
+    u64 lit_mode = 0;
+    u64 lit_br_base = 0;
+    u64 lit_br_offs = 0;
+    u64 lit_br_n = 0;
+    u64 lit_br_low_base = 0;
     u64 patlow_p = 0;
     u64 lowb_p = 0;
     u64 lowb_cap = 0;
@@ -199,7 +204,7 @@ fn memmem_fast(u8* bp, u64 ls, u64 le, u8* pat, u64 plen) -> i64 {
     return(-1);
 }
 
-fn extract_best_literal(u8* pat, u64 plen, u64 ere) {
+fn extract_best_literal(u8* pat, u64 plen, u64 ere, u64 icase) {
     u8* cur = malloc(plen + 1);
     u8* best = malloc(plen + 1);
     u8* runbuf = malloc(plen + 1);
@@ -214,6 +219,16 @@ fn extract_best_literal(u8* pat, u64 plen, u64 ere) {
     u64 depth = 0;
     u64 run_depth = 0;
     u64 run_poff_cur = 0;
+    u64* br_start = malloc((plen + 1) * 8);
+    u64 poff_ok2 = 0;
+    u64 all_ascii2 = 0;
+    u64 bi2 = 0;
+    u64 bs2 = 0;
+    u64 ok_all = 0;
+    u64 bb2 = 0;
+    u64 fr2 = 0;
+    u64 rr2 = 0;
+    u64* offs2 = null;
     u64 best_idx = 0;
     u64 i = 0;
     u8 c = 0;
@@ -226,7 +241,8 @@ fn extract_best_literal(u8* pat, u64 plen, u64 ere) {
     u64 found = 0;
     grepct:lit_p = 0;
     grepct:lit_l = 0;
-    if (cur == null || best == null || runbuf == null || run_off == null || run_len == null || run_br == null) { return; }
+    if (cur == null || best == null || runbuf == null || run_off == null || run_len == null || run_br == null || br_start == null) { return; }
+    br_start[0] = 0;
     while (i < plen && done == 0) {
         c = pat[i];
         if (c == 92) {
@@ -249,7 +265,7 @@ fn extract_best_literal(u8* pat, u64 plen, u64 ere) {
             if (ere == 0 && nc == 124) {
                 if (curlen > 0 && run_depth == 0) { memcpy(runbuf + runbuf_len, cur, curlen); run_off[nruns] = runbuf_len; run_len[nruns] = curlen; run_br[nruns] = branch; run_poff[nruns] = run_poff_cur; nruns = nruns + 1; runbuf_len = runbuf_len + curlen; }
                 curlen = 0;
-                if (depth == 0) { branch = branch + 1; }
+                if (depth == 0) { branch = branch + 1; br_start[branch] = i + 2; }
                 i = i + 2;
                 continue;
             }
@@ -324,7 +340,7 @@ fn extract_best_literal(u8* pat, u64 plen, u64 ere) {
         if (ere == 1 && c == 124) {
             if (curlen > 0 && run_depth == 0) { memcpy(runbuf + runbuf_len, cur, curlen); run_off[nruns] = runbuf_len; run_len[nruns] = curlen; run_br[nruns] = branch; run_poff[nruns] = run_poff_cur; nruns = nruns + 1; runbuf_len = runbuf_len + curlen; }
             curlen = 0;
-            if (depth == 0) { branch = branch + 1; }
+            if (depth == 0) { branch = branch + 1; br_start[branch] = i + 1; }
             i = i + 1;
             continue;
         }
@@ -408,8 +424,64 @@ fn extract_best_literal(u8* pat, u64 plen, u64 ere) {
         }
         if (poff_ok == 1 && all_ascii == 1) {
             grepct:lit_start_ok = 1;
+            grepct:lit_mode = 1;
         }
     }
+    if (branch >= 1 && grepct:lit_mode == 0) {
+        ok_all = 1;
+        offs2 = malloc((branch + 1) * 16);
+        if (offs2 == null) { ok_all = 0; }
+        bb2 = 0;
+        while (bb2 <= branch && ok_all == 1) {
+            fr2 = 18446744073709551615;
+            rr2 = 0;
+            while (rr2 < nruns) {
+                if (run_br[rr2] == bb2) { fr2 = rr2; break; }
+                rr2 = rr2 + 1;
+            }
+            if (fr2 == 18446744073709551615) { ok_all = 0; break; }
+            poff_ok2 = 0;
+            all_ascii2 = 1;
+            bs2 = br_start[bb2];
+            if (run_poff[fr2] == bs2) { poff_ok2 = 1; }
+            if (bs2 < plen && pat[bs2] == 94 && run_poff[fr2] == bs2 + 1) { poff_ok2 = 1; }
+            bi2 = 0;
+            while (bi2 < run_len[fr2]) {
+                if (runbuf[run_off[fr2] + bi2] >= 128) { all_ascii2 = 0; break; }
+                bi2 = bi2 + 1;
+            }
+            if (poff_ok2 == 0 || all_ascii2 == 0) { ok_all = 0; break; }
+            offs2[bb2 * 2] = run_off[fr2];
+            offs2[bb2 * 2 + 1] = run_len[fr2];
+            bb2 = bb2 + 1;
+        }
+        if (ok_all == 1) {
+            grepct:lit_mode = 2;
+            grepct:lit_br_base = (u64)runbuf;
+            grepct:lit_br_offs = (u64)offs2;
+            grepct:lit_br_n = branch + 1;
+            if (icase == 1) {
+                u8* lowb = malloc(runbuf_len + 1);
+                if (lowb != null) {
+                    u64 li = 0;
+                    grep_low_init();
+                    while (li < runbuf_len) {
+                        lowb[li] = grepct:lowtab[runbuf[li]];
+                        li = li + 1;
+                    }
+                    lowb[runbuf_len] = 0;
+                    grepct:lit_br_low_base = (u64)lowb;
+                }
+            }
+            mfree(cur);
+            mfree(br_start);
+            grepct:lit_p = (u64)best;
+            grepct:lit_l = bestlen;
+            return;
+        }
+        if (offs2 != null) { mfree(offs2); }
+    }
+    mfree(br_start);
     mfree(cur);
     mfree(run_poff);
     mfree(runbuf);
@@ -448,6 +520,12 @@ fn grep_re_match_at(u8* line, u64 len, u64 startpos) -> i64 {
 fn grep_process_line(u8* bp, u64 ls, u64 le, u8* label, u8* pat, u64 plen, u64 icase, u64 invert, u64 show_num, u64 show_name, u64 only_name, u64 quiet, u64 count_only, u64 suppress) -> u64 {
     i64 pos = -1;
     u64 hit = 0;
+    u64 bb2 = 0;
+    u64 got_hit2 = 0;
+    u64 search_from2 = 0;
+    u64 blitp = 0;
+    u64 blitl2 = 0;
+    u8* blit = null;
     grepct:lineno_g = grepct:lineno_g + 1;
     if (grepct:mode_fixed == 1) {
         if (icase == 1) {
@@ -457,7 +535,39 @@ fn grep_process_line(u8* bp, u64 ls, u64 le, u8* label, u8* pat, u64 plen, u64 i
         }
     } else {
         u64 skip_re = 0;
-        if (grepct:lit_start_ok == 1 && grepct:lit_l >= 1) {
+        if (grepct:lit_mode == 2) {
+            bb2 = 0;
+            got_hit2 = 0;
+            while (bb2 < grepct:lit_br_n && got_hit2 == 0) {
+                blitp = load_u64_at((u8*)grepct:lit_br_offs, bb2 * 2);
+                blitl2 = load_u64_at((u8*)grepct:lit_br_offs, bb2 * 2 + 1);
+                if (icase == 1) {
+                    blit = (u8*)grepct:lit_br_low_base + blitp;
+                } else {
+                    blit = (u8*)grepct:lit_br_base + blitp;
+                }
+                search_from2 = ls;
+                while (got_hit2 == 0) {
+                    i64 occ = -1;
+                    if (icase == 1) {
+                        i64 rel = memmem_icase(bp + search_from2, le - search_from2, blit, blitl2);
+                        if (rel >= 0) { occ = (i64)(search_from2 + (u64)rel); }
+                    } else {
+                        occ = memmem_fast(bp, search_from2, le, blit, blitl2);
+                    }
+                    if (occ < 0) { break; }
+                    if (grep_re_match_at(bp + ls, le - ls, (u64)occ - ls) == 0) {
+                        pos = 0;
+                        got_hit2 = 1;
+                        break;
+                    }
+                    search_from2 = (u64)occ + 1;
+                    if (search_from2 > le) { break; }
+                }
+                bb2 = bb2 + 1;
+            }
+            if (got_hit2 == 0) { skip_re = 1; }
+        } else if (grepct:lit_start_ok == 1 && grepct:lit_l >= 1) {
             u64 search_from = ls;
             u64 occ_done = 0;
             while (occ_done == 0) {
@@ -796,7 +906,7 @@ fn main(u64 argc, u64 argv, u64 envp) -> u64 {
         }
         grepct:re_handle = re_new(cpat, cplen, ere, errb*adr, 256);
         if (grepct:re_handle != 0) {
-            extract_best_literal(pat, plen, ere);
+            extract_best_literal(pat, plen, ere, icase);
             if (icase == 1 && grepct:lit_l >= 1) {
                 grepct:litlow_p = lower_dup((u8*)grepct:lit_p, grepct:lit_l);
             }
