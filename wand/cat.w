@@ -10,7 +10,30 @@ fn cat_fd(u64 fd, u8* name) -> u64 {
     u8 buf[262144];
     u64 off = 0;
     u64 total = 0;
+    u64 use_sendfile = 1;
+    u64 sf_any = 0;
+    u64 serr = 0;
     while (1) {
+        if (use_sendfile == 1) {
+            i64 sn = sys_sendfile(1, fd, 0, 4194304);
+            if (sn >= 0) {
+                if (sn == 0) { return(0); }
+                sf_any = 1;
+                continue;
+            }
+            serr = 0 - sn;
+            if (serr == EINTR) { continue; }
+            if (sf_any == 0 && (serr == EINVAL || serr == ESPIPE || serr == ENOSYS || serr == EPERM)) {
+                use_sendfile = 0;
+            } else {
+                eprint("cat: ");
+                eprint(name);
+                eprint(": ");
+                eprint(strerror(serr));
+                eprint("\n");
+                return(1);
+            }
+        }
         i64 n = sys_read(fd, buf*adr, 262144);
         if (n == 0) {
             return(0);
