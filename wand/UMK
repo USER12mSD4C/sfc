@@ -6,7 +6,11 @@ build:
     mkdir -p $(OUT)
     $(CC) $(CFLAGS) -o $(OUT)/arch arch.w
     $(CC) $(CFLAGS) -o $(OUT)/awk awk.w
+    $(CC) $(CFLAGS) -o $(OUT)/b2sum b2sum.w
+    $(CC) $(CFLAGS) -o $(OUT)/base32 base32.w
+    $(CC) $(CFLAGS) -o $(OUT)/base64 base64.w
     $(CC) $(CFLAGS) -o $(OUT)/basename basename.w
+    $(CC) $(CFLAGS) -o $(OUT)/basenc basenc.w
     $(CC) $(CFLAGS) -o $(OUT)/cat cat.w
     $(CC) $(CFLAGS) -o $(OUT)/chmod chmod.w
     $(CC) $(CFLAGS) -o $(OUT)/chroot chroot.w
@@ -76,19 +80,41 @@ build:
     $(CC) $(CFLAGS) -o $(OUT)/killall killall.w
     $(CC) $(CFLAGS) -o $(OUT)/clip clip.w
     $(CC) $(CFLAGS) -o $(OUT)/cbench cbench.w
+    $(CC) $(CFLAGS) -o $(OUT)/chgrp chgrp.w
+    $(CC) $(CFLAGS) -o $(OUT)/chown chown.w
+    $(CC) $(CFLAGS) -o $(OUT)/csplit csplit.w
+    $(CC) $(CFLAGS) -o $(OUT)/dd dd.w
+    $(CC) $(CFLAGS) -o $(OUT)/expr expr.w
+    $(CC) $(CFLAGS) -o $(OUT)/factor factor.w
+    $(CC) $(CFLAGS) -o $(OUT)/fmt fmt.w
     $(CC) $(CFLAGS) -o $(OUT)/fsize fsize.w
     $(CC) $(CFLAGS) -o $(OUT)/port port.w
     $(CC) $(CFLAGS) -o $(OUT)/fsearch fsearch.w
+    $(CC) $(CFLAGS) -o $(OUT)/install install.w
+    $(CC) $(CFLAGS) -o $(OUT)/join join.w
+    $(CC) $(CFLAGS) -o $(OUT)/md5sum md5sum.w
+    $(CC) $(CFLAGS) -o $(OUT)/numfmt numfmt.w
+    $(CC) $(CFLAGS) -o $(OUT)/od od.w
     $(CC) $(CFLAGS) -o $(OUT)/passwd passwd.w
+    $(CC) $(CFLAGS) -o $(OUT)/pr pr.w
+    $(CC) $(CFLAGS) -o $(OUT)/ptx ptx.w
     $(CC) $(CFLAGS) -o $(OUT)/sed sed.w
+    $(CC) $(CFLAGS) -o $(OUT)/sha1sum sha1sum.w
+    $(CC) $(CFLAGS) -o $(OUT)/sha224sum sha224sum.w
+    $(CC) $(CFLAGS) -o $(OUT)/sha256sum sha256sum.w
+    $(CC) $(CFLAGS) -o $(OUT)/sha384sum sha384sum.w
+    $(CC) $(CFLAGS) -o $(OUT)/sha512sum sha512sum.w
+    $(CC) $(CFLAGS) -o $(OUT)/shuf shuf.w
     $(CC) $(CFLAGS) -o $(OUT)/sld sld.w
     $(CC) $(CFLAGS) -o $(OUT)/split split.w
     $(CC) $(CFLAGS) -o $(OUT)/stty stty.w
+    $(CC) $(CFLAGS) -o $(OUT)/sum sum.w
     $(CC) $(CFLAGS) -o $(OUT)/sync sync.w
     $(CC) $(CFLAGS) -o $(OUT)/tac tac.w
     $(CC) $(CFLAGS) -o $(OUT)/tail tail.w
     $(CC) $(CFLAGS) -o $(OUT)/tee tee.w
     $(CC) $(CFLAGS) -o $(OUT)/test test_cmd.w
+    $(CC) $(CFLAGS) -o $(OUT)/timeout timeout.w
     $(CC) $(CFLAGS) -o $(OUT)/touch touch.w
     $(CC) $(CFLAGS) -o $(OUT)/tr tr.w
     $(CC) $(CFLAGS) -o $(OUT)/true true.w
