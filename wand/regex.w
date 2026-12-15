@@ -51,6 +51,13 @@ sect.regex
     u64 class_map = 0;
     u64 class_map_h = 0;
     u64 class_map_prog = 0;
+    u64 fs_h = 0;
+    u64 fs_prog = 0;
+    u64 fs_count = 0;
+    u64 fs_kinds = 0;
+    u64 fs_args = 0;
+    u64 fs_disabled = 0;
+    u8 fstable[256];
 EOS
 
 fn re_set_error(u8* msg) {
@@ -1362,6 +1369,112 @@ fn re_pike(u64 h, u64 start_pos) -> u64 {
 }
 
 
+
+fn firstset_can(u64 h, u64 cp) -> u64 {
+    u64* kinds = (u64*)regex:fs_kinds;
+    u64* args = (u64*)regex:fs_args;
+    u64 i = 0;
+    u64 k = 0;
+    u64 x = 0;
+    while (i < regex:fs_count) {
+        k = kinds[i];
+        x = args[i];
+        if (k == 0 && cp == x) { return(1); }
+        if (k == 1 && cp != 10) { return(1); }
+        if (k == 2 && pike_class_ok(h, x, cp) == 1) { return(1); }
+        if (k == 10) { return(1); }
+        i = i + 1;
+    }
+    return(0);
+}
+
+// First-consume set of a program: consume instructions reachable
+// from pc 0 by epsilon steps (anchors 3/4/5 treated as passable,
+// which only ever makes the set larger -- conservative for
+// skipping). If kind11 is epsilon-reachable the pattern may match
+// empty, and skipping is disabled.
+fn pike_firstset_build(u64 h) {
+    u64* prog = (u64*)load_u64_at(h_addr(h), 0);
+    u64 prog_len = load_u64_at(h_addr(h), 1);
+    u64* stack = (u64*)regex:pike_stack;
+    u64* seen = (u64*)regex:pike_seen;
+    u64* kinds = null;
+    u64* args = null;
+    u64 sp = 0;
+    u64 pc = 0;
+    u64 kind = 0;
+    u64 x = 0;
+    u64 y = 0;
+    u64 b = 0;
+    u64 i = 0;
+    if (regex:fs_kinds != 0 && regex:fs_h == h && regex:fs_prog == (u64)prog) { return; }
+    if (regex:fs_kinds != 0) {
+        mfree((u8*)regex:fs_kinds);
+        regex:fs_kinds = 0;
+    }
+    if (regex:fs_args != 0) {
+        mfree((u8*)regex:fs_args);
+        regex:fs_args = 0;
+    }
+    regex:fs_h = h;
+    regex:fs_prog = (u64)prog;
+    regex:fs_count = 0;
+    regex:fs_disabled = 0;
+    kinds = (u64*)malloc((prog_len + 1) * 8);
+    args = (u64*)malloc((prog_len + 1) * 8);
+    if (kinds == null || args == null) {
+        regex:fs_disabled = 1;
+        return;
+    }
+    regex:fs_kinds = (u64)kinds;
+    regex:fs_args = (u64)args;
+    regex:pike_gen = regex:pike_gen + 1;
+    stack[sp] = 0;
+    sp = sp + 1;
+    while (sp > 0) {
+        sp = sp - 1;
+        pc = stack[sp];
+        if (pc >= prog_len) { continue; }
+        if (seen[pc] == regex:pike_gen) { continue; }
+        seen[pc] = regex:pike_gen;
+        kind = prog[pc * 4];
+        x = prog[pc * 4 + 1];
+        y = prog[pc * 4 + 2];
+        if (kind == 0 || kind == 1 || kind == 2 || kind == 10) {
+            kinds[regex:fs_count] = kind;
+            args[regex:fs_count] = x;
+            regex:fs_count = regex:fs_count + 1;
+        } else if (kind == 11) {
+            regex:fs_disabled = 1;
+        } else if (kind == 3 || kind == 4 || kind == 5 || kind == 6) {
+            stack[sp] = pc + 1;
+            sp = sp + 1;
+        } else if (kind == 7 || kind == 8) {
+            stack[sp] = y;
+            sp = sp + 1;
+            stack[sp] = x;
+            sp = sp + 1;
+        } else if (kind == 9) {
+            stack[sp] = x;
+            sp = sp + 1;
+        }
+    }
+    if (regex:fs_disabled == 1) { return; }
+    b = 0;
+    while (b < 256) {
+        regex:fstable[b] = 0;
+        i = 0;
+        while (i < regex:fs_count) {
+            if (firstset_can(h, b) == 1) {
+                regex:fstable[b] = 1;
+                break;
+            }
+            i = i + 1;
+        }
+        b = b + 1;
+    }
+}
+
 // Inject-start Pike search: one Thompson simulation over the whole
 // input, injecting a fresh start thread at every position. Used by
 // re_find_at for unanchored search (grep's general path). Match
@@ -1379,16 +1492,32 @@ fn re_pike_find(u64 h, u64 start_pos) -> u64 {
     u64 kind = 0;
     u64 x = 0;
     u64 found = 0;
+    u64 cp = 0;
+    u64 can = 0;
     u64* clist = null;
     u64* nlist = null;
     u64* tmp = null;
     if (re_pike_ensure(prog_len) == 0) { return(0); }
     pike_class_build(h);
+    pike_firstset_build(h);
     clist = (u64*)regex:pike_clist;
     nlist = (u64*)regex:pike_nlist;
     regex:pike_gen = regex:pike_gen + 1;
     clen = 0;
     while (pos <= cplen && found == 0) {
+        if (clen == 0 && pos < cplen && regex:fs_disabled == 0) {
+            cp = cps[pos];
+            can = 0;
+            if (cp < 128) {
+                can = (u64)regex:fstable[cp];
+            } else {
+                can = firstset_can(h, cp);
+            }
+            if (can == 0) {
+                pos = pos + 1;
+                continue;
+            }
+        }
         pike_add(h, prog, cps, cplen, clist, clen*adr, 0, pos);
         i = 0;
         while (i < clen) {
