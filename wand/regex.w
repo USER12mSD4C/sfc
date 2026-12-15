@@ -61,6 +61,15 @@ sect.regex
     u8 caps_scratch[1024];
     u8 caps_scratch2[1024];
     u64 dec_skip_pos = 0;
+    u64 hdr_h = 0;
+    u64 hdr_prog = 0;
+    u64 hdr_prog_len = 0;
+    u64 hdr_ngroups = 0;
+    u64 hdr_ncaps = 0;
+    u64 hdr_nclasses = 0;
+    u64 hdr_word8 = 0;
+    u64 prep_h = 0;
+    u64 prep_prog = 0;
     u64 pike_bytes = 0;
 EOS
 
@@ -1306,9 +1315,32 @@ fn pike_add(u64 h, u64* prog, u64* cps, u64 cplen, u64* list, u64* list_len, u64
 // Single-start Pike VM: boolean match of prog from start_pos over the
 // already-decoded codepoints (dec_cps/dec_len), mirroring re_run semantics
 // for match existence. Caller guarantees no kind10 in prog (header word 8).
+fn re_hdr_load(u64 h) {
+    if (regex:hdr_h == h) { return; }
+    regex:hdr_prog = load_u64_at(h_addr(h), 0);
+    regex:hdr_prog_len = load_u64_at(h_addr(h), 1);
+    regex:hdr_ngroups = load_u64_at(h_addr(h), 2);
+    regex:hdr_ncaps = load_u64_at(h_addr(h), 3);
+    regex:hdr_nclasses = load_u64_at(h_addr(h), 5);
+    regex:hdr_word8 = load_u64_at(h_addr(h), 8);
+    regex:hdr_h = h;
+    regex:prep_h = 0;
+    regex:prep_prog = 0;
+}
+
+fn pike_prepare(u64 h, u64 prog_len) -> u64 {
+    if (regex:prep_h == h && regex:prep_prog == regex:hdr_prog) { return(1); }
+    if (re_pike_ensure(prog_len) == 0) { return(0); }
+    pike_class_build(h);
+    pike_firstset_build(h);
+    regex:prep_h = h;
+    regex:prep_prog = regex:hdr_prog;
+    return(1);
+}
+
 fn pike_class_build(u64 h) {
-    u64 nclasses = load_u64_at(h_addr(h), 5);
-    u64 prog = load_u64_at(h_addr(h), 0);
+    u64 nclasses = regex:hdr_nclasses;
+    u64 prog = regex:hdr_prog;
     u64 c = 0;
     u64 b = 0;
     u8* map = null;
@@ -1343,8 +1375,11 @@ fn pike_class_ok(u64 h, u64 cid, u64 cp) -> u64 {
 }
 
 fn re_pike(u64 h, u64 start_pos) -> u64 {
-    u64* prog = (u64*)load_u64_at(h_addr(h), 0);
-    u64 prog_len = load_u64_at(h_addr(h), 1);
+    u64* prog = null;
+    u64 prog_len = 0;
+    re_hdr_load(h);
+    prog = (u64*)regex:hdr_prog;
+    prog_len = regex:hdr_prog_len;
     u64* cps = (u64*)regex:dec_cps;
     u64 cplen = regex:dec_len;
     u64 pos = start_pos;
@@ -1358,8 +1393,7 @@ fn re_pike(u64 h, u64 start_pos) -> u64 {
     u64* clist = null;
     u64* nlist = null;
     u64* tmp = null;
-    if (re_pike_ensure(prog_len) == 0) { return(0); }
-    pike_class_build(h);
+    if (pike_prepare(h, prog_len) == 0) { return(0); }
     clist = (u64*)regex:pike_clist;
     nlist = (u64*)regex:pike_nlist;
     regex:pike_gen = regex:pike_gen + 1;
@@ -1427,8 +1461,11 @@ fn firstset_can(u64 h, u64 cp) -> u64 {
 // skipping). If kind11 is epsilon-reachable the pattern may match
 // empty, and skipping is disabled.
 fn pike_firstset_build(u64 h) {
-    u64* prog = (u64*)load_u64_at(h_addr(h), 0);
-    u64 prog_len = load_u64_at(h_addr(h), 1);
+    u64* prog = null;
+    u64 prog_len = 0;
+    re_hdr_load(h);
+    prog = (u64*)regex:hdr_prog;
+    prog_len = regex:hdr_prog_len;
     u64* stack = (u64*)regex:pike_stack;
     u64* seen = (u64*)regex:pike_seen;
     u64* kinds = null;
@@ -1513,8 +1550,11 @@ fn pike_firstset_build(u64 h) {
 // re_find_at for unanchored search (grep's general path). Match
 // existence only; caps are left unset (callers here discard them).
 fn re_pike_find(u64 h, u64 start_pos) -> u64 {
-    u64* prog = (u64*)load_u64_at(h_addr(h), 0);
-    u64 prog_len = load_u64_at(h_addr(h), 1);
+    u64* prog = null;
+    u64 prog_len = 0;
+    re_hdr_load(h);
+    prog = (u64*)regex:hdr_prog;
+    prog_len = regex:hdr_prog_len;
     u64* cps = (u64*)regex:dec_cps;
     u64 cplen = regex:dec_len;
     u64 pos = start_pos;
@@ -1530,9 +1570,7 @@ fn re_pike_find(u64 h, u64 start_pos) -> u64 {
     u64* clist = null;
     u64* nlist = null;
     u64* tmp = null;
-    if (re_pike_ensure(prog_len) == 0) { return(0); }
-    pike_class_build(h);
-    pike_firstset_build(h);
+    if (pike_prepare(h, prog_len) == 0) { return(0); }
     clist = (u64*)regex:pike_clist;
     nlist = (u64*)regex:pike_nlist;
     regex:pike_gen = regex:pike_gen + 1;
@@ -1589,8 +1627,10 @@ fn re_pike_find(u64 h, u64 start_pos) -> u64 {
 fn text_is_ascii(u8* t, u64 n) -> u64 {
     u64 i = 0;
     u64 w = 0;
+    u64* wp = null;
     while (i + 8 <= n) {
-        w = load_u64_at(t + i, 0);
+        wp = (u64*)(t + i);
+        w = wp[0];
         if ((w & 0x8080808080808080) != 0) { return(0); }
         i = i + 8;
     }
@@ -1606,8 +1646,11 @@ fn text_is_ascii(u8* t, u64 n) -> u64 {
 // have verified text_is_ascii. pike_bytes makes pike_add's anchor
 // checks read bytes instead of the cps array.
 fn re_pike_find_bytes(u64 h, u8* bytes, u64 bytelen, u64 start_pos) -> u64 {
-    u64* prog = (u64*)load_u64_at(h_addr(h), 0);
-    u64 prog_len = load_u64_at(h_addr(h), 1);
+    u64* prog = null;
+    u64 prog_len = 0;
+    re_hdr_load(h);
+    prog = (u64*)regex:hdr_prog;
+    prog_len = regex:hdr_prog_len;
     u64 pos = start_pos;
     u64 clen = 0;
     u64 nlen = 0;
@@ -1621,9 +1664,7 @@ fn re_pike_find_bytes(u64 h, u8* bytes, u64 bytelen, u64 start_pos) -> u64 {
     u64* clist = null;
     u64* nlist = null;
     u64* tmp = null;
-    if (re_pike_ensure(prog_len) == 0) { return(0); }
-    pike_class_build(h);
-    pike_firstset_build(h);
+    if (pike_prepare(h, prog_len) == 0) { return(0); }
     clist = (u64*)regex:pike_clist;
     nlist = (u64*)regex:pike_nlist;
     regex:pike_gen = regex:pike_gen + 1;
@@ -1680,9 +1721,12 @@ fn re_pike_find_bytes(u64 h, u8* bytes, u64 bytelen, u64 start_pos) -> u64 {
 }
 
 fn re_run(u64 h, u64 start_pos, u64* caps_out) -> u64 {
-    u64* prog = (u64*)load_u64_at(h_addr(h), 0);
-    u64 ncaps = load_u64_at(h_addr(h), 3);
-    if (regex:pike_on == 1 && load_u64_at(h_addr(h), 8) == 1) {
+    u64* prog = null;
+    u64 ncaps = 0;
+    re_hdr_load(h);
+    prog = (u64*)regex:hdr_prog;
+    ncaps = regex:hdr_ncaps;
+    if (regex:pike_on == 1 && regex:hdr_word8 == 1) {
         return(re_pike(h, start_pos));
     }
     u64* cps = (u64*)regex:dec_cps;
@@ -2073,8 +2117,11 @@ if (stack_len < regex:vm_cap) {
 }
 
 fn re_find_at(u64 h, u8* text, u64 textlen, u64 start_param, u8* caps_bytes) -> u64 {
-    u64 ngroups = load_u64_at(h_addr(h), 2);
-    u64 ncaps = load_u64_at(h_addr(h), 3);
+    u64 ngroups = 0;
+    u64 ncaps = 0;
+    re_hdr_load(h);
+    ngroups = regex:hdr_ngroups;
+    ncaps = regex:hdr_ncaps;
     u64 cplen = 0;
     u64 startcp = 0;
     u64 pos = 0;
@@ -2085,7 +2132,7 @@ fn re_find_at(u64 h, u8* text, u64 textlen, u64 start_param, u8* caps_bytes) -> 
     u64 s1 = 0;
     u64 s2 = 0;
     u64 pike_ok = 0;
-    if (regex:pike_on == 1 && load_u64_at(h_addr(h), 8) == 1) {
+    if (regex:pike_on == 1 && regex:hdr_word8 == 1) {
         pike_ok = 1;
     }
     if (pike_ok == 1 && text_is_ascii(text, textlen) == 1) {
@@ -2163,14 +2210,16 @@ fn re_find_at(u64 h, u8* text, u64 textlen, u64 start_param, u8* caps_bytes) -> 
 }
 
 fn re_match_at_bytepos(u64 h, u8* text, u64 textlen, u64 bytepos_want) -> u64 {
-    u64 ncaps = load_u64_at(h_addr(h), 3);
+    u64 ncaps = 0;
+    re_hdr_load(h);
+    ncaps = regex:hdr_ncaps;
     u8* caps_slots = null;
     u64 slot_malloc = 0;
     u64 cplen = 0;
     u64* bytepos = null;
     u64 cp = 0;
     u64 r = 0;
-    if (regex:pike_on == 1 && load_u64_at(h_addr(h), 8) == 1 && ncaps * 8 <= 1024) {
+    if (regex:pike_on == 1 && regex:hdr_word8 == 1 && ncaps * 8 <= 1024) {
         caps_slots = regex:caps_scratch2*adr;
     } else {
         caps_slots = malloc(ncaps * 8);
@@ -2208,10 +2257,12 @@ fn re_match_at_bytepos(u64 h, u8* text, u64 textlen, u64 bytepos_want) -> u64 {
 }
 
 fn re_is_match(u64 h, u8* text, u64 textlen) -> u64 {
-    u64 ngroups = load_u64_at(h_addr(h), 2);
+    u64 ngroups = 0;
     u8* caps = null;
     u64 r = 0;
-    if (regex:pike_on == 1 && load_u64_at(h_addr(h), 8) == 1 && (ngroups + 1) * 16 <= 1024) {
+    re_hdr_load(h);
+    ngroups = regex:hdr_ngroups;
+    if (regex:pike_on == 1 && regex:hdr_word8 == 1 && (ngroups + 1) * 16 <= 1024) {
         return(re_find_at(h, text, textlen, 0, regex:caps_scratch*adr));
     }
     caps = malloc((ngroups + 1) * 16);
