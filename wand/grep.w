@@ -141,9 +141,9 @@ fn swar_find_first(u8* bp, u64 from, u64 to, u64 fbyte, u64 bc) -> i64 {
         if (mask != 0) {
             t = mask;
             bit = 0;
-            while ((t & 1) == 0) {
-                t = t >> 1;
-                bit = bit + 1;
+            while ((t & 255) == 0) {
+                t = t >> 8;
+                bit = bit + 8;
             }
             return((i64)(pos + bit / 8));
         }
@@ -697,9 +697,9 @@ fn grep_fd(u64 fd, u8* label, u8* pat, u64 plen, u64 icase, u64 invert, u64 show
             while (mask != 0) {
                 t = mask;
                 bit = 0;
-                while ((t & 1) == 0) {
-                    t = t >> 1;
-                    bit = bit + 1;
+                while ((t & 255) == 0) {
+                    t = t >> 8;
+                    bit = bit + 8;
                 }
                 nlpos = wi * 8 + bit / 8;
                 mask = mask & (mask - 1);
