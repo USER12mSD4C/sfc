@@ -125,6 +125,44 @@ fn o_fixed2(Out* o, u64 kb) {
     o_num(o, h % 100);
 }
 
+fn o_human(Out* o, u64 kb) {
+    u64 bytes = kb * 1024;
+    u64 unit = 0;
+    u64 div = 1;
+    u64 h = 0;
+    if (bytes >= 1073741824) {
+        unit = 3;
+        div = 1073741824;
+    } else if (bytes >= 1048576) {
+        unit = 2;
+        div = 1048576;
+    } else if (bytes >= 1024) {
+        unit = 1;
+        div = 1024;
+    }
+    h = (bytes * 100 + div / 2) / div;
+    if (h >= 102400 && unit < 3) {
+        unit = unit + 1;
+        div = div * 1024;
+        h = (bytes * 100 + div / 2) / div;
+    }
+    o_num(o, h / 100);
+    o_char(o, 46);
+    if ((h % 100) < 10) {
+        o_char(o, 48);
+    }
+    o_num(o, h % 100);
+    if (unit == 3) {
+        o_str(o, " GiB");
+    } else if (unit == 2) {
+        o_str(o, " MiB");
+    } else if (unit == 1) {
+        o_str(o, " KiB");
+    } else {
+        o_str(o, " B");
+    }
+}
+
 fn o_percent(Out* o, u64 used, u64 total) {
     if (total == 0) {
         o_num(o, 0);
@@ -1499,7 +1537,10 @@ fn set_memory(u8* mem, u64 cap, u8* swap, u64 scap) {
         avail = free + buffers + cached;
     }
     u64 used = 0;
-    if (total > avail) {
+    u64 memused = value_after(tmp*adr, "MemUsed:");
+    if (memused > 0) {
+        used = memused;
+    } else if (total > avail) {
         used = total - avail;
     }
     u64 sused = 0;
@@ -1510,19 +1551,19 @@ fn set_memory(u8* mem, u64 cap, u8* swap, u64 scap) {
     u8 b[128];
     Out o;
     o_init(o*adr, b*adr, 128);
-    o_fixed2(o*adr, used);
-    o_str(o*adr, " GiB / ");
-    o_fixed2(o*adr, total);
-    o_str(o*adr, " GiB (");
+    o_human(o*adr, used);
+    o_str(o*adr, " / ");
+    o_human(o*adr, total);
+    o_str(o*adr, " (");
     o_percent(o*adr, used, total);
     o_str(o*adr, "%)");
     copy_trim(b*adr, o.len, mem, cap);
 
     o.len = 0;
-    o_fixed2(o*adr, sused);
-    o_str(o*adr, " GiB / ");
-    o_fixed2(o*adr, stotal);
-    o_str(o*adr, " GiB (");
+    o_human(o*adr, sused);
+    o_str(o*adr, " / ");
+    o_human(o*adr, stotal);
+    o_str(o*adr, " (");
     o_percent(o*adr, sused, stotal);
     o_str(o*adr, "%)");
     copy_trim(b*adr, o.len, swap, scap);
