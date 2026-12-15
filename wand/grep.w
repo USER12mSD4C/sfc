@@ -926,6 +926,7 @@ fn main(u64 argc, u64 argv, u64 envp) -> u64 {
         grepct:re_handle = re_new(cpat, cplen, ere, errb*adr, 256);
         if (grepct:re_handle != 0) {
             extract_best_literal(pat, plen, ere, icase);
+            re_set_pike(1);
             if (icase == 1 && grepct:lit_l >= 1) {
                 grepct:litlow_p = lower_dup((u8*)grepct:lit_p, grepct:lit_l);
             }

@@ -41,6 +41,13 @@ sect.regex
     u64 vm_scr_cap = 0;
     u64 vm_scr2 = 0;
     u64 vm_scr2_cap = 0;
+    u64 pike_on = 0;
+    u64 pike_clist = 0;
+    u64 pike_nlist = 0;
+    u64 pike_seen = 0;
+    u64 pike_gen = 0;
+    u64 pike_cap = 0;
+    u64 pike_stack = 0;
 EOS
 
 fn re_set_error(u8* msg) {
@@ -1177,9 +1184,149 @@ fn push_frame2(u64 cur_len, u64 pc, u64 pos, u64* caps_src) -> u64 {
     return(len + 1);
 }
 
+fn re_set_pike(u64 v) {
+    regex:pike_on = v;
+}
+
+fn re_pike_ensure(u64 prog_len) -> u64 {
+    u64 need = prog_len + 64;
+    u64 i = 0;
+    u64* seen = null;
+    if (regex:pike_cap >= need) { return(1); }
+    if (regex:pike_clist != 0) { mfree((u8*)regex:pike_clist); }
+    if (regex:pike_nlist != 0) { mfree((u8*)regex:pike_nlist); }
+    if (regex:pike_seen != 0) { mfree((u8*)regex:pike_seen); }
+    if (regex:pike_stack != 0) { mfree((u8*)regex:pike_stack); }
+    regex:pike_clist = (u64)malloc(need * 8);
+    regex:pike_nlist = (u64)malloc(need * 8);
+    regex:pike_seen = (u64)malloc(need * 8);
+    regex:pike_stack = (u64)malloc((2 * need + 64) * 8);
+    regex:pike_cap = need;
+    regex:pike_gen = 0;
+    if (regex:pike_clist == 0 || regex:pike_nlist == 0 || regex:pike_seen == 0 || regex:pike_stack == 0) { return(0); }
+    seen = (u64*)regex:pike_seen;
+    i = 0;
+    while (i < need) {
+        seen[i] = 0;
+        i = i + 1;
+    }
+    return(1);
+}
+
+// Epsilon closure for Pike VM: append consume-kind (0,1,2) and match (11)
+// thread pcs reachable from pc0 at pos. Saves (6) are no-ops; the visited
+// stamp (pike_gen) replaces the backtracker's empty-loop stall check.
+fn pike_add(u64 h, u64* prog, u64* cps, u64 cplen, u64* list, u64* list_len, u64 pc0, u64 pos) {
+    u64* stack = (u64*)regex:pike_stack;
+    u64* seen = (u64*)regex:pike_seen;
+    u64 sp = 0;
+    u64 pc = 0;
+    u64 kind = 0;
+    u64 x = 0;
+    u64 y = 0;
+    u64 before = 0;
+    u64 afterw = 0;
+    stack[sp] = pc0;
+    sp = sp + 1;
+    while (sp > 0) {
+        sp = sp - 1;
+        pc = stack[sp];
+        if (seen[pc] == regex:pike_gen) { continue; }
+        seen[pc] = regex:pike_gen;
+        kind = prog[pc * 4];
+        x = prog[pc * 4 + 1];
+        y = prog[pc * 4 + 2];
+        if (kind == 0 || kind == 1 || kind == 2 || kind == 11) {
+            list[list_len[0]] = pc;
+            list_len[0] = list_len[0] + 1;
+        } else if (kind == 3) {
+            if (pos == 0 || cps[pos - 1] == 10) { stack[sp] = pc + 1; sp = sp + 1; }
+        } else if (kind == 4) {
+            if (pos == cplen || cps[pos] == 10) { stack[sp] = pc + 1; sp = sp + 1; }
+        } else if (kind == 5) {
+            before = 0;
+            afterw = 0;
+            if (pos > 0 && is_word_cp(cps[pos - 1]) == 1) { before = 1; }
+            if (pos < cplen && is_word_cp(cps[pos]) == 1) { afterw = 1; }
+            if ((before != afterw) == (x == 0)) { stack[sp] = pc + 1; sp = sp + 1; }
+        } else if (kind == 7 || kind == 8) {
+            stack[sp] = y; sp = sp + 1;
+            stack[sp] = x; sp = sp + 1;
+        } else if (kind == 9) {
+            stack[sp] = x; sp = sp + 1;
+        } else if (kind == 6) {
+            stack[sp] = pc + 1; sp = sp + 1;
+        }
+    }
+}
+
+// Single-start Pike VM: boolean match of prog from start_pos over the
+// already-decoded codepoints (dec_cps/dec_len), mirroring re_run semantics
+// for match existence. Caller guarantees no kind10 in prog (header word 8).
+fn re_pike(u64 h, u64 start_pos) -> u64 {
+    u64* prog = (u64*)load_u64_at(h_addr(h), 0);
+    u64 prog_len = load_u64_at(h_addr(h), 1);
+    u64* cps = (u64*)regex:dec_cps;
+    u64 cplen = regex:dec_len;
+    u64 pos = start_pos;
+    u64 clen = 0;
+    u64 nlen = 0;
+    u64 i = 0;
+    u64 pc = 0;
+    u64 kind = 0;
+    u64 x = 0;
+    u64 found = 0;
+    u64* clist = null;
+    u64* nlist = null;
+    u64* tmp = null;
+    if (re_pike_ensure(prog_len) == 0) { return(0); }
+    clist = (u64*)regex:pike_clist;
+    nlist = (u64*)regex:pike_nlist;
+    regex:pike_gen = regex:pike_gen + 1;
+    clen = 0;
+    pike_add(h, prog, cps, cplen, clist, clen*adr, 0, pos);
+    if (clen == 0) { return(0); }
+    while (pos <= cplen && found == 0) {
+        i = 0;
+        while (i < clen) {
+            if (prog[clist[i] * 4] == 11) { found = 1; break; }
+            i = i + 1;
+        }
+        if (found == 1 || pos == cplen) { break; }
+        regex:pike_gen = regex:pike_gen + 1;
+        nlen = 0;
+        i = 0;
+        while (i < clen) {
+            pc = clist[i];
+            kind = prog[pc * 4];
+            x = prog[pc * 4 + 1];
+            if (kind == 0) {
+                if (cps[pos] == x) { pike_add(h, prog, cps, cplen, nlist, nlen*adr, pc + 1, pos + 1); }
+            } else if (kind == 1) {
+                if (cps[pos] != 10) { pike_add(h, prog, cps, cplen, nlist, nlen*adr, pc + 1, pos + 1); }
+            } else if (kind == 2) {
+                if (re_class_matches(h, x, cps[pos]) == 1) { pike_add(h, prog, cps, cplen, nlist, nlen*adr, pc + 1, pos + 1); }
+            }
+            i = i + 1;
+        }
+        tmp = clist;
+        clist = nlist;
+        nlist = tmp;
+        clen = nlen;
+        pos = pos + 1;
+        if (clen == 0) { break; }
+    }
+    regex:pike_clist = (u64)clist;
+    regex:pike_nlist = (u64)nlist;
+    return(found);
+}
+
 fn re_run(u64 h, u64 start_pos, u64* caps_out) -> u64 {
     u64* prog = (u64*)load_u64_at(h_addr(h), 0);
     u64 ncaps = load_u64_at(h_addr(h), 3);
+    if (regex:pike_on == 1 && load_u64_at(h_addr(h), 8) == 1) {
+        return(re_pike(h, start_pos));
+    }
     u64* cps = (u64*)regex:dec_cps;
     u64 cplen = regex:dec_len;
     u64 stack_len = 0;
@@ -1672,6 +1819,10 @@ fn re_new(u8* pat, u64 patlen, u64 ere, u8* errbuf, u64 errcap) -> u64 {
     u64 cap_base = 0;
     u64 cplen = 0;
     u64 i = 0;
+    u64* nprog = null;
+    u64 pike_ok = 1;
+    u64 pike_loop = 0;
+    u64 ii = 0;
     regex:p_ere = ere;
     regex:p_groups = 0;
     regex:p_pos = 0;
@@ -1717,7 +1868,7 @@ fn re_new(u8* pat, u64 patlen, u64 ere, u8* errbuf, u64 errcap) -> u64 {
     emit_node(root);
     prog_push(6, 1, 0, 0);
     prog_push(11, 0, 0, 0);
-    handle = (u64)malloc(64);
+    handle = (u64)malloc(72);
     if (handle == 0) {
         copy_str_to(errbuf, errcap, "out of memory");
         utf8_free();
@@ -1731,6 +1882,17 @@ fn re_new(u8* pat, u64 patlen, u64 ere, u8* errbuf, u64 errcap) -> u64 {
     store_u64_at((u8*)handle, 5, regex:cls_len);
     store_u64_at((u8*)handle, 6, regex:itm_ptr);
     store_u64_at((u8*)handle, 7, regex:itm_len);
+    nprog = (u64*)regex:prog_ptr;
+    pike_ok = 1;
+    pike_loop = 0;
+    ii = 0;
+    while (ii < regex:prog_len) {
+        if (nprog[ii * 4] == 10) { pike_ok = 0; }
+        if (nprog[ii * 4] == 8) { pike_loop = 1; }
+        ii = ii + 1;
+    }
+    if (pike_loop == 0) { pike_ok = 0; }
+    store_u64_at((u8*)handle, 8, pike_ok);
     mfree((u8*)regex:pool_ptr);
     regex:pool_ptr = 0;
     utf8_free();
