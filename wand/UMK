@@ -18,6 +18,7 @@ build:
     $(CC) $(CFLAGS) -o $(OUT)/clear clear.w
     $(CC) $(CFLAGS) -o $(OUT)/cmp cmp.w
     $(CC) $(CFLAGS) -o $(OUT)/comm comm.w
+    $(CC) $(CFLAGS) -o $(OUT)/console console.w
     $(CC) $(CFLAGS) -o $(OUT)/cp cp.w
     $(CC) $(CFLAGS) -o $(OUT)/cut cut.w
     $(CC) $(CFLAGS) -o $(OUT)/date date.w
