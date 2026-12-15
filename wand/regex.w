@@ -1514,13 +1514,37 @@ fn re_pike(u64 h, u64 start_pos) -> u64 {
     u64* clist = null;
     u64* nlist = null;
     u64* tmp = null;
+    u64* offs_ = null;
+    u64* data_ = null;
+    u64* seen_ = null;
+    u64 ca_ = 0;
+    u64 cb_ = 0;
+    u64 cj_ = 0;
+    u64 cq_ = 0;
     if (pike_prepare(h, prog_len) == 0) { return(0); }
+    offs_ = (u64*)regex:clos_offs;
+    data_ = (u64*)regex:clos_data;
+    seen_ = (u64*)regex:pike_seen;
     clist = (u64*)regex:pike_clist;
     nlist = (u64*)regex:pike_nlist;
     regex:pike_gen = regex:pike_gen + 1;
     clen = 0;
     regex:pike_seen11 = 0;
-    if (regex:clos_ok == 1) { clos_append(prog, clist, clen*adr, 0); }
+    if (regex:clos_ok == 1) {
+        ca_ = offs_[0];
+        cb_ = offs_[1];
+        cj_ = ca_;
+        while (cj_ < cb_) {
+            cq_ = data_[cj_];
+            if (seen_[cq_] != regex:pike_gen) {
+                seen_[cq_] = regex:pike_gen;
+                clist[clen] = cq_;
+                clen = clen + 1;
+                if (prog[cq_ * 4] == 11) { regex:pike_seen11 = 1; }
+            }
+            cj_ = cj_ + 1;
+        }
+    }
     else { pike_add(h, prog, cps, cplen, clist, clen*adr, 0, pos); }
     if (clen == 0) { return(0); }
     while (pos <= cplen && found == 0) {
@@ -1536,17 +1560,65 @@ fn re_pike(u64 h, u64 start_pos) -> u64 {
             x = prog[pc * 4 + 1];
             if (kind == 0) {
                 if (cps[pos] == x) {
-                    if (regex:clos_ok == 1) { clos_append(prog, nlist, nlen*adr, pc + 1); }
+                    if (regex:clos_ok == 1) {
+                        if (pc + 1 < regex:hdr_prog_len) {
+                            ca_ = offs_[pc + 1];
+                            cb_ = offs_[pc + 2];
+                            cj_ = ca_;
+                            while (cj_ < cb_) {
+                                cq_ = data_[cj_];
+                                if (seen_[cq_] != regex:pike_gen) {
+                                    seen_[cq_] = regex:pike_gen;
+                                    nlist[nlen] = cq_;
+                                    nlen = nlen + 1;
+                                    if (prog[cq_ * 4] == 11) { regex:pike_seen11 = 1; }
+                                }
+                                cj_ = cj_ + 1;
+                            }
+                        }
+                    }
                     else { pike_add(h, prog, cps, cplen, nlist, nlen*adr, pc + 1, pos + 1); }
                 }
             } else if (kind == 1) {
                 if (cps[pos] != 10) {
-                    if (regex:clos_ok == 1) { clos_append(prog, nlist, nlen*adr, pc + 1); }
+                    if (regex:clos_ok == 1) {
+                        if (pc + 1 < regex:hdr_prog_len) {
+                            ca_ = offs_[pc + 1];
+                            cb_ = offs_[pc + 2];
+                            cj_ = ca_;
+                            while (cj_ < cb_) {
+                                cq_ = data_[cj_];
+                                if (seen_[cq_] != regex:pike_gen) {
+                                    seen_[cq_] = regex:pike_gen;
+                                    nlist[nlen] = cq_;
+                                    nlen = nlen + 1;
+                                    if (prog[cq_ * 4] == 11) { regex:pike_seen11 = 1; }
+                                }
+                                cj_ = cj_ + 1;
+                            }
+                        }
+                    }
                     else { pike_add(h, prog, cps, cplen, nlist, nlen*adr, pc + 1, pos + 1); }
                 }
             } else if (kind == 2) {
                 if (pike_class_ok(h, x, cps[pos]) == 1) {
-                    if (regex:clos_ok == 1) { clos_append(prog, nlist, nlen*adr, pc + 1); }
+                    if (regex:clos_ok == 1) {
+                        if (pc + 1 < regex:hdr_prog_len) {
+                            ca_ = offs_[pc + 1];
+                            cb_ = offs_[pc + 2];
+                            cj_ = ca_;
+                            while (cj_ < cb_) {
+                                cq_ = data_[cj_];
+                                if (seen_[cq_] != regex:pike_gen) {
+                                    seen_[cq_] = regex:pike_gen;
+                                    nlist[nlen] = cq_;
+                                    nlen = nlen + 1;
+                                    if (prog[cq_ * 4] == 11) { regex:pike_seen11 = 1; }
+                                }
+                                cj_ = cj_ + 1;
+                            }
+                        }
+                    }
                     else { pike_add(h, prog, cps, cplen, nlist, nlen*adr, pc + 1, pos + 1); }
                 }
             }
@@ -1586,14 +1658,38 @@ fn re_pike_bytes(u64 h, u8* bytes, u64 bytelen, u64 start_pos) -> u64 {
     u64* clist = null;
     u64* nlist = null;
     u64* tmp = null;
+    u64* offs_ = null;
+    u64* data_ = null;
+    u64* seen_ = null;
+    u64 ca_ = 0;
+    u64 cb_ = 0;
+    u64 cj_ = 0;
+    u64 cq_ = 0;
     if (pike_prepare(h, prog_len) == 0) { return(0); }
+    offs_ = (u64*)regex:clos_offs;
+    data_ = (u64*)regex:clos_data;
+    seen_ = (u64*)regex:pike_seen;
     clist = (u64*)regex:pike_clist;
     nlist = (u64*)regex:pike_nlist;
     regex:pike_gen = regex:pike_gen + 1;
     clen = 0;
     regex:pike_bytes = (u64)bytes;
     regex:pike_seen11 = 0;
-    if (regex:clos_ok == 1) { clos_append(prog, clist, clen*adr, 0); }
+    if (regex:clos_ok == 1) {
+        ca_ = offs_[0];
+        cb_ = offs_[1];
+        cj_ = ca_;
+        while (cj_ < cb_) {
+            cq_ = data_[cj_];
+            if (seen_[cq_] != regex:pike_gen) {
+                seen_[cq_] = regex:pike_gen;
+                clist[clen] = cq_;
+                clen = clen + 1;
+                if (prog[cq_ * 4] == 11) { regex:pike_seen11 = 1; }
+            }
+            cj_ = cj_ + 1;
+        }
+    }
     else { pike_add(h, prog, null, bytelen, clist, clen*adr, 0, pos); }
     if (clen == 0) {
         regex:pike_bytes = 0;
@@ -1613,17 +1709,65 @@ fn re_pike_bytes(u64 h, u8* bytes, u64 bytelen, u64 start_pos) -> u64 {
             x = prog[pc * 4 + 1];
             if (kind == 0) {
                 if (cp == x) {
-                    if (regex:clos_ok == 1) { clos_append(prog, nlist, nlen*adr, pc + 1); }
+                    if (regex:clos_ok == 1) {
+                        if (pc + 1 < regex:hdr_prog_len) {
+                            ca_ = offs_[pc + 1];
+                            cb_ = offs_[pc + 2];
+                            cj_ = ca_;
+                            while (cj_ < cb_) {
+                                cq_ = data_[cj_];
+                                if (seen_[cq_] != regex:pike_gen) {
+                                    seen_[cq_] = regex:pike_gen;
+                                    nlist[nlen] = cq_;
+                                    nlen = nlen + 1;
+                                    if (prog[cq_ * 4] == 11) { regex:pike_seen11 = 1; }
+                                }
+                                cj_ = cj_ + 1;
+                            }
+                        }
+                    }
                     else { pike_add(h, prog, null, bytelen, nlist, nlen*adr, pc + 1, pos + 1); }
                 }
             } else if (kind == 1) {
                 if (cp != 10) {
-                    if (regex:clos_ok == 1) { clos_append(prog, nlist, nlen*adr, pc + 1); }
+                    if (regex:clos_ok == 1) {
+                        if (pc + 1 < regex:hdr_prog_len) {
+                            ca_ = offs_[pc + 1];
+                            cb_ = offs_[pc + 2];
+                            cj_ = ca_;
+                            while (cj_ < cb_) {
+                                cq_ = data_[cj_];
+                                if (seen_[cq_] != regex:pike_gen) {
+                                    seen_[cq_] = regex:pike_gen;
+                                    nlist[nlen] = cq_;
+                                    nlen = nlen + 1;
+                                    if (prog[cq_ * 4] == 11) { regex:pike_seen11 = 1; }
+                                }
+                                cj_ = cj_ + 1;
+                            }
+                        }
+                    }
                     else { pike_add(h, prog, null, bytelen, nlist, nlen*adr, pc + 1, pos + 1); }
                 }
             } else if (kind == 2) {
                 if (pike_class_ok(h, x, cp) == 1) {
-                    if (regex:clos_ok == 1) { clos_append(prog, nlist, nlen*adr, pc + 1); }
+                    if (regex:clos_ok == 1) {
+                        if (pc + 1 < regex:hdr_prog_len) {
+                            ca_ = offs_[pc + 1];
+                            cb_ = offs_[pc + 2];
+                            cj_ = ca_;
+                            while (cj_ < cb_) {
+                                cq_ = data_[cj_];
+                                if (seen_[cq_] != regex:pike_gen) {
+                                    seen_[cq_] = regex:pike_gen;
+                                    nlist[nlen] = cq_;
+                                    nlen = nlen + 1;
+                                    if (prog[cq_ * 4] == 11) { regex:pike_seen11 = 1; }
+                                }
+                                cj_ = cj_ + 1;
+                            }
+                        }
+                    }
                     else { pike_add(h, prog, null, bytelen, nlist, nlen*adr, pc + 1, pos + 1); }
                 }
             }
@@ -1776,7 +1920,17 @@ fn re_pike_find(u64 h, u64 start_pos) -> u64 {
     u64* clist = null;
     u64* nlist = null;
     u64* tmp = null;
+    u64* offs_ = null;
+    u64* data_ = null;
+    u64* seen_ = null;
+    u64 ca_ = 0;
+    u64 cb_ = 0;
+    u64 cj_ = 0;
+    u64 cq_ = 0;
     if (pike_prepare(h, prog_len) == 0) { return(0); }
+    offs_ = (u64*)regex:clos_offs;
+    data_ = (u64*)regex:clos_data;
+    seen_ = (u64*)regex:pike_seen;
     clist = (u64*)regex:pike_clist;
     nlist = (u64*)regex:pike_nlist;
     regex:pike_gen = regex:pike_gen + 1;
@@ -1796,7 +1950,21 @@ fn re_pike_find(u64 h, u64 start_pos) -> u64 {
                 continue;
             }
         }
-        if (regex:clos_ok == 1) { clos_append(prog, clist, clen*adr, 0); }
+        if (regex:clos_ok == 1) {
+        ca_ = offs_[0];
+        cb_ = offs_[1];
+        cj_ = ca_;
+        while (cj_ < cb_) {
+            cq_ = data_[cj_];
+            if (seen_[cq_] != regex:pike_gen) {
+                seen_[cq_] = regex:pike_gen;
+                clist[clen] = cq_;
+                clen = clen + 1;
+                if (prog[cq_ * 4] == 11) { regex:pike_seen11 = 1; }
+            }
+            cj_ = cj_ + 1;
+        }
+    }
         else { pike_add(h, prog, cps, cplen, clist, clen*adr, 0, pos); }
         if (regex:pike_seen11 == 1) { found = 1; }
         if (found == 1 || pos == cplen) { break; }
@@ -1810,17 +1978,65 @@ fn re_pike_find(u64 h, u64 start_pos) -> u64 {
             x = prog[pc * 4 + 1];
             if (kind == 0) {
                 if (cps[pos] == x) {
-                    if (regex:clos_ok == 1) { clos_append(prog, nlist, nlen*adr, pc + 1); }
+                    if (regex:clos_ok == 1) {
+                        if (pc + 1 < regex:hdr_prog_len) {
+                            ca_ = offs_[pc + 1];
+                            cb_ = offs_[pc + 2];
+                            cj_ = ca_;
+                            while (cj_ < cb_) {
+                                cq_ = data_[cj_];
+                                if (seen_[cq_] != regex:pike_gen) {
+                                    seen_[cq_] = regex:pike_gen;
+                                    nlist[nlen] = cq_;
+                                    nlen = nlen + 1;
+                                    if (prog[cq_ * 4] == 11) { regex:pike_seen11 = 1; }
+                                }
+                                cj_ = cj_ + 1;
+                            }
+                        }
+                    }
                     else { pike_add(h, prog, cps, cplen, nlist, nlen*adr, pc + 1, pos + 1); }
                 }
             } else if (kind == 1) {
                 if (cps[pos] != 10) {
-                    if (regex:clos_ok == 1) { clos_append(prog, nlist, nlen*adr, pc + 1); }
+                    if (regex:clos_ok == 1) {
+                        if (pc + 1 < regex:hdr_prog_len) {
+                            ca_ = offs_[pc + 1];
+                            cb_ = offs_[pc + 2];
+                            cj_ = ca_;
+                            while (cj_ < cb_) {
+                                cq_ = data_[cj_];
+                                if (seen_[cq_] != regex:pike_gen) {
+                                    seen_[cq_] = regex:pike_gen;
+                                    nlist[nlen] = cq_;
+                                    nlen = nlen + 1;
+                                    if (prog[cq_ * 4] == 11) { regex:pike_seen11 = 1; }
+                                }
+                                cj_ = cj_ + 1;
+                            }
+                        }
+                    }
                     else { pike_add(h, prog, cps, cplen, nlist, nlen*adr, pc + 1, pos + 1); }
                 }
             } else if (kind == 2) {
                 if (pike_class_ok(h, x, cps[pos]) == 1) {
-                    if (regex:clos_ok == 1) { clos_append(prog, nlist, nlen*adr, pc + 1); }
+                    if (regex:clos_ok == 1) {
+                        if (pc + 1 < regex:hdr_prog_len) {
+                            ca_ = offs_[pc + 1];
+                            cb_ = offs_[pc + 2];
+                            cj_ = ca_;
+                            while (cj_ < cb_) {
+                                cq_ = data_[cj_];
+                                if (seen_[cq_] != regex:pike_gen) {
+                                    seen_[cq_] = regex:pike_gen;
+                                    nlist[nlen] = cq_;
+                                    nlen = nlen + 1;
+                                    if (prog[cq_ * 4] == 11) { regex:pike_seen11 = 1; }
+                                }
+                                cj_ = cj_ + 1;
+                            }
+                        }
+                    }
                     else { pike_add(h, prog, cps, cplen, nlist, nlen*adr, pc + 1, pos + 1); }
                 }
             }
@@ -1878,7 +2094,17 @@ fn re_pike_find_bytes(u64 h, u8* bytes, u64 bytelen, u64 start_pos) -> u64 {
     u64* clist = null;
     u64* nlist = null;
     u64* tmp = null;
+    u64* offs_ = null;
+    u64* data_ = null;
+    u64* seen_ = null;
+    u64 ca_ = 0;
+    u64 cb_ = 0;
+    u64 cj_ = 0;
+    u64 cq_ = 0;
     if (pike_prepare(h, prog_len) == 0) { return(0); }
+    offs_ = (u64*)regex:clos_offs;
+    data_ = (u64*)regex:clos_data;
+    seen_ = (u64*)regex:pike_seen;
     clist = (u64*)regex:pike_clist;
     nlist = (u64*)regex:pike_nlist;
     regex:pike_gen = regex:pike_gen + 1;
@@ -1899,7 +2125,21 @@ fn re_pike_find_bytes(u64 h, u8* bytes, u64 bytelen, u64 start_pos) -> u64 {
                 continue;
             }
         }
-        if (regex:clos_ok == 1) { clos_append(prog, clist, clen*adr, 0); }
+        if (regex:clos_ok == 1) {
+        ca_ = offs_[0];
+        cb_ = offs_[1];
+        cj_ = ca_;
+        while (cj_ < cb_) {
+            cq_ = data_[cj_];
+            if (seen_[cq_] != regex:pike_gen) {
+                seen_[cq_] = regex:pike_gen;
+                clist[clen] = cq_;
+                clen = clen + 1;
+                if (prog[cq_ * 4] == 11) { regex:pike_seen11 = 1; }
+            }
+            cj_ = cj_ + 1;
+        }
+    }
         else { pike_add(h, prog, null, bytelen, clist, clen*adr, 0, pos); }
         if (regex:pike_seen11 == 1) { found = 1; }
         if (found == 1 || pos == bytelen) { break; }
@@ -1914,17 +2154,65 @@ fn re_pike_find_bytes(u64 h, u8* bytes, u64 bytelen, u64 start_pos) -> u64 {
             x = prog[pc * 4 + 1];
             if (kind == 0) {
                 if (cp == x) {
-                    if (regex:clos_ok == 1) { clos_append(prog, nlist, nlen*adr, pc + 1); }
+                    if (regex:clos_ok == 1) {
+                        if (pc + 1 < regex:hdr_prog_len) {
+                            ca_ = offs_[pc + 1];
+                            cb_ = offs_[pc + 2];
+                            cj_ = ca_;
+                            while (cj_ < cb_) {
+                                cq_ = data_[cj_];
+                                if (seen_[cq_] != regex:pike_gen) {
+                                    seen_[cq_] = regex:pike_gen;
+                                    nlist[nlen] = cq_;
+                                    nlen = nlen + 1;
+                                    if (prog[cq_ * 4] == 11) { regex:pike_seen11 = 1; }
+                                }
+                                cj_ = cj_ + 1;
+                            }
+                        }
+                    }
                     else { pike_add(h, prog, null, bytelen, nlist, nlen*adr, pc + 1, pos + 1); }
                 }
             } else if (kind == 1) {
                 if (cp != 10) {
-                    if (regex:clos_ok == 1) { clos_append(prog, nlist, nlen*adr, pc + 1); }
+                    if (regex:clos_ok == 1) {
+                        if (pc + 1 < regex:hdr_prog_len) {
+                            ca_ = offs_[pc + 1];
+                            cb_ = offs_[pc + 2];
+                            cj_ = ca_;
+                            while (cj_ < cb_) {
+                                cq_ = data_[cj_];
+                                if (seen_[cq_] != regex:pike_gen) {
+                                    seen_[cq_] = regex:pike_gen;
+                                    nlist[nlen] = cq_;
+                                    nlen = nlen + 1;
+                                    if (prog[cq_ * 4] == 11) { regex:pike_seen11 = 1; }
+                                }
+                                cj_ = cj_ + 1;
+                            }
+                        }
+                    }
                     else { pike_add(h, prog, null, bytelen, nlist, nlen*adr, pc + 1, pos + 1); }
                 }
             } else if (kind == 2) {
                 if (pike_class_ok(h, x, cp) == 1) {
-                    if (regex:clos_ok == 1) { clos_append(prog, nlist, nlen*adr, pc + 1); }
+                    if (regex:clos_ok == 1) {
+                        if (pc + 1 < regex:hdr_prog_len) {
+                            ca_ = offs_[pc + 1];
+                            cb_ = offs_[pc + 2];
+                            cj_ = ca_;
+                            while (cj_ < cb_) {
+                                cq_ = data_[cj_];
+                                if (seen_[cq_] != regex:pike_gen) {
+                                    seen_[cq_] = regex:pike_gen;
+                                    nlist[nlen] = cq_;
+                                    nlen = nlen + 1;
+                                    if (prog[cq_ * 4] == 11) { regex:pike_seen11 = 1; }
+                                }
+                                cj_ = cj_ + 1;
+                            }
+                        }
+                    }
                     else { pike_add(h, prog, null, bytelen, nlist, nlen*adr, pc + 1, pos + 1); }
                 }
             }
