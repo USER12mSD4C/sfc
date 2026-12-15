@@ -148,196 +148,25 @@ fn sha_block() {
     pmask = ewil_sha:maskL3*adr;
     pk = ewil_sha:k*adr;
     pwk = ewil_sha:wk*adr;
-    ::nasm::{
-        mov rax, [blk]
-        movdqu xmm0, [rax+0]
-        movdqu xmm1, [rax+16]
-        movdqu xmm2, [rax+32]
-        movdqu xmm3, [rax+48]
-        mov rax, [pswp]
-        movdqu xmm5, [rax]
-        pshufb xmm0, xmm5
-        pshufb xmm1, xmm5
-        pshufb xmm2, xmm5
-        pshufb xmm3, xmm5
-        mov rax, [pk]
-        mov r8, [pmask]
-        mov r9, [pwk]
-        movdqu xmm4, [rax+0]
-        paddd xmm4, xmm0
-        movdqu [r9+0], xmm4
-        movdqu xmm4, [rax+16]
-        paddd xmm4, xmm1
-        movdqu [r9+16], xmm4
-        movdqu xmm4, [rax+32]
-        paddd xmm4, xmm2
-        movdqu [r9+32], xmm4
-        movdqu xmm4, [rax+48]
-        paddd xmm4, xmm3
-        movdqu [r9+48], xmm4
-        sha256msg1 xmm0, xmm1
-        pshufd xmm4, xmm2, 249
-        paddd xmm0, xmm4
-        pshufd xmm4, xmm3, 0
-        pshufd xmm5, xmm2, 255
-        psubd xmm4, xmm5
-        movdqu xmm5, [r8+0]
-        pand xmm4, xmm5
-        paddd xmm0, xmm4
-        sha256msg2 xmm0, xmm3
-        movdqu xmm4, [rax+64]
-        paddd xmm4, xmm0
-        movdqu [r9+64], xmm4
-        sha256msg1 xmm1, xmm2
-        pshufd xmm4, xmm3, 249
-        paddd xmm1, xmm4
-        pshufd xmm4, xmm0, 0
-        pshufd xmm5, xmm3, 255
-        psubd xmm4, xmm5
-        movdqu xmm5, [r8+0]
-        pand xmm4, xmm5
-        paddd xmm1, xmm4
-        sha256msg2 xmm1, xmm0
-        movdqu xmm4, [rax+80]
-        paddd xmm4, xmm1
-        movdqu [r9+80], xmm4
-        sha256msg1 xmm2, xmm3
-        pshufd xmm4, xmm0, 249
-        paddd xmm2, xmm4
-        pshufd xmm4, xmm1, 0
-        pshufd xmm5, xmm0, 255
-        psubd xmm4, xmm5
-        movdqu xmm5, [r8+0]
-        pand xmm4, xmm5
-        paddd xmm2, xmm4
-        sha256msg2 xmm2, xmm1
-        movdqu xmm4, [rax+96]
-        paddd xmm4, xmm2
-        movdqu [r9+96], xmm4
-        sha256msg1 xmm3, xmm0
-        pshufd xmm4, xmm1, 249
-        paddd xmm3, xmm4
-        pshufd xmm4, xmm2, 0
-        pshufd xmm5, xmm1, 255
-        psubd xmm4, xmm5
-        movdqu xmm5, [r8+0]
-        pand xmm4, xmm5
-        paddd xmm3, xmm4
-        sha256msg2 xmm3, xmm2
-        movdqu xmm4, [rax+112]
-        paddd xmm4, xmm3
-        movdqu [r9+112], xmm4
-        sha256msg1 xmm0, xmm1
-        pshufd xmm4, xmm2, 249
-        paddd xmm0, xmm4
-        pshufd xmm4, xmm3, 0
-        pshufd xmm5, xmm2, 255
-        psubd xmm4, xmm5
-        movdqu xmm5, [r8+0]
-        pand xmm4, xmm5
-        paddd xmm0, xmm4
-        sha256msg2 xmm0, xmm3
-        movdqu xmm4, [rax+128]
-        paddd xmm4, xmm0
-        movdqu [r9+128], xmm4
-        sha256msg1 xmm1, xmm2
-        pshufd xmm4, xmm3, 249
-        paddd xmm1, xmm4
-        pshufd xmm4, xmm0, 0
-        pshufd xmm5, xmm3, 255
-        psubd xmm4, xmm5
-        movdqu xmm5, [r8+0]
-        pand xmm4, xmm5
-        paddd xmm1, xmm4
-        sha256msg2 xmm1, xmm0
-        movdqu xmm4, [rax+144]
-        paddd xmm4, xmm1
-        movdqu [r9+144], xmm4
-        sha256msg1 xmm2, xmm3
-        pshufd xmm4, xmm0, 249
-        paddd xmm2, xmm4
-        pshufd xmm4, xmm1, 0
-        pshufd xmm5, xmm0, 255
-        psubd xmm4, xmm5
-        movdqu xmm5, [r8+0]
-        pand xmm4, xmm5
-        paddd xmm2, xmm4
-        sha256msg2 xmm2, xmm1
-        movdqu xmm4, [rax+160]
-        paddd xmm4, xmm2
-        movdqu [r9+160], xmm4
-        sha256msg1 xmm3, xmm0
-        pshufd xmm4, xmm1, 249
-        paddd xmm3, xmm4
-        pshufd xmm4, xmm2, 0
-        pshufd xmm5, xmm1, 255
-        psubd xmm4, xmm5
-        movdqu xmm5, [r8+0]
-        pand xmm4, xmm5
-        paddd xmm3, xmm4
-        sha256msg2 xmm3, xmm2
-        movdqu xmm4, [rax+176]
-        paddd xmm4, xmm3
-        movdqu [r9+176], xmm4
-        sha256msg1 xmm0, xmm1
-        pshufd xmm4, xmm2, 249
-        paddd xmm0, xmm4
-        pshufd xmm4, xmm3, 0
-        pshufd xmm5, xmm2, 255
-        psubd xmm4, xmm5
-        movdqu xmm5, [r8+0]
-        pand xmm4, xmm5
-        paddd xmm0, xmm4
-        sha256msg2 xmm0, xmm3
-        movdqu xmm4, [rax+192]
-        paddd xmm4, xmm0
-        movdqu [r9+192], xmm4
-        sha256msg1 xmm1, xmm2
-        pshufd xmm4, xmm3, 249
-        paddd xmm1, xmm4
-        pshufd xmm4, xmm0, 0
-        pshufd xmm5, xmm3, 255
-        psubd xmm4, xmm5
-        movdqu xmm5, [r8+0]
-        pand xmm4, xmm5
-        paddd xmm1, xmm4
-        sha256msg2 xmm1, xmm0
-        movdqu xmm4, [rax+208]
-        paddd xmm4, xmm1
-        movdqu [r9+208], xmm4
-        sha256msg1 xmm2, xmm3
-        pshufd xmm4, xmm0, 249
-        paddd xmm2, xmm4
-        pshufd xmm4, xmm1, 0
-        pshufd xmm5, xmm0, 255
-        psubd xmm4, xmm5
-        movdqu xmm5, [r8+0]
-        pand xmm4, xmm5
-        paddd xmm2, xmm4
-        sha256msg2 xmm2, xmm1
-        movdqu xmm4, [rax+224]
-        paddd xmm4, xmm2
-        movdqu [r9+224], xmm4
-        sha256msg1 xmm3, xmm0
-        pshufd xmm4, xmm1, 249
-        paddd xmm3, xmm4
-        pshufd xmm4, xmm2, 0
-        pshufd xmm5, xmm1, 255
-        psubd xmm4, xmm5
-        movdqu xmm5, [r8+0]
-        pand xmm4, xmm5
-        paddd xmm3, xmm4
-        sha256msg2 xmm3, xmm2
-        movdqu xmm4, [rax+240]
-        paddd xmm4, xmm3
-        movdqu [r9+240], xmm4
-    }
     a = ewil_sha:h[0]; b = ewil_sha:h[1]; c = ewil_sha:h[2]; d = ewil_sha:h[3];
     e = ewil_sha:h[4]; f = ewil_sha:h[5]; g = ewil_sha:h[6]; hh = ewil_sha:h[7];
-    pwk = ewil_sha:wk*adr;
     po1 = ewil_sha:out1*adr;
     po2 = ewil_sha:out2*adr;
     ::nasm::{
+        mov rax, [blk]
+        movdqu xmm8, [rax+0]
+        movdqu xmm9, [rax+16]
+        movdqu xmm10, [rax+32]
+        movdqu xmm11, [rax+48]
+        mov rax, [pswp]
+        movdqu xmm5, [rax]
+        pshufb xmm8, xmm5
+        pshufb xmm9, xmm5
+        pshufb xmm10, xmm5
+        pshufb xmm11, xmm5
+        mov rax, [pk]
+        mov r8, [pmask]
+        movdqu xmm7, [r8+0]
         mov eax, [c]
         pinsrd xmm1, eax, 3
         mov eax, [d]
@@ -354,70 +183,194 @@ fn sha_block() {
         pinsrd xmm2, eax, 1
         mov eax, [f]
         pinsrd xmm2, eax, 0
-        mov rax, [pwk]
+        mov rax, [pk]
         movdqu xmm0, [rax+0]
+        paddd xmm0, xmm8
         sha256rnds2 xmm1, xmm2, xmm0
-        movdqu xmm0, [rax+8]
+        pshufd xmm0, xmm0, 14
         sha256rnds2 xmm2, xmm1, xmm0
         movdqu xmm0, [rax+16]
+        paddd xmm0, xmm9
         sha256rnds2 xmm1, xmm2, xmm0
-        movdqu xmm0, [rax+24]
+        pshufd xmm0, xmm0, 14
         sha256rnds2 xmm2, xmm1, xmm0
         movdqu xmm0, [rax+32]
+        paddd xmm0, xmm10
         sha256rnds2 xmm1, xmm2, xmm0
-        movdqu xmm0, [rax+40]
+        pshufd xmm0, xmm0, 14
         sha256rnds2 xmm2, xmm1, xmm0
         movdqu xmm0, [rax+48]
+        paddd xmm0, xmm11
         sha256rnds2 xmm1, xmm2, xmm0
-        movdqu xmm0, [rax+56]
+        pshufd xmm0, xmm0, 14
         sha256rnds2 xmm2, xmm1, xmm0
+        sha256msg1 xmm8, xmm9
+        pshufd xmm4, xmm10, 249
+        paddd xmm8, xmm4
+        pshufd xmm4, xmm11, 0
+        pshufd xmm5, xmm10, 255
+        psubd xmm4, xmm5
+        pand xmm4, xmm7
+        paddd xmm8, xmm4
+        sha256msg2 xmm8, xmm11
         movdqu xmm0, [rax+64]
+        paddd xmm0, xmm8
         sha256rnds2 xmm1, xmm2, xmm0
-        movdqu xmm0, [rax+72]
+        pshufd xmm0, xmm0, 14
         sha256rnds2 xmm2, xmm1, xmm0
+        sha256msg1 xmm9, xmm10
+        pshufd xmm4, xmm11, 249
+        paddd xmm9, xmm4
+        pshufd xmm4, xmm8, 0
+        pshufd xmm5, xmm11, 255
+        psubd xmm4, xmm5
+        pand xmm4, xmm7
+        paddd xmm9, xmm4
+        sha256msg2 xmm9, xmm8
         movdqu xmm0, [rax+80]
+        paddd xmm0, xmm9
         sha256rnds2 xmm1, xmm2, xmm0
-        movdqu xmm0, [rax+88]
+        pshufd xmm0, xmm0, 14
         sha256rnds2 xmm2, xmm1, xmm0
+        sha256msg1 xmm10, xmm11
+        pshufd xmm4, xmm8, 249
+        paddd xmm10, xmm4
+        pshufd xmm4, xmm9, 0
+        pshufd xmm5, xmm8, 255
+        psubd xmm4, xmm5
+        pand xmm4, xmm7
+        paddd xmm10, xmm4
+        sha256msg2 xmm10, xmm9
         movdqu xmm0, [rax+96]
+        paddd xmm0, xmm10
         sha256rnds2 xmm1, xmm2, xmm0
-        movdqu xmm0, [rax+104]
+        pshufd xmm0, xmm0, 14
         sha256rnds2 xmm2, xmm1, xmm0
+        sha256msg1 xmm11, xmm8
+        pshufd xmm4, xmm9, 249
+        paddd xmm11, xmm4
+        pshufd xmm4, xmm10, 0
+        pshufd xmm5, xmm9, 255
+        psubd xmm4, xmm5
+        pand xmm4, xmm7
+        paddd xmm11, xmm4
+        sha256msg2 xmm11, xmm10
         movdqu xmm0, [rax+112]
+        paddd xmm0, xmm11
         sha256rnds2 xmm1, xmm2, xmm0
-        movdqu xmm0, [rax+120]
+        pshufd xmm0, xmm0, 14
         sha256rnds2 xmm2, xmm1, xmm0
+        sha256msg1 xmm8, xmm9
+        pshufd xmm4, xmm10, 249
+        paddd xmm8, xmm4
+        pshufd xmm4, xmm11, 0
+        pshufd xmm5, xmm10, 255
+        psubd xmm4, xmm5
+        pand xmm4, xmm7
+        paddd xmm8, xmm4
+        sha256msg2 xmm8, xmm11
         movdqu xmm0, [rax+128]
+        paddd xmm0, xmm8
         sha256rnds2 xmm1, xmm2, xmm0
-        movdqu xmm0, [rax+136]
+        pshufd xmm0, xmm0, 14
         sha256rnds2 xmm2, xmm1, xmm0
+        sha256msg1 xmm9, xmm10
+        pshufd xmm4, xmm11, 249
+        paddd xmm9, xmm4
+        pshufd xmm4, xmm8, 0
+        pshufd xmm5, xmm11, 255
+        psubd xmm4, xmm5
+        pand xmm4, xmm7
+        paddd xmm9, xmm4
+        sha256msg2 xmm9, xmm8
         movdqu xmm0, [rax+144]
+        paddd xmm0, xmm9
         sha256rnds2 xmm1, xmm2, xmm0
-        movdqu xmm0, [rax+152]
+        pshufd xmm0, xmm0, 14
         sha256rnds2 xmm2, xmm1, xmm0
+        sha256msg1 xmm10, xmm11
+        pshufd xmm4, xmm8, 249
+        paddd xmm10, xmm4
+        pshufd xmm4, xmm9, 0
+        pshufd xmm5, xmm8, 255
+        psubd xmm4, xmm5
+        pand xmm4, xmm7
+        paddd xmm10, xmm4
+        sha256msg2 xmm10, xmm9
         movdqu xmm0, [rax+160]
+        paddd xmm0, xmm10
         sha256rnds2 xmm1, xmm2, xmm0
-        movdqu xmm0, [rax+168]
+        pshufd xmm0, xmm0, 14
         sha256rnds2 xmm2, xmm1, xmm0
+        sha256msg1 xmm11, xmm8
+        pshufd xmm4, xmm9, 249
+        paddd xmm11, xmm4
+        pshufd xmm4, xmm10, 0
+        pshufd xmm5, xmm9, 255
+        psubd xmm4, xmm5
+        pand xmm4, xmm7
+        paddd xmm11, xmm4
+        sha256msg2 xmm11, xmm10
         movdqu xmm0, [rax+176]
+        paddd xmm0, xmm11
         sha256rnds2 xmm1, xmm2, xmm0
-        movdqu xmm0, [rax+184]
+        pshufd xmm0, xmm0, 14
         sha256rnds2 xmm2, xmm1, xmm0
+        sha256msg1 xmm8, xmm9
+        pshufd xmm4, xmm10, 249
+        paddd xmm8, xmm4
+        pshufd xmm4, xmm11, 0
+        pshufd xmm5, xmm10, 255
+        psubd xmm4, xmm5
+        pand xmm4, xmm7
+        paddd xmm8, xmm4
+        sha256msg2 xmm8, xmm11
         movdqu xmm0, [rax+192]
+        paddd xmm0, xmm8
         sha256rnds2 xmm1, xmm2, xmm0
-        movdqu xmm0, [rax+200]
+        pshufd xmm0, xmm0, 14
         sha256rnds2 xmm2, xmm1, xmm0
+        sha256msg1 xmm9, xmm10
+        pshufd xmm4, xmm11, 249
+        paddd xmm9, xmm4
+        pshufd xmm4, xmm8, 0
+        pshufd xmm5, xmm11, 255
+        psubd xmm4, xmm5
+        pand xmm4, xmm7
+        paddd xmm9, xmm4
+        sha256msg2 xmm9, xmm8
         movdqu xmm0, [rax+208]
+        paddd xmm0, xmm9
         sha256rnds2 xmm1, xmm2, xmm0
-        movdqu xmm0, [rax+216]
+        pshufd xmm0, xmm0, 14
         sha256rnds2 xmm2, xmm1, xmm0
+        sha256msg1 xmm10, xmm11
+        pshufd xmm4, xmm8, 249
+        paddd xmm10, xmm4
+        pshufd xmm4, xmm9, 0
+        pshufd xmm5, xmm8, 255
+        psubd xmm4, xmm5
+        pand xmm4, xmm7
+        paddd xmm10, xmm4
+        sha256msg2 xmm10, xmm9
         movdqu xmm0, [rax+224]
+        paddd xmm0, xmm10
         sha256rnds2 xmm1, xmm2, xmm0
-        movdqu xmm0, [rax+232]
+        pshufd xmm0, xmm0, 14
         sha256rnds2 xmm2, xmm1, xmm0
+        sha256msg1 xmm11, xmm8
+        pshufd xmm4, xmm9, 249
+        paddd xmm11, xmm4
+        pshufd xmm4, xmm10, 0
+        pshufd xmm5, xmm9, 255
+        psubd xmm4, xmm5
+        pand xmm4, xmm7
+        paddd xmm11, xmm4
+        sha256msg2 xmm11, xmm10
         movdqu xmm0, [rax+240]
+        paddd xmm0, xmm11
         sha256rnds2 xmm1, xmm2, xmm0
-        movdqu xmm0, [rax+248]
+        pshufd xmm0, xmm0, 14
         sha256rnds2 xmm2, xmm1, xmm0
         mov rax, [po1]
         movdqu [rax], xmm1
