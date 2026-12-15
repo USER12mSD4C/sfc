@@ -343,8 +343,12 @@ fn wc_fd(u64 fd, u64 need_l, u64 need_w, u64 need_b, u64 utf8_mode, u64* lines*o
             while (wi + 4 <= nwords) {
                 wv = buf[wi];
                 mx = wv ^ 0x0a0a0a0a0a0a0a0a;
-                mt = (mx & 0x7f7f7f7f7f7f7f7f) + 0x7f7f7f7f7f7f7f7f;
-                nlm = ~(mt | mx) & 0x8080808080808080;
+                im = (mx - 0x0101010101010101) & ~mx & 0x8080808080808080;
+                nlm = 0;
+                if (im != 0) {
+                    mt = (mx & 0x7f7f7f7f7f7f7f7f) + 0x7f7f7f7f7f7f7f7f;
+                    nlm = ~(mt | mx) & 0x8080808080808080;
+                }
                 if (need_l == 1) {
                     zm = nlm;
                     while (zm != 0) {
@@ -361,8 +365,11 @@ fn wc_fd(u64 fd, u64 need_l, u64 need_w, u64 need_b, u64 utf8_mode, u64* lines*o
                     mx = ((mt - 0x0909090909090909) & 0x8080808080808080) & ~((mt - 0x0e0e0e0e0e0e0e0e) & 0x8080808080808080) & ~wv;
                     spm = spm | mx;
                     mx = wv ^ 0xa0a0a0a0a0a0a0a0;
-                    mt = (mx & 0x7f7f7f7f7f7f7f7f) + 0x7f7f7f7f7f7f7f7f;
-                    spm = spm | (~(mt | mx) & 0x8080808080808080);
+                    im = (mx - 0x0101010101010101) & ~mx & 0x8080808080808080;
+                    if (im != 0) {
+                        mt = (mx & 0x7f7f7f7f7f7f7f7f) + 0x7f7f7f7f7f7f7f7f;
+                        spm = spm | (~(mt | mx) & 0x8080808080808080);
+                    }
                     nsm = ~spm & 0x8080808080808080;
                     shf = nsm << 8;
                     if (in_word == 1) { shf = shf | 0x80; }
@@ -376,8 +383,12 @@ fn wc_fd(u64 fd, u64 need_l, u64 need_w, u64 need_b, u64 utf8_mode, u64* lines*o
 
                 wv = buf[wi + 1];
                 mx = wv ^ 0x0a0a0a0a0a0a0a0a;
-                mt = (mx & 0x7f7f7f7f7f7f7f7f) + 0x7f7f7f7f7f7f7f7f;
-                nlm = ~(mt | mx) & 0x8080808080808080;
+                im = (mx - 0x0101010101010101) & ~mx & 0x8080808080808080;
+                nlm = 0;
+                if (im != 0) {
+                    mt = (mx & 0x7f7f7f7f7f7f7f7f) + 0x7f7f7f7f7f7f7f7f;
+                    nlm = ~(mt | mx) & 0x8080808080808080;
+                }
                 if (need_l == 1) {
                     zm = nlm;
                     while (zm != 0) {
@@ -394,8 +405,11 @@ fn wc_fd(u64 fd, u64 need_l, u64 need_w, u64 need_b, u64 utf8_mode, u64* lines*o
                     mx = ((mt - 0x0909090909090909) & 0x8080808080808080) & ~((mt - 0x0e0e0e0e0e0e0e0e) & 0x8080808080808080) & ~wv;
                     spm = spm | mx;
                     mx = wv ^ 0xa0a0a0a0a0a0a0a0;
-                    mt = (mx & 0x7f7f7f7f7f7f7f7f) + 0x7f7f7f7f7f7f7f7f;
-                    spm = spm | (~(mt | mx) & 0x8080808080808080);
+                    im = (mx - 0x0101010101010101) & ~mx & 0x8080808080808080;
+                    if (im != 0) {
+                        mt = (mx & 0x7f7f7f7f7f7f7f7f) + 0x7f7f7f7f7f7f7f7f;
+                        spm = spm | (~(mt | mx) & 0x8080808080808080);
+                    }
                     nsm = ~spm & 0x8080808080808080;
                     shf = nsm << 8;
                     if (in_word == 1) { shf = shf | 0x80; }
@@ -409,8 +423,12 @@ fn wc_fd(u64 fd, u64 need_l, u64 need_w, u64 need_b, u64 utf8_mode, u64* lines*o
 
                 wv = buf[wi + 2];
                 mx = wv ^ 0x0a0a0a0a0a0a0a0a;
-                mt = (mx & 0x7f7f7f7f7f7f7f7f) + 0x7f7f7f7f7f7f7f7f;
-                nlm = ~(mt | mx) & 0x8080808080808080;
+                im = (mx - 0x0101010101010101) & ~mx & 0x8080808080808080;
+                nlm = 0;
+                if (im != 0) {
+                    mt = (mx & 0x7f7f7f7f7f7f7f7f) + 0x7f7f7f7f7f7f7f7f;
+                    nlm = ~(mt | mx) & 0x8080808080808080;
+                }
                 if (need_l == 1) {
                     zm = nlm;
                     while (zm != 0) {
@@ -427,8 +445,11 @@ fn wc_fd(u64 fd, u64 need_l, u64 need_w, u64 need_b, u64 utf8_mode, u64* lines*o
                     mx = ((mt - 0x0909090909090909) & 0x8080808080808080) & ~((mt - 0x0e0e0e0e0e0e0e0e) & 0x8080808080808080) & ~wv;
                     spm = spm | mx;
                     mx = wv ^ 0xa0a0a0a0a0a0a0a0;
-                    mt = (mx & 0x7f7f7f7f7f7f7f7f) + 0x7f7f7f7f7f7f7f7f;
-                    spm = spm | (~(mt | mx) & 0x8080808080808080);
+                    im = (mx - 0x0101010101010101) & ~mx & 0x8080808080808080;
+                    if (im != 0) {
+                        mt = (mx & 0x7f7f7f7f7f7f7f7f) + 0x7f7f7f7f7f7f7f7f;
+                        spm = spm | (~(mt | mx) & 0x8080808080808080);
+                    }
                     nsm = ~spm & 0x8080808080808080;
                     shf = nsm << 8;
                     if (in_word == 1) { shf = shf | 0x80; }
@@ -442,8 +463,12 @@ fn wc_fd(u64 fd, u64 need_l, u64 need_w, u64 need_b, u64 utf8_mode, u64* lines*o
 
                 wv = buf[wi + 3];
                 mx = wv ^ 0x0a0a0a0a0a0a0a0a;
-                mt = (mx & 0x7f7f7f7f7f7f7f7f) + 0x7f7f7f7f7f7f7f7f;
-                nlm = ~(mt | mx) & 0x8080808080808080;
+                im = (mx - 0x0101010101010101) & ~mx & 0x8080808080808080;
+                nlm = 0;
+                if (im != 0) {
+                    mt = (mx & 0x7f7f7f7f7f7f7f7f) + 0x7f7f7f7f7f7f7f7f;
+                    nlm = ~(mt | mx) & 0x8080808080808080;
+                }
                 if (need_l == 1) {
                     zm = nlm;
                     while (zm != 0) {
@@ -460,8 +485,11 @@ fn wc_fd(u64 fd, u64 need_l, u64 need_w, u64 need_b, u64 utf8_mode, u64* lines*o
                     mx = ((mt - 0x0909090909090909) & 0x8080808080808080) & ~((mt - 0x0e0e0e0e0e0e0e0e) & 0x8080808080808080) & ~wv;
                     spm = spm | mx;
                     mx = wv ^ 0xa0a0a0a0a0a0a0a0;
-                    mt = (mx & 0x7f7f7f7f7f7f7f7f) + 0x7f7f7f7f7f7f7f7f;
-                    spm = spm | (~(mt | mx) & 0x8080808080808080);
+                    im = (mx - 0x0101010101010101) & ~mx & 0x8080808080808080;
+                    if (im != 0) {
+                        mt = (mx & 0x7f7f7f7f7f7f7f7f) + 0x7f7f7f7f7f7f7f7f;
+                        spm = spm | (~(mt | mx) & 0x8080808080808080);
+                    }
                     nsm = ~spm & 0x8080808080808080;
                     shf = nsm << 8;
                     if (in_word == 1) { shf = shf | 0x80; }
@@ -478,8 +506,12 @@ fn wc_fd(u64 fd, u64 need_l, u64 need_w, u64 need_b, u64 utf8_mode, u64* lines*o
             while (wi < nwords) {
                 wv = buf[wi];
                 mx = wv ^ 0x0a0a0a0a0a0a0a0a;
-                mt = (mx & 0x7f7f7f7f7f7f7f7f) + 0x7f7f7f7f7f7f7f7f;
-                nlm = ~(mt | mx) & 0x8080808080808080;
+                im = (mx - 0x0101010101010101) & ~mx & 0x8080808080808080;
+                nlm = 0;
+                if (im != 0) {
+                    mt = (mx & 0x7f7f7f7f7f7f7f7f) + 0x7f7f7f7f7f7f7f7f;
+                    nlm = ~(mt | mx) & 0x8080808080808080;
+                }
                 if (need_l == 1) {
                     zm = nlm;
                     while (zm != 0) {
@@ -496,8 +528,11 @@ fn wc_fd(u64 fd, u64 need_l, u64 need_w, u64 need_b, u64 utf8_mode, u64* lines*o
                     mx = ((mt - 0x0909090909090909) & 0x8080808080808080) & ~((mt - 0x0e0e0e0e0e0e0e0e) & 0x8080808080808080) & ~wv;
                     spm = spm | mx;
                     mx = wv ^ 0xa0a0a0a0a0a0a0a0;
-                    mt = (mx & 0x7f7f7f7f7f7f7f7f) + 0x7f7f7f7f7f7f7f7f;
-                    spm = spm | (~(mt | mx) & 0x8080808080808080);
+                    im = (mx - 0x0101010101010101) & ~mx & 0x8080808080808080;
+                    if (im != 0) {
+                        mt = (mx & 0x7f7f7f7f7f7f7f7f) + 0x7f7f7f7f7f7f7f7f;
+                        spm = spm | (~(mt | mx) & 0x8080808080808080);
+                    }
                     nsm = ~spm & 0x8080808080808080;
                     shf = nsm << 8;
                     if (in_word == 1) { shf = shf | 0x80; }
