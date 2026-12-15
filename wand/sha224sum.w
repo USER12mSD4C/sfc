@@ -8,6 +8,9 @@ sc.true
 sect.ewil_sha
     u32 h[8];
     u32 w[64];
+    u32 wk[64];
+    u32 out1[4];
+    u32 out2[4];
     u32 k[64];
     u64 k_ready = 0;
     u8 block[64];
@@ -128,6 +131,9 @@ fn sha_block() {
     u32 w62 = 0;
     u32 w63 = 0;
     u8* blk = ewil_sha:block*adr;
+    u8* pwk = null;
+    u8* po1 = null;
+    u8* po2 = null;
     w0 = ((u32)blk[0] << 24) | ((u32)blk[1] << 16) | ((u32)blk[2] << 8) | (u32)blk[3];
     w1 = ((u32)blk[4] << 24) | ((u32)blk[5] << 16) | ((u32)blk[6] << 8) | (u32)blk[7];
     w2 = ((u32)blk[8] << 24) | ((u32)blk[9] << 16) | ((u32)blk[10] << 8) | (u32)blk[11];
@@ -290,454 +296,168 @@ fn sha_block() {
     w63 = w47 + s0 + w56 + s1;
     a = ewil_sha:h[0]; b = ewil_sha:h[1]; c = ewil_sha:h[2]; d = ewil_sha:h[3];
     e = ewil_sha:h[4]; f = ewil_sha:h[5]; g = ewil_sha:h[6]; hh = ewil_sha:h[7];
-    s1 = ((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7));
-    ch = (e & f) ^ ((e ^ 0xffffffff) & g);
-    t1 = hh + s1 + ch + 0x428a2f98 + w0;
-    s0 = ((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10));
-    maj = (a & b) ^ (a & c) ^ (b & c);
-    t2 = s0 + maj;
-    hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
-    s1 = ((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7));
-    ch = (e & f) ^ ((e ^ 0xffffffff) & g);
-    t1 = hh + s1 + ch + 0x71374491 + w1;
-    s0 = ((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10));
-    maj = (a & b) ^ (a & c) ^ (b & c);
-    t2 = s0 + maj;
-    hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
-    s1 = ((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7));
-    ch = (e & f) ^ ((e ^ 0xffffffff) & g);
-    t1 = hh + s1 + ch + 0xb5c0fbcf + w2;
-    s0 = ((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10));
-    maj = (a & b) ^ (a & c) ^ (b & c);
-    t2 = s0 + maj;
-    hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
-    s1 = ((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7));
-    ch = (e & f) ^ ((e ^ 0xffffffff) & g);
-    t1 = hh + s1 + ch + 0xe9b5dba5 + w3;
-    s0 = ((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10));
-    maj = (a & b) ^ (a & c) ^ (b & c);
-    t2 = s0 + maj;
-    hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
-    s1 = ((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7));
-    ch = (e & f) ^ ((e ^ 0xffffffff) & g);
-    t1 = hh + s1 + ch + 0x3956c25b + w4;
-    s0 = ((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10));
-    maj = (a & b) ^ (a & c) ^ (b & c);
-    t2 = s0 + maj;
-    hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
-    s1 = ((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7));
-    ch = (e & f) ^ ((e ^ 0xffffffff) & g);
-    t1 = hh + s1 + ch + 0x59f111f1 + w5;
-    s0 = ((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10));
-    maj = (a & b) ^ (a & c) ^ (b & c);
-    t2 = s0 + maj;
-    hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
-    s1 = ((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7));
-    ch = (e & f) ^ ((e ^ 0xffffffff) & g);
-    t1 = hh + s1 + ch + 0x923f82a4 + w6;
-    s0 = ((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10));
-    maj = (a & b) ^ (a & c) ^ (b & c);
-    t2 = s0 + maj;
-    hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
-    s1 = ((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7));
-    ch = (e & f) ^ ((e ^ 0xffffffff) & g);
-    t1 = hh + s1 + ch + 0xab1c5ed5 + w7;
-    s0 = ((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10));
-    maj = (a & b) ^ (a & c) ^ (b & c);
-    t2 = s0 + maj;
-    hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
-    s1 = ((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7));
-    ch = (e & f) ^ ((e ^ 0xffffffff) & g);
-    t1 = hh + s1 + ch + 0xd807aa98 + w8;
-    s0 = ((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10));
-    maj = (a & b) ^ (a & c) ^ (b & c);
-    t2 = s0 + maj;
-    hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
-    s1 = ((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7));
-    ch = (e & f) ^ ((e ^ 0xffffffff) & g);
-    t1 = hh + s1 + ch + 0x12835b01 + w9;
-    s0 = ((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10));
-    maj = (a & b) ^ (a & c) ^ (b & c);
-    t2 = s0 + maj;
-    hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
-    s1 = ((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7));
-    ch = (e & f) ^ ((e ^ 0xffffffff) & g);
-    t1 = hh + s1 + ch + 0x243185be + w10;
-    s0 = ((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10));
-    maj = (a & b) ^ (a & c) ^ (b & c);
-    t2 = s0 + maj;
-    hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
-    s1 = ((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7));
-    ch = (e & f) ^ ((e ^ 0xffffffff) & g);
-    t1 = hh + s1 + ch + 0x550c7dc3 + w11;
-    s0 = ((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10));
-    maj = (a & b) ^ (a & c) ^ (b & c);
-    t2 = s0 + maj;
-    hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
-    s1 = ((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7));
-    ch = (e & f) ^ ((e ^ 0xffffffff) & g);
-    t1 = hh + s1 + ch + 0x72be5d74 + w12;
-    s0 = ((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10));
-    maj = (a & b) ^ (a & c) ^ (b & c);
-    t2 = s0 + maj;
-    hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
-    s1 = ((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7));
-    ch = (e & f) ^ ((e ^ 0xffffffff) & g);
-    t1 = hh + s1 + ch + 0x80deb1fe + w13;
-    s0 = ((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10));
-    maj = (a & b) ^ (a & c) ^ (b & c);
-    t2 = s0 + maj;
-    hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
-    s1 = ((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7));
-    ch = (e & f) ^ ((e ^ 0xffffffff) & g);
-    t1 = hh + s1 + ch + 0x9bdc06a7 + w14;
-    s0 = ((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10));
-    maj = (a & b) ^ (a & c) ^ (b & c);
-    t2 = s0 + maj;
-    hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
-    s1 = ((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7));
-    ch = (e & f) ^ ((e ^ 0xffffffff) & g);
-    t1 = hh + s1 + ch + 0xc19bf174 + w15;
-    s0 = ((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10));
-    maj = (a & b) ^ (a & c) ^ (b & c);
-    t2 = s0 + maj;
-    hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
-    s1 = ((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7));
-    ch = (e & f) ^ ((e ^ 0xffffffff) & g);
-    t1 = hh + s1 + ch + 0xe49b69c1 + w16;
-    s0 = ((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10));
-    maj = (a & b) ^ (a & c) ^ (b & c);
-    t2 = s0 + maj;
-    hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
-    s1 = ((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7));
-    ch = (e & f) ^ ((e ^ 0xffffffff) & g);
-    t1 = hh + s1 + ch + 0xefbe4786 + w17;
-    s0 = ((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10));
-    maj = (a & b) ^ (a & c) ^ (b & c);
-    t2 = s0 + maj;
-    hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
-    s1 = ((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7));
-    ch = (e & f) ^ ((e ^ 0xffffffff) & g);
-    t1 = hh + s1 + ch + 0x0fc19dc6 + w18;
-    s0 = ((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10));
-    maj = (a & b) ^ (a & c) ^ (b & c);
-    t2 = s0 + maj;
-    hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
-    s1 = ((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7));
-    ch = (e & f) ^ ((e ^ 0xffffffff) & g);
-    t1 = hh + s1 + ch + 0x240ca1cc + w19;
-    s0 = ((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10));
-    maj = (a & b) ^ (a & c) ^ (b & c);
-    t2 = s0 + maj;
-    hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
-    s1 = ((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7));
-    ch = (e & f) ^ ((e ^ 0xffffffff) & g);
-    t1 = hh + s1 + ch + 0x2de92c6f + w20;
-    s0 = ((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10));
-    maj = (a & b) ^ (a & c) ^ (b & c);
-    t2 = s0 + maj;
-    hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
-    s1 = ((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7));
-    ch = (e & f) ^ ((e ^ 0xffffffff) & g);
-    t1 = hh + s1 + ch + 0x4a7484aa + w21;
-    s0 = ((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10));
-    maj = (a & b) ^ (a & c) ^ (b & c);
-    t2 = s0 + maj;
-    hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
-    s1 = ((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7));
-    ch = (e & f) ^ ((e ^ 0xffffffff) & g);
-    t1 = hh + s1 + ch + 0x5cb0a9dc + w22;
-    s0 = ((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10));
-    maj = (a & b) ^ (a & c) ^ (b & c);
-    t2 = s0 + maj;
-    hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
-    s1 = ((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7));
-    ch = (e & f) ^ ((e ^ 0xffffffff) & g);
-    t1 = hh + s1 + ch + 0x76f988da + w23;
-    s0 = ((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10));
-    maj = (a & b) ^ (a & c) ^ (b & c);
-    t2 = s0 + maj;
-    hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
-    s1 = ((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7));
-    ch = (e & f) ^ ((e ^ 0xffffffff) & g);
-    t1 = hh + s1 + ch + 0x983e5152 + w24;
-    s0 = ((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10));
-    maj = (a & b) ^ (a & c) ^ (b & c);
-    t2 = s0 + maj;
-    hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
-    s1 = ((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7));
-    ch = (e & f) ^ ((e ^ 0xffffffff) & g);
-    t1 = hh + s1 + ch + 0xa831c66d + w25;
-    s0 = ((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10));
-    maj = (a & b) ^ (a & c) ^ (b & c);
-    t2 = s0 + maj;
-    hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
-    s1 = ((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7));
-    ch = (e & f) ^ ((e ^ 0xffffffff) & g);
-    t1 = hh + s1 + ch + 0xb00327c8 + w26;
-    s0 = ((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10));
-    maj = (a & b) ^ (a & c) ^ (b & c);
-    t2 = s0 + maj;
-    hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
-    s1 = ((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7));
-    ch = (e & f) ^ ((e ^ 0xffffffff) & g);
-    t1 = hh + s1 + ch + 0xbf597fc7 + w27;
-    s0 = ((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10));
-    maj = (a & b) ^ (a & c) ^ (b & c);
-    t2 = s0 + maj;
-    hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
-    s1 = ((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7));
-    ch = (e & f) ^ ((e ^ 0xffffffff) & g);
-    t1 = hh + s1 + ch + 0xc6e00bf3 + w28;
-    s0 = ((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10));
-    maj = (a & b) ^ (a & c) ^ (b & c);
-    t2 = s0 + maj;
-    hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
-    s1 = ((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7));
-    ch = (e & f) ^ ((e ^ 0xffffffff) & g);
-    t1 = hh + s1 + ch + 0xd5a79147 + w29;
-    s0 = ((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10));
-    maj = (a & b) ^ (a & c) ^ (b & c);
-    t2 = s0 + maj;
-    hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
-    s1 = ((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7));
-    ch = (e & f) ^ ((e ^ 0xffffffff) & g);
-    t1 = hh + s1 + ch + 0x06ca6351 + w30;
-    s0 = ((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10));
-    maj = (a & b) ^ (a & c) ^ (b & c);
-    t2 = s0 + maj;
-    hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
-    s1 = ((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7));
-    ch = (e & f) ^ ((e ^ 0xffffffff) & g);
-    t1 = hh + s1 + ch + 0x14292967 + w31;
-    s0 = ((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10));
-    maj = (a & b) ^ (a & c) ^ (b & c);
-    t2 = s0 + maj;
-    hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
-    s1 = ((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7));
-    ch = (e & f) ^ ((e ^ 0xffffffff) & g);
-    t1 = hh + s1 + ch + 0x27b70a85 + w32;
-    s0 = ((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10));
-    maj = (a & b) ^ (a & c) ^ (b & c);
-    t2 = s0 + maj;
-    hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
-    s1 = ((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7));
-    ch = (e & f) ^ ((e ^ 0xffffffff) & g);
-    t1 = hh + s1 + ch + 0x2e1b2138 + w33;
-    s0 = ((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10));
-    maj = (a & b) ^ (a & c) ^ (b & c);
-    t2 = s0 + maj;
-    hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
-    s1 = ((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7));
-    ch = (e & f) ^ ((e ^ 0xffffffff) & g);
-    t1 = hh + s1 + ch + 0x4d2c6dfc + w34;
-    s0 = ((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10));
-    maj = (a & b) ^ (a & c) ^ (b & c);
-    t2 = s0 + maj;
-    hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
-    s1 = ((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7));
-    ch = (e & f) ^ ((e ^ 0xffffffff) & g);
-    t1 = hh + s1 + ch + 0x53380d13 + w35;
-    s0 = ((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10));
-    maj = (a & b) ^ (a & c) ^ (b & c);
-    t2 = s0 + maj;
-    hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
-    s1 = ((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7));
-    ch = (e & f) ^ ((e ^ 0xffffffff) & g);
-    t1 = hh + s1 + ch + 0x650a7354 + w36;
-    s0 = ((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10));
-    maj = (a & b) ^ (a & c) ^ (b & c);
-    t2 = s0 + maj;
-    hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
-    s1 = ((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7));
-    ch = (e & f) ^ ((e ^ 0xffffffff) & g);
-    t1 = hh + s1 + ch + 0x766a0abb + w37;
-    s0 = ((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10));
-    maj = (a & b) ^ (a & c) ^ (b & c);
-    t2 = s0 + maj;
-    hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
-    s1 = ((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7));
-    ch = (e & f) ^ ((e ^ 0xffffffff) & g);
-    t1 = hh + s1 + ch + 0x81c2c92e + w38;
-    s0 = ((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10));
-    maj = (a & b) ^ (a & c) ^ (b & c);
-    t2 = s0 + maj;
-    hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
-    s1 = ((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7));
-    ch = (e & f) ^ ((e ^ 0xffffffff) & g);
-    t1 = hh + s1 + ch + 0x92722c85 + w39;
-    s0 = ((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10));
-    maj = (a & b) ^ (a & c) ^ (b & c);
-    t2 = s0 + maj;
-    hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
-    s1 = ((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7));
-    ch = (e & f) ^ ((e ^ 0xffffffff) & g);
-    t1 = hh + s1 + ch + 0xa2bfe8a1 + w40;
-    s0 = ((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10));
-    maj = (a & b) ^ (a & c) ^ (b & c);
-    t2 = s0 + maj;
-    hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
-    s1 = ((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7));
-    ch = (e & f) ^ ((e ^ 0xffffffff) & g);
-    t1 = hh + s1 + ch + 0xa81a664b + w41;
-    s0 = ((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10));
-    maj = (a & b) ^ (a & c) ^ (b & c);
-    t2 = s0 + maj;
-    hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
-    s1 = ((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7));
-    ch = (e & f) ^ ((e ^ 0xffffffff) & g);
-    t1 = hh + s1 + ch + 0xc24b8b70 + w42;
-    s0 = ((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10));
-    maj = (a & b) ^ (a & c) ^ (b & c);
-    t2 = s0 + maj;
-    hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
-    s1 = ((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7));
-    ch = (e & f) ^ ((e ^ 0xffffffff) & g);
-    t1 = hh + s1 + ch + 0xc76c51a3 + w43;
-    s0 = ((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10));
-    maj = (a & b) ^ (a & c) ^ (b & c);
-    t2 = s0 + maj;
-    hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
-    s1 = ((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7));
-    ch = (e & f) ^ ((e ^ 0xffffffff) & g);
-    t1 = hh + s1 + ch + 0xd192e819 + w44;
-    s0 = ((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10));
-    maj = (a & b) ^ (a & c) ^ (b & c);
-    t2 = s0 + maj;
-    hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
-    s1 = ((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7));
-    ch = (e & f) ^ ((e ^ 0xffffffff) & g);
-    t1 = hh + s1 + ch + 0xd6990624 + w45;
-    s0 = ((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10));
-    maj = (a & b) ^ (a & c) ^ (b & c);
-    t2 = s0 + maj;
-    hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
-    s1 = ((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7));
-    ch = (e & f) ^ ((e ^ 0xffffffff) & g);
-    t1 = hh + s1 + ch + 0xf40e3585 + w46;
-    s0 = ((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10));
-    maj = (a & b) ^ (a & c) ^ (b & c);
-    t2 = s0 + maj;
-    hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
-    s1 = ((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7));
-    ch = (e & f) ^ ((e ^ 0xffffffff) & g);
-    t1 = hh + s1 + ch + 0x106aa070 + w47;
-    s0 = ((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10));
-    maj = (a & b) ^ (a & c) ^ (b & c);
-    t2 = s0 + maj;
-    hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
-    s1 = ((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7));
-    ch = (e & f) ^ ((e ^ 0xffffffff) & g);
-    t1 = hh + s1 + ch + 0x19a4c116 + w48;
-    s0 = ((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10));
-    maj = (a & b) ^ (a & c) ^ (b & c);
-    t2 = s0 + maj;
-    hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
-    s1 = ((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7));
-    ch = (e & f) ^ ((e ^ 0xffffffff) & g);
-    t1 = hh + s1 + ch + 0x1e376c08 + w49;
-    s0 = ((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10));
-    maj = (a & b) ^ (a & c) ^ (b & c);
-    t2 = s0 + maj;
-    hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
-    s1 = ((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7));
-    ch = (e & f) ^ ((e ^ 0xffffffff) & g);
-    t1 = hh + s1 + ch + 0x2748774c + w50;
-    s0 = ((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10));
-    maj = (a & b) ^ (a & c) ^ (b & c);
-    t2 = s0 + maj;
-    hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
-    s1 = ((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7));
-    ch = (e & f) ^ ((e ^ 0xffffffff) & g);
-    t1 = hh + s1 + ch + 0x34b0bcb5 + w51;
-    s0 = ((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10));
-    maj = (a & b) ^ (a & c) ^ (b & c);
-    t2 = s0 + maj;
-    hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
-    s1 = ((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7));
-    ch = (e & f) ^ ((e ^ 0xffffffff) & g);
-    t1 = hh + s1 + ch + 0x391c0cb3 + w52;
-    s0 = ((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10));
-    maj = (a & b) ^ (a & c) ^ (b & c);
-    t2 = s0 + maj;
-    hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
-    s1 = ((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7));
-    ch = (e & f) ^ ((e ^ 0xffffffff) & g);
-    t1 = hh + s1 + ch + 0x4ed8aa4a + w53;
-    s0 = ((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10));
-    maj = (a & b) ^ (a & c) ^ (b & c);
-    t2 = s0 + maj;
-    hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
-    s1 = ((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7));
-    ch = (e & f) ^ ((e ^ 0xffffffff) & g);
-    t1 = hh + s1 + ch + 0x5b9cca4f + w54;
-    s0 = ((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10));
-    maj = (a & b) ^ (a & c) ^ (b & c);
-    t2 = s0 + maj;
-    hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
-    s1 = ((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7));
-    ch = (e & f) ^ ((e ^ 0xffffffff) & g);
-    t1 = hh + s1 + ch + 0x682e6ff3 + w55;
-    s0 = ((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10));
-    maj = (a & b) ^ (a & c) ^ (b & c);
-    t2 = s0 + maj;
-    hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
-    s1 = ((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7));
-    ch = (e & f) ^ ((e ^ 0xffffffff) & g);
-    t1 = hh + s1 + ch + 0x748f82ee + w56;
-    s0 = ((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10));
-    maj = (a & b) ^ (a & c) ^ (b & c);
-    t2 = s0 + maj;
-    hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
-    s1 = ((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7));
-    ch = (e & f) ^ ((e ^ 0xffffffff) & g);
-    t1 = hh + s1 + ch + 0x78a5636f + w57;
-    s0 = ((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10));
-    maj = (a & b) ^ (a & c) ^ (b & c);
-    t2 = s0 + maj;
-    hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
-    s1 = ((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7));
-    ch = (e & f) ^ ((e ^ 0xffffffff) & g);
-    t1 = hh + s1 + ch + 0x84c87814 + w58;
-    s0 = ((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10));
-    maj = (a & b) ^ (a & c) ^ (b & c);
-    t2 = s0 + maj;
-    hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
-    s1 = ((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7));
-    ch = (e & f) ^ ((e ^ 0xffffffff) & g);
-    t1 = hh + s1 + ch + 0x8cc70208 + w59;
-    s0 = ((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10));
-    maj = (a & b) ^ (a & c) ^ (b & c);
-    t2 = s0 + maj;
-    hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
-    s1 = ((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7));
-    ch = (e & f) ^ ((e ^ 0xffffffff) & g);
-    t1 = hh + s1 + ch + 0x90befffa + w60;
-    s0 = ((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10));
-    maj = (a & b) ^ (a & c) ^ (b & c);
-    t2 = s0 + maj;
-    hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
-    s1 = ((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7));
-    ch = (e & f) ^ ((e ^ 0xffffffff) & g);
-    t1 = hh + s1 + ch + 0xa4506ceb + w61;
-    s0 = ((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10));
-    maj = (a & b) ^ (a & c) ^ (b & c);
-    t2 = s0 + maj;
-    hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
-    s1 = ((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7));
-    ch = (e & f) ^ ((e ^ 0xffffffff) & g);
-    t1 = hh + s1 + ch + 0xbef9a3f7 + w62;
-    s0 = ((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10));
-    maj = (a & b) ^ (a & c) ^ (b & c);
-    t2 = s0 + maj;
-    hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
-    s1 = ((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7));
-    ch = (e & f) ^ ((e ^ 0xffffffff) & g);
-    t1 = hh + s1 + ch + 0xc67178f2 + w63;
-    s0 = ((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10));
-    maj = (a & b) ^ (a & c) ^ (b & c);
-    t2 = s0 + maj;
-    hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
+    ewil_sha:wk[0] = w0 + ewil_sha:k[0];
+    ewil_sha:wk[1] = w1 + ewil_sha:k[1];
+    ewil_sha:wk[2] = w2 + ewil_sha:k[2];
+    ewil_sha:wk[3] = w3 + ewil_sha:k[3];
+    ewil_sha:wk[4] = w4 + ewil_sha:k[4];
+    ewil_sha:wk[5] = w5 + ewil_sha:k[5];
+    ewil_sha:wk[6] = w6 + ewil_sha:k[6];
+    ewil_sha:wk[7] = w7 + ewil_sha:k[7];
+    ewil_sha:wk[8] = w8 + ewil_sha:k[8];
+    ewil_sha:wk[9] = w9 + ewil_sha:k[9];
+    ewil_sha:wk[10] = w10 + ewil_sha:k[10];
+    ewil_sha:wk[11] = w11 + ewil_sha:k[11];
+    ewil_sha:wk[12] = w12 + ewil_sha:k[12];
+    ewil_sha:wk[13] = w13 + ewil_sha:k[13];
+    ewil_sha:wk[14] = w14 + ewil_sha:k[14];
+    ewil_sha:wk[15] = w15 + ewil_sha:k[15];
+    ewil_sha:wk[16] = w16 + ewil_sha:k[16];
+    ewil_sha:wk[17] = w17 + ewil_sha:k[17];
+    ewil_sha:wk[18] = w18 + ewil_sha:k[18];
+    ewil_sha:wk[19] = w19 + ewil_sha:k[19];
+    ewil_sha:wk[20] = w20 + ewil_sha:k[20];
+    ewil_sha:wk[21] = w21 + ewil_sha:k[21];
+    ewil_sha:wk[22] = w22 + ewil_sha:k[22];
+    ewil_sha:wk[23] = w23 + ewil_sha:k[23];
+    ewil_sha:wk[24] = w24 + ewil_sha:k[24];
+    ewil_sha:wk[25] = w25 + ewil_sha:k[25];
+    ewil_sha:wk[26] = w26 + ewil_sha:k[26];
+    ewil_sha:wk[27] = w27 + ewil_sha:k[27];
+    ewil_sha:wk[28] = w28 + ewil_sha:k[28];
+    ewil_sha:wk[29] = w29 + ewil_sha:k[29];
+    ewil_sha:wk[30] = w30 + ewil_sha:k[30];
+    ewil_sha:wk[31] = w31 + ewil_sha:k[31];
+    ewil_sha:wk[32] = w32 + ewil_sha:k[32];
+    ewil_sha:wk[33] = w33 + ewil_sha:k[33];
+    ewil_sha:wk[34] = w34 + ewil_sha:k[34];
+    ewil_sha:wk[35] = w35 + ewil_sha:k[35];
+    ewil_sha:wk[36] = w36 + ewil_sha:k[36];
+    ewil_sha:wk[37] = w37 + ewil_sha:k[37];
+    ewil_sha:wk[38] = w38 + ewil_sha:k[38];
+    ewil_sha:wk[39] = w39 + ewil_sha:k[39];
+    ewil_sha:wk[40] = w40 + ewil_sha:k[40];
+    ewil_sha:wk[41] = w41 + ewil_sha:k[41];
+    ewil_sha:wk[42] = w42 + ewil_sha:k[42];
+    ewil_sha:wk[43] = w43 + ewil_sha:k[43];
+    ewil_sha:wk[44] = w44 + ewil_sha:k[44];
+    ewil_sha:wk[45] = w45 + ewil_sha:k[45];
+    ewil_sha:wk[46] = w46 + ewil_sha:k[46];
+    ewil_sha:wk[47] = w47 + ewil_sha:k[47];
+    ewil_sha:wk[48] = w48 + ewil_sha:k[48];
+    ewil_sha:wk[49] = w49 + ewil_sha:k[49];
+    ewil_sha:wk[50] = w50 + ewil_sha:k[50];
+    ewil_sha:wk[51] = w51 + ewil_sha:k[51];
+    ewil_sha:wk[52] = w52 + ewil_sha:k[52];
+    ewil_sha:wk[53] = w53 + ewil_sha:k[53];
+    ewil_sha:wk[54] = w54 + ewil_sha:k[54];
+    ewil_sha:wk[55] = w55 + ewil_sha:k[55];
+    ewil_sha:wk[56] = w56 + ewil_sha:k[56];
+    ewil_sha:wk[57] = w57 + ewil_sha:k[57];
+    ewil_sha:wk[58] = w58 + ewil_sha:k[58];
+    ewil_sha:wk[59] = w59 + ewil_sha:k[59];
+    ewil_sha:wk[60] = w60 + ewil_sha:k[60];
+    ewil_sha:wk[61] = w61 + ewil_sha:k[61];
+    ewil_sha:wk[62] = w62 + ewil_sha:k[62];
+    ewil_sha:wk[63] = w63 + ewil_sha:k[63];
+    pwk = ewil_sha:wk*adr;
+    po1 = ewil_sha:out1*adr;
+    po2 = ewil_sha:out2*adr;
+    ::nasm::{
+        mov eax, [c]
+        pinsrd xmm1, eax, 3
+        mov eax, [d]
+        pinsrd xmm1, eax, 2
+        mov eax, [g]
+        pinsrd xmm1, eax, 1
+        mov eax, [hh]
+        pinsrd xmm1, eax, 0
+        mov eax, [a]
+        pinsrd xmm2, eax, 3
+        mov eax, [b]
+        pinsrd xmm2, eax, 2
+        mov eax, [e]
+        pinsrd xmm2, eax, 1
+        mov eax, [f]
+        pinsrd xmm2, eax, 0
+        mov rax, [pwk]
+        movdqu xmm0, [rax+0]
+        sha256rnds2 xmm1, xmm2, xmm0
+        movdqu xmm0, [rax+8]
+        sha256rnds2 xmm2, xmm1, xmm0
+        movdqu xmm0, [rax+16]
+        sha256rnds2 xmm1, xmm2, xmm0
+        movdqu xmm0, [rax+24]
+        sha256rnds2 xmm2, xmm1, xmm0
+        movdqu xmm0, [rax+32]
+        sha256rnds2 xmm1, xmm2, xmm0
+        movdqu xmm0, [rax+40]
+        sha256rnds2 xmm2, xmm1, xmm0
+        movdqu xmm0, [rax+48]
+        sha256rnds2 xmm1, xmm2, xmm0
+        movdqu xmm0, [rax+56]
+        sha256rnds2 xmm2, xmm1, xmm0
+        movdqu xmm0, [rax+64]
+        sha256rnds2 xmm1, xmm2, xmm0
+        movdqu xmm0, [rax+72]
+        sha256rnds2 xmm2, xmm1, xmm0
+        movdqu xmm0, [rax+80]
+        sha256rnds2 xmm1, xmm2, xmm0
+        movdqu xmm0, [rax+88]
+        sha256rnds2 xmm2, xmm1, xmm0
+        movdqu xmm0, [rax+96]
+        sha256rnds2 xmm1, xmm2, xmm0
+        movdqu xmm0, [rax+104]
+        sha256rnds2 xmm2, xmm1, xmm0
+        movdqu xmm0, [rax+112]
+        sha256rnds2 xmm1, xmm2, xmm0
+        movdqu xmm0, [rax+120]
+        sha256rnds2 xmm2, xmm1, xmm0
+        movdqu xmm0, [rax+128]
+        sha256rnds2 xmm1, xmm2, xmm0
+        movdqu xmm0, [rax+136]
+        sha256rnds2 xmm2, xmm1, xmm0
+        movdqu xmm0, [rax+144]
+        sha256rnds2 xmm1, xmm2, xmm0
+        movdqu xmm0, [rax+152]
+        sha256rnds2 xmm2, xmm1, xmm0
+        movdqu xmm0, [rax+160]
+        sha256rnds2 xmm1, xmm2, xmm0
+        movdqu xmm0, [rax+168]
+        sha256rnds2 xmm2, xmm1, xmm0
+        movdqu xmm0, [rax+176]
+        sha256rnds2 xmm1, xmm2, xmm0
+        movdqu xmm0, [rax+184]
+        sha256rnds2 xmm2, xmm1, xmm0
+        movdqu xmm0, [rax+192]
+        sha256rnds2 xmm1, xmm2, xmm0
+        movdqu xmm0, [rax+200]
+        sha256rnds2 xmm2, xmm1, xmm0
+        movdqu xmm0, [rax+208]
+        sha256rnds2 xmm1, xmm2, xmm0
+        movdqu xmm0, [rax+216]
+        sha256rnds2 xmm2, xmm1, xmm0
+        movdqu xmm0, [rax+224]
+        sha256rnds2 xmm1, xmm2, xmm0
+        movdqu xmm0, [rax+232]
+        sha256rnds2 xmm2, xmm1, xmm0
+        movdqu xmm0, [rax+240]
+        sha256rnds2 xmm1, xmm2, xmm0
+        movdqu xmm0, [rax+248]
+        sha256rnds2 xmm2, xmm1, xmm0
+        mov rax, [po1]
+        movdqu [rax], xmm1
+        mov rax, [po2]
+        movdqu [rax], xmm2
+    }
+    a = ewil_sha:out2[3];
+    b = ewil_sha:out2[2];
+    c = ewil_sha:out1[3];
+    d = ewil_sha:out1[2];
+    e = ewil_sha:out2[1];
+    f = ewil_sha:out2[0];
+    g = ewil_sha:out1[1];
+    hh = ewil_sha:out1[0];
     ewil_sha:h[0] = ewil_sha:h[0] + a; ewil_sha:h[1] = ewil_sha:h[1] + b;
     ewil_sha:h[2] = ewil_sha:h[2] + c; ewil_sha:h[3] = ewil_sha:h[3] + d;
     ewil_sha:h[4] = ewil_sha:h[4] + e; ewil_sha:h[5] = ewil_sha:h[5] + f;
