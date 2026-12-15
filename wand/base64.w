@@ -81,6 +81,11 @@ fn enc_fd(u64 fd, u64 wrap) -> u64 {
     u64 b1 = 0;
     u64 b2 = 0;
     u64 aligned = 0;
+    u64 qpl = 0;
+    u64 runq = 0;
+    u64 avail = 0;
+    u64 fit = 0;
+    u64 qq = 0;
     i64 n = 0;
     if (wrap == 0 || (wrap % 4) == 0) { aligned = 1; }
     while (1) {
@@ -94,98 +99,76 @@ fn enc_fd(u64 fd, u64 wrap) -> u64 {
         total = pendn + (u64)n;
         g = 0;
         if (aligned == 1) {
-            while (g + 12 <= total) {
-                if (on >= 262120) {
-                    write_all_out(ob*adr, on);
-                    on = 0;
-                }
-                b0 = (u64)buf[g + 0];
-                b1 = (u64)buf[g + 0 + 1];
-                b2 = (u64)buf[g + 0 + 2];
-                ob[on] = tab[b0 >> 2];
-                ob[on + 1] = tab[((b0 & 3) << 4) | (b1 >> 4)];
-                ob[on + 2] = tab[((b1 & 15) << 2) | (b2 >> 6)];
-                ob[on + 3] = tab[b2 & 63];
-                on = on + 4;
-                if (wrap > 0) {
-                    col = col + 4;
-                    if (col == wrap) {
-                        ob[on] = 10;
-                        on = on + 1;
-                        col = 0;
-                    }
-                }
-                b0 = (u64)buf[g + 3];
-                b1 = (u64)buf[g + 3 + 1];
-                b2 = (u64)buf[g + 3 + 2];
-                ob[on] = tab[b0 >> 2];
-                ob[on + 1] = tab[((b0 & 3) << 4) | (b1 >> 4)];
-                ob[on + 2] = tab[((b1 & 15) << 2) | (b2 >> 6)];
-                ob[on + 3] = tab[b2 & 63];
-                on = on + 4;
-                if (wrap > 0) {
-                    col = col + 4;
-                    if (col == wrap) {
-                        ob[on] = 10;
-                        on = on + 1;
-                        col = 0;
-                    }
-                }
-                b0 = (u64)buf[g + 6];
-                b1 = (u64)buf[g + 6 + 1];
-                b2 = (u64)buf[g + 6 + 2];
-                ob[on] = tab[b0 >> 2];
-                ob[on + 1] = tab[((b0 & 3) << 4) | (b1 >> 4)];
-                ob[on + 2] = tab[((b1 & 15) << 2) | (b2 >> 6)];
-                ob[on + 3] = tab[b2 & 63];
-                on = on + 4;
-                if (wrap > 0) {
-                    col = col + 4;
-                    if (col == wrap) {
-                        ob[on] = 10;
-                        on = on + 1;
-                        col = 0;
-                    }
-                }
-                b0 = (u64)buf[g + 9];
-                b1 = (u64)buf[g + 9 + 1];
-                b2 = (u64)buf[g + 9 + 2];
-                ob[on] = tab[b0 >> 2];
-                ob[on + 1] = tab[((b0 & 3) << 4) | (b1 >> 4)];
-                ob[on + 2] = tab[((b1 & 15) << 2) | (b2 >> 6)];
-                ob[on + 3] = tab[b2 & 63];
-                on = on + 4;
-                if (wrap > 0) {
-                    col = col + 4;
-                    if (col == wrap) {
-                        ob[on] = 10;
-                        on = on + 1;
-                        col = 0;
-                    }
-                }
-                g = g + 12;
-            }
+            if (wrap > 0) { qpl = wrap / 4; }
             while (g + 3 <= total) {
-                b0 = (u64)buf[g];
-                b1 = (u64)buf[g + 1];
-                b2 = (u64)buf[g + 2];
-                ob[on] = tab[b0 >> 2];
-                ob[on + 1] = tab[((b0 & 3) << 4) | (b1 >> 4)];
-                ob[on + 2] = tab[((b1 & 15) << 2) | (b2 >> 6)];
-                ob[on + 3] = tab[b2 & 63];
-                on = on + 4;
-                g = g + 3;
-                if (wrap > 0) {
-                    col = col + 4;
-                    if (col == wrap) {
-                        ob[on] = 10;
-                        on = on + 1;
-                        col = 0;
-                    }
+                avail = (total - g) / 3;
+                runq = avail;
+                if (qpl > 0) {
+                    runq = qpl - col / 4;
+                    if (runq > avail) { runq = avail; }
                 }
-                if (on >= 262136) {
+                if (on > 262130) {
                     write_all_out(ob*adr, on);
                     on = 0;
+                }
+                if (on + runq * 4 + 1 > 262144) {
+                    fit = (262144 - 8 - on) / 4;
+                    if (runq > fit) { runq = fit; }
+                }
+                qq = 0;
+                while (qq + 4 <= runq) {
+                    b0 = (u64)buf[g + 0];
+                    b1 = (u64)buf[g + 0 + 1];
+                    b2 = (u64)buf[g + 0 + 2];
+                    ob[on] = tab[b0 >> 2];
+                    ob[on + 1] = tab[((b0 & 3) << 4) | (b1 >> 4)];
+                    ob[on + 2] = tab[((b1 & 15) << 2) | (b2 >> 6)];
+                    ob[on + 3] = tab[b2 & 63];
+                    on = on + 4;
+                    b0 = (u64)buf[g + 3];
+                    b1 = (u64)buf[g + 3 + 1];
+                    b2 = (u64)buf[g + 3 + 2];
+                    ob[on] = tab[b0 >> 2];
+                    ob[on + 1] = tab[((b0 & 3) << 4) | (b1 >> 4)];
+                    ob[on + 2] = tab[((b1 & 15) << 2) | (b2 >> 6)];
+                    ob[on + 3] = tab[b2 & 63];
+                    on = on + 4;
+                    b0 = (u64)buf[g + 6];
+                    b1 = (u64)buf[g + 6 + 1];
+                    b2 = (u64)buf[g + 6 + 2];
+                    ob[on] = tab[b0 >> 2];
+                    ob[on + 1] = tab[((b0 & 3) << 4) | (b1 >> 4)];
+                    ob[on + 2] = tab[((b1 & 15) << 2) | (b2 >> 6)];
+                    ob[on + 3] = tab[b2 & 63];
+                    on = on + 4;
+                    b0 = (u64)buf[g + 9];
+                    b1 = (u64)buf[g + 9 + 1];
+                    b2 = (u64)buf[g + 9 + 2];
+                    ob[on] = tab[b0 >> 2];
+                    ob[on + 1] = tab[((b0 & 3) << 4) | (b1 >> 4)];
+                    ob[on + 2] = tab[((b1 & 15) << 2) | (b2 >> 6)];
+                    ob[on + 3] = tab[b2 & 63];
+                    on = on + 4;
+                    g = g + 12;
+                    qq = qq + 4;
+                }
+                while (qq < runq) {
+                    b0 = (u64)buf[g];
+                    b1 = (u64)buf[g + 1];
+                    b2 = (u64)buf[g + 2];
+                    ob[on] = tab[b0 >> 2];
+                    ob[on + 1] = tab[((b0 & 3) << 4) | (b1 >> 4)];
+                    ob[on + 2] = tab[((b1 & 15) << 2) | (b2 >> 6)];
+                    ob[on + 3] = tab[b2 & 63];
+                    on = on + 4;
+                    g = g + 3;
+                    qq = qq + 1;
+                }
+                col = col + runq * 4;
+                if (qpl > 0 && col == wrap) {
+                    ob[on] = 10;
+                    on = on + 1;
+                    col = 0;
                 }
             }
         } else {
