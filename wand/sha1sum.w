@@ -245,13 +245,8 @@ fn sha1_block() {
         movdqu [rax+304], xmm4
     }
     a = ewil_sha1:h[0]; b = ewil_sha1:h[1]; c = ewil_sha1:h[2]; d = ewil_sha1:h[3]; e = ewil_sha1:h[4];
-    pmv = ewil_sha1:mv*adr;
     pout = ewil_sha1:out1*adr;
-    tmp = ((a << 30) | (a >> 2));
-    ewil_sha1:mv[3] = e + ewil_sha1:w[0];
-    ewil_sha1:mv[2] = ewil_sha1:w[1];
-    ewil_sha1:mv[1] = ewil_sha1:w[2];
-    ewil_sha1:mv[0] = ewil_sha1:w[3];
+    tmp = e;
     ::nasm::{
         mov eax, [a]
         pinsrd xmm1, eax, 3
@@ -261,483 +256,208 @@ fn sha1_block() {
         pinsrd xmm1, eax, 1
         mov eax, [d]
         pinsrd xmm1, eax, 0
-        mov rax, [pmv]
-        movdqu xmm2, [rax]
+        mov r10, [pw]
+        mov r8d, [e]
+        movdqu xmm2, [r10+0]
+        pshufd xmm2, xmm2, 27
+        pshufd xmm3, xmm1, 27
+        movd edx, xmm3
+        rol edx, 30
+        mov eax, [r10+0]
+        add eax, r8d
+        pinsrd xmm2, eax, 3
+        mov r8d, edx
         sha1rnds4 xmm1, xmm2, 0
-        mov rax, [pout]
-        movdqu [rax], xmm1
-    }
-    a = ewil_sha1:out1[3];
-    b = ewil_sha1:out1[2];
-    c = ewil_sha1:out1[1];
-    d = ewil_sha1:out1[0];
-    e = tmp;
-    tmp = ((a << 30) | (a >> 2));
-    ewil_sha1:mv[3] = e + ewil_sha1:w[4];
-    ewil_sha1:mv[2] = ewil_sha1:w[5];
-    ewil_sha1:mv[1] = ewil_sha1:w[6];
-    ewil_sha1:mv[0] = ewil_sha1:w[7];
-    ::nasm::{
-        mov eax, [a]
-        pinsrd xmm1, eax, 3
-        mov eax, [b]
-        pinsrd xmm1, eax, 2
-        mov eax, [c]
-        pinsrd xmm1, eax, 1
-        mov eax, [d]
-        pinsrd xmm1, eax, 0
-        mov rax, [pmv]
-        movdqu xmm2, [rax]
+        movdqu xmm2, [r10+16]
+        pshufd xmm2, xmm2, 27
+        pshufd xmm3, xmm1, 27
+        movd edx, xmm3
+        rol edx, 30
+        mov eax, [r10+16]
+        add eax, r8d
+        pinsrd xmm2, eax, 3
+        mov r8d, edx
         sha1rnds4 xmm1, xmm2, 0
-        mov rax, [pout]
-        movdqu [rax], xmm1
-    }
-    a = ewil_sha1:out1[3];
-    b = ewil_sha1:out1[2];
-    c = ewil_sha1:out1[1];
-    d = ewil_sha1:out1[0];
-    e = tmp;
-    tmp = ((a << 30) | (a >> 2));
-    ewil_sha1:mv[3] = e + ewil_sha1:w[8];
-    ewil_sha1:mv[2] = ewil_sha1:w[9];
-    ewil_sha1:mv[1] = ewil_sha1:w[10];
-    ewil_sha1:mv[0] = ewil_sha1:w[11];
-    ::nasm::{
-        mov eax, [a]
-        pinsrd xmm1, eax, 3
-        mov eax, [b]
-        pinsrd xmm1, eax, 2
-        mov eax, [c]
-        pinsrd xmm1, eax, 1
-        mov eax, [d]
-        pinsrd xmm1, eax, 0
-        mov rax, [pmv]
-        movdqu xmm2, [rax]
+        movdqu xmm2, [r10+32]
+        pshufd xmm2, xmm2, 27
+        pshufd xmm3, xmm1, 27
+        movd edx, xmm3
+        rol edx, 30
+        mov eax, [r10+32]
+        add eax, r8d
+        pinsrd xmm2, eax, 3
+        mov r8d, edx
         sha1rnds4 xmm1, xmm2, 0
-        mov rax, [pout]
-        movdqu [rax], xmm1
-    }
-    a = ewil_sha1:out1[3];
-    b = ewil_sha1:out1[2];
-    c = ewil_sha1:out1[1];
-    d = ewil_sha1:out1[0];
-    e = tmp;
-    tmp = ((a << 30) | (a >> 2));
-    ewil_sha1:mv[3] = e + ewil_sha1:w[12];
-    ewil_sha1:mv[2] = ewil_sha1:w[13];
-    ewil_sha1:mv[1] = ewil_sha1:w[14];
-    ewil_sha1:mv[0] = ewil_sha1:w[15];
-    ::nasm::{
-        mov eax, [a]
-        pinsrd xmm1, eax, 3
-        mov eax, [b]
-        pinsrd xmm1, eax, 2
-        mov eax, [c]
-        pinsrd xmm1, eax, 1
-        mov eax, [d]
-        pinsrd xmm1, eax, 0
-        mov rax, [pmv]
-        movdqu xmm2, [rax]
+        movdqu xmm2, [r10+48]
+        pshufd xmm2, xmm2, 27
+        pshufd xmm3, xmm1, 27
+        movd edx, xmm3
+        rol edx, 30
+        mov eax, [r10+48]
+        add eax, r8d
+        pinsrd xmm2, eax, 3
+        mov r8d, edx
         sha1rnds4 xmm1, xmm2, 0
-        mov rax, [pout]
-        movdqu [rax], xmm1
-    }
-    a = ewil_sha1:out1[3];
-    b = ewil_sha1:out1[2];
-    c = ewil_sha1:out1[1];
-    d = ewil_sha1:out1[0];
-    e = tmp;
-    tmp = ((a << 30) | (a >> 2));
-    ewil_sha1:mv[3] = e + ewil_sha1:w[16];
-    ewil_sha1:mv[2] = ewil_sha1:w[17];
-    ewil_sha1:mv[1] = ewil_sha1:w[18];
-    ewil_sha1:mv[0] = ewil_sha1:w[19];
-    ::nasm::{
-        mov eax, [a]
-        pinsrd xmm1, eax, 3
-        mov eax, [b]
-        pinsrd xmm1, eax, 2
-        mov eax, [c]
-        pinsrd xmm1, eax, 1
-        mov eax, [d]
-        pinsrd xmm1, eax, 0
-        mov rax, [pmv]
-        movdqu xmm2, [rax]
+        movdqu xmm2, [r10+64]
+        pshufd xmm2, xmm2, 27
+        pshufd xmm3, xmm1, 27
+        movd edx, xmm3
+        rol edx, 30
+        mov eax, [r10+64]
+        add eax, r8d
+        pinsrd xmm2, eax, 3
+        mov r8d, edx
         sha1rnds4 xmm1, xmm2, 0
-        mov rax, [pout]
-        movdqu [rax], xmm1
-    }
-    a = ewil_sha1:out1[3];
-    b = ewil_sha1:out1[2];
-    c = ewil_sha1:out1[1];
-    d = ewil_sha1:out1[0];
-    e = tmp;
-    tmp = ((a << 30) | (a >> 2));
-    ewil_sha1:mv[3] = e + ewil_sha1:w[20];
-    ewil_sha1:mv[2] = ewil_sha1:w[21];
-    ewil_sha1:mv[1] = ewil_sha1:w[22];
-    ewil_sha1:mv[0] = ewil_sha1:w[23];
-    ::nasm::{
-        mov eax, [a]
-        pinsrd xmm1, eax, 3
-        mov eax, [b]
-        pinsrd xmm1, eax, 2
-        mov eax, [c]
-        pinsrd xmm1, eax, 1
-        mov eax, [d]
-        pinsrd xmm1, eax, 0
-        mov rax, [pmv]
-        movdqu xmm2, [rax]
+        movdqu xmm2, [r10+80]
+        pshufd xmm2, xmm2, 27
+        pshufd xmm3, xmm1, 27
+        movd edx, xmm3
+        rol edx, 30
+        mov eax, [r10+80]
+        add eax, r8d
+        pinsrd xmm2, eax, 3
+        mov r8d, edx
         sha1rnds4 xmm1, xmm2, 1
-        mov rax, [pout]
-        movdqu [rax], xmm1
-    }
-    a = ewil_sha1:out1[3];
-    b = ewil_sha1:out1[2];
-    c = ewil_sha1:out1[1];
-    d = ewil_sha1:out1[0];
-    e = tmp;
-    tmp = ((a << 30) | (a >> 2));
-    ewil_sha1:mv[3] = e + ewil_sha1:w[24];
-    ewil_sha1:mv[2] = ewil_sha1:w[25];
-    ewil_sha1:mv[1] = ewil_sha1:w[26];
-    ewil_sha1:mv[0] = ewil_sha1:w[27];
-    ::nasm::{
-        mov eax, [a]
-        pinsrd xmm1, eax, 3
-        mov eax, [b]
-        pinsrd xmm1, eax, 2
-        mov eax, [c]
-        pinsrd xmm1, eax, 1
-        mov eax, [d]
-        pinsrd xmm1, eax, 0
-        mov rax, [pmv]
-        movdqu xmm2, [rax]
+        movdqu xmm2, [r10+96]
+        pshufd xmm2, xmm2, 27
+        pshufd xmm3, xmm1, 27
+        movd edx, xmm3
+        rol edx, 30
+        mov eax, [r10+96]
+        add eax, r8d
+        pinsrd xmm2, eax, 3
+        mov r8d, edx
         sha1rnds4 xmm1, xmm2, 1
-        mov rax, [pout]
-        movdqu [rax], xmm1
-    }
-    a = ewil_sha1:out1[3];
-    b = ewil_sha1:out1[2];
-    c = ewil_sha1:out1[1];
-    d = ewil_sha1:out1[0];
-    e = tmp;
-    tmp = ((a << 30) | (a >> 2));
-    ewil_sha1:mv[3] = e + ewil_sha1:w[28];
-    ewil_sha1:mv[2] = ewil_sha1:w[29];
-    ewil_sha1:mv[1] = ewil_sha1:w[30];
-    ewil_sha1:mv[0] = ewil_sha1:w[31];
-    ::nasm::{
-        mov eax, [a]
-        pinsrd xmm1, eax, 3
-        mov eax, [b]
-        pinsrd xmm1, eax, 2
-        mov eax, [c]
-        pinsrd xmm1, eax, 1
-        mov eax, [d]
-        pinsrd xmm1, eax, 0
-        mov rax, [pmv]
-        movdqu xmm2, [rax]
+        movdqu xmm2, [r10+112]
+        pshufd xmm2, xmm2, 27
+        pshufd xmm3, xmm1, 27
+        movd edx, xmm3
+        rol edx, 30
+        mov eax, [r10+112]
+        add eax, r8d
+        pinsrd xmm2, eax, 3
+        mov r8d, edx
         sha1rnds4 xmm1, xmm2, 1
-        mov rax, [pout]
-        movdqu [rax], xmm1
-    }
-    a = ewil_sha1:out1[3];
-    b = ewil_sha1:out1[2];
-    c = ewil_sha1:out1[1];
-    d = ewil_sha1:out1[0];
-    e = tmp;
-    tmp = ((a << 30) | (a >> 2));
-    ewil_sha1:mv[3] = e + ewil_sha1:w[32];
-    ewil_sha1:mv[2] = ewil_sha1:w[33];
-    ewil_sha1:mv[1] = ewil_sha1:w[34];
-    ewil_sha1:mv[0] = ewil_sha1:w[35];
-    ::nasm::{
-        mov eax, [a]
-        pinsrd xmm1, eax, 3
-        mov eax, [b]
-        pinsrd xmm1, eax, 2
-        mov eax, [c]
-        pinsrd xmm1, eax, 1
-        mov eax, [d]
-        pinsrd xmm1, eax, 0
-        mov rax, [pmv]
-        movdqu xmm2, [rax]
+        movdqu xmm2, [r10+128]
+        pshufd xmm2, xmm2, 27
+        pshufd xmm3, xmm1, 27
+        movd edx, xmm3
+        rol edx, 30
+        mov eax, [r10+128]
+        add eax, r8d
+        pinsrd xmm2, eax, 3
+        mov r8d, edx
         sha1rnds4 xmm1, xmm2, 1
-        mov rax, [pout]
-        movdqu [rax], xmm1
-    }
-    a = ewil_sha1:out1[3];
-    b = ewil_sha1:out1[2];
-    c = ewil_sha1:out1[1];
-    d = ewil_sha1:out1[0];
-    e = tmp;
-    tmp = ((a << 30) | (a >> 2));
-    ewil_sha1:mv[3] = e + ewil_sha1:w[36];
-    ewil_sha1:mv[2] = ewil_sha1:w[37];
-    ewil_sha1:mv[1] = ewil_sha1:w[38];
-    ewil_sha1:mv[0] = ewil_sha1:w[39];
-    ::nasm::{
-        mov eax, [a]
-        pinsrd xmm1, eax, 3
-        mov eax, [b]
-        pinsrd xmm1, eax, 2
-        mov eax, [c]
-        pinsrd xmm1, eax, 1
-        mov eax, [d]
-        pinsrd xmm1, eax, 0
-        mov rax, [pmv]
-        movdqu xmm2, [rax]
+        movdqu xmm2, [r10+144]
+        pshufd xmm2, xmm2, 27
+        pshufd xmm3, xmm1, 27
+        movd edx, xmm3
+        rol edx, 30
+        mov eax, [r10+144]
+        add eax, r8d
+        pinsrd xmm2, eax, 3
+        mov r8d, edx
         sha1rnds4 xmm1, xmm2, 1
-        mov rax, [pout]
-        movdqu [rax], xmm1
-    }
-    a = ewil_sha1:out1[3];
-    b = ewil_sha1:out1[2];
-    c = ewil_sha1:out1[1];
-    d = ewil_sha1:out1[0];
-    e = tmp;
-    tmp = ((a << 30) | (a >> 2));
-    ewil_sha1:mv[3] = e + ewil_sha1:w[40];
-    ewil_sha1:mv[2] = ewil_sha1:w[41];
-    ewil_sha1:mv[1] = ewil_sha1:w[42];
-    ewil_sha1:mv[0] = ewil_sha1:w[43];
-    ::nasm::{
-        mov eax, [a]
-        pinsrd xmm1, eax, 3
-        mov eax, [b]
-        pinsrd xmm1, eax, 2
-        mov eax, [c]
-        pinsrd xmm1, eax, 1
-        mov eax, [d]
-        pinsrd xmm1, eax, 0
-        mov rax, [pmv]
-        movdqu xmm2, [rax]
+        movdqu xmm2, [r10+160]
+        pshufd xmm2, xmm2, 27
+        pshufd xmm3, xmm1, 27
+        movd edx, xmm3
+        rol edx, 30
+        mov eax, [r10+160]
+        add eax, r8d
+        pinsrd xmm2, eax, 3
+        mov r8d, edx
         sha1rnds4 xmm1, xmm2, 2
-        mov rax, [pout]
-        movdqu [rax], xmm1
-    }
-    a = ewil_sha1:out1[3];
-    b = ewil_sha1:out1[2];
-    c = ewil_sha1:out1[1];
-    d = ewil_sha1:out1[0];
-    e = tmp;
-    tmp = ((a << 30) | (a >> 2));
-    ewil_sha1:mv[3] = e + ewil_sha1:w[44];
-    ewil_sha1:mv[2] = ewil_sha1:w[45];
-    ewil_sha1:mv[1] = ewil_sha1:w[46];
-    ewil_sha1:mv[0] = ewil_sha1:w[47];
-    ::nasm::{
-        mov eax, [a]
-        pinsrd xmm1, eax, 3
-        mov eax, [b]
-        pinsrd xmm1, eax, 2
-        mov eax, [c]
-        pinsrd xmm1, eax, 1
-        mov eax, [d]
-        pinsrd xmm1, eax, 0
-        mov rax, [pmv]
-        movdqu xmm2, [rax]
+        movdqu xmm2, [r10+176]
+        pshufd xmm2, xmm2, 27
+        pshufd xmm3, xmm1, 27
+        movd edx, xmm3
+        rol edx, 30
+        mov eax, [r10+176]
+        add eax, r8d
+        pinsrd xmm2, eax, 3
+        mov r8d, edx
         sha1rnds4 xmm1, xmm2, 2
-        mov rax, [pout]
-        movdqu [rax], xmm1
-    }
-    a = ewil_sha1:out1[3];
-    b = ewil_sha1:out1[2];
-    c = ewil_sha1:out1[1];
-    d = ewil_sha1:out1[0];
-    e = tmp;
-    tmp = ((a << 30) | (a >> 2));
-    ewil_sha1:mv[3] = e + ewil_sha1:w[48];
-    ewil_sha1:mv[2] = ewil_sha1:w[49];
-    ewil_sha1:mv[1] = ewil_sha1:w[50];
-    ewil_sha1:mv[0] = ewil_sha1:w[51];
-    ::nasm::{
-        mov eax, [a]
-        pinsrd xmm1, eax, 3
-        mov eax, [b]
-        pinsrd xmm1, eax, 2
-        mov eax, [c]
-        pinsrd xmm1, eax, 1
-        mov eax, [d]
-        pinsrd xmm1, eax, 0
-        mov rax, [pmv]
-        movdqu xmm2, [rax]
+        movdqu xmm2, [r10+192]
+        pshufd xmm2, xmm2, 27
+        pshufd xmm3, xmm1, 27
+        movd edx, xmm3
+        rol edx, 30
+        mov eax, [r10+192]
+        add eax, r8d
+        pinsrd xmm2, eax, 3
+        mov r8d, edx
         sha1rnds4 xmm1, xmm2, 2
-        mov rax, [pout]
-        movdqu [rax], xmm1
-    }
-    a = ewil_sha1:out1[3];
-    b = ewil_sha1:out1[2];
-    c = ewil_sha1:out1[1];
-    d = ewil_sha1:out1[0];
-    e = tmp;
-    tmp = ((a << 30) | (a >> 2));
-    ewil_sha1:mv[3] = e + ewil_sha1:w[52];
-    ewil_sha1:mv[2] = ewil_sha1:w[53];
-    ewil_sha1:mv[1] = ewil_sha1:w[54];
-    ewil_sha1:mv[0] = ewil_sha1:w[55];
-    ::nasm::{
-        mov eax, [a]
-        pinsrd xmm1, eax, 3
-        mov eax, [b]
-        pinsrd xmm1, eax, 2
-        mov eax, [c]
-        pinsrd xmm1, eax, 1
-        mov eax, [d]
-        pinsrd xmm1, eax, 0
-        mov rax, [pmv]
-        movdqu xmm2, [rax]
+        movdqu xmm2, [r10+208]
+        pshufd xmm2, xmm2, 27
+        pshufd xmm3, xmm1, 27
+        movd edx, xmm3
+        rol edx, 30
+        mov eax, [r10+208]
+        add eax, r8d
+        pinsrd xmm2, eax, 3
+        mov r8d, edx
         sha1rnds4 xmm1, xmm2, 2
-        mov rax, [pout]
-        movdqu [rax], xmm1
-    }
-    a = ewil_sha1:out1[3];
-    b = ewil_sha1:out1[2];
-    c = ewil_sha1:out1[1];
-    d = ewil_sha1:out1[0];
-    e = tmp;
-    tmp = ((a << 30) | (a >> 2));
-    ewil_sha1:mv[3] = e + ewil_sha1:w[56];
-    ewil_sha1:mv[2] = ewil_sha1:w[57];
-    ewil_sha1:mv[1] = ewil_sha1:w[58];
-    ewil_sha1:mv[0] = ewil_sha1:w[59];
-    ::nasm::{
-        mov eax, [a]
-        pinsrd xmm1, eax, 3
-        mov eax, [b]
-        pinsrd xmm1, eax, 2
-        mov eax, [c]
-        pinsrd xmm1, eax, 1
-        mov eax, [d]
-        pinsrd xmm1, eax, 0
-        mov rax, [pmv]
-        movdqu xmm2, [rax]
+        movdqu xmm2, [r10+224]
+        pshufd xmm2, xmm2, 27
+        pshufd xmm3, xmm1, 27
+        movd edx, xmm3
+        rol edx, 30
+        mov eax, [r10+224]
+        add eax, r8d
+        pinsrd xmm2, eax, 3
+        mov r8d, edx
         sha1rnds4 xmm1, xmm2, 2
-        mov rax, [pout]
-        movdqu [rax], xmm1
-    }
-    a = ewil_sha1:out1[3];
-    b = ewil_sha1:out1[2];
-    c = ewil_sha1:out1[1];
-    d = ewil_sha1:out1[0];
-    e = tmp;
-    tmp = ((a << 30) | (a >> 2));
-    ewil_sha1:mv[3] = e + ewil_sha1:w[60];
-    ewil_sha1:mv[2] = ewil_sha1:w[61];
-    ewil_sha1:mv[1] = ewil_sha1:w[62];
-    ewil_sha1:mv[0] = ewil_sha1:w[63];
-    ::nasm::{
-        mov eax, [a]
-        pinsrd xmm1, eax, 3
-        mov eax, [b]
-        pinsrd xmm1, eax, 2
-        mov eax, [c]
-        pinsrd xmm1, eax, 1
-        mov eax, [d]
-        pinsrd xmm1, eax, 0
-        mov rax, [pmv]
-        movdqu xmm2, [rax]
+        movdqu xmm2, [r10+240]
+        pshufd xmm2, xmm2, 27
+        pshufd xmm3, xmm1, 27
+        movd edx, xmm3
+        rol edx, 30
+        mov eax, [r10+240]
+        add eax, r8d
+        pinsrd xmm2, eax, 3
+        mov r8d, edx
         sha1rnds4 xmm1, xmm2, 3
-        mov rax, [pout]
-        movdqu [rax], xmm1
-    }
-    a = ewil_sha1:out1[3];
-    b = ewil_sha1:out1[2];
-    c = ewil_sha1:out1[1];
-    d = ewil_sha1:out1[0];
-    e = tmp;
-    tmp = ((a << 30) | (a >> 2));
-    ewil_sha1:mv[3] = e + ewil_sha1:w[64];
-    ewil_sha1:mv[2] = ewil_sha1:w[65];
-    ewil_sha1:mv[1] = ewil_sha1:w[66];
-    ewil_sha1:mv[0] = ewil_sha1:w[67];
-    ::nasm::{
-        mov eax, [a]
-        pinsrd xmm1, eax, 3
-        mov eax, [b]
-        pinsrd xmm1, eax, 2
-        mov eax, [c]
-        pinsrd xmm1, eax, 1
-        mov eax, [d]
-        pinsrd xmm1, eax, 0
-        mov rax, [pmv]
-        movdqu xmm2, [rax]
+        movdqu xmm2, [r10+256]
+        pshufd xmm2, xmm2, 27
+        pshufd xmm3, xmm1, 27
+        movd edx, xmm3
+        rol edx, 30
+        mov eax, [r10+256]
+        add eax, r8d
+        pinsrd xmm2, eax, 3
+        mov r8d, edx
         sha1rnds4 xmm1, xmm2, 3
-        mov rax, [pout]
-        movdqu [rax], xmm1
-    }
-    a = ewil_sha1:out1[3];
-    b = ewil_sha1:out1[2];
-    c = ewil_sha1:out1[1];
-    d = ewil_sha1:out1[0];
-    e = tmp;
-    tmp = ((a << 30) | (a >> 2));
-    ewil_sha1:mv[3] = e + ewil_sha1:w[68];
-    ewil_sha1:mv[2] = ewil_sha1:w[69];
-    ewil_sha1:mv[1] = ewil_sha1:w[70];
-    ewil_sha1:mv[0] = ewil_sha1:w[71];
-    ::nasm::{
-        mov eax, [a]
-        pinsrd xmm1, eax, 3
-        mov eax, [b]
-        pinsrd xmm1, eax, 2
-        mov eax, [c]
-        pinsrd xmm1, eax, 1
-        mov eax, [d]
-        pinsrd xmm1, eax, 0
-        mov rax, [pmv]
-        movdqu xmm2, [rax]
+        movdqu xmm2, [r10+272]
+        pshufd xmm2, xmm2, 27
+        pshufd xmm3, xmm1, 27
+        movd edx, xmm3
+        rol edx, 30
+        mov eax, [r10+272]
+        add eax, r8d
+        pinsrd xmm2, eax, 3
+        mov r8d, edx
         sha1rnds4 xmm1, xmm2, 3
-        mov rax, [pout]
-        movdqu [rax], xmm1
-    }
-    a = ewil_sha1:out1[3];
-    b = ewil_sha1:out1[2];
-    c = ewil_sha1:out1[1];
-    d = ewil_sha1:out1[0];
-    e = tmp;
-    tmp = ((a << 30) | (a >> 2));
-    ewil_sha1:mv[3] = e + ewil_sha1:w[72];
-    ewil_sha1:mv[2] = ewil_sha1:w[73];
-    ewil_sha1:mv[1] = ewil_sha1:w[74];
-    ewil_sha1:mv[0] = ewil_sha1:w[75];
-    ::nasm::{
-        mov eax, [a]
-        pinsrd xmm1, eax, 3
-        mov eax, [b]
-        pinsrd xmm1, eax, 2
-        mov eax, [c]
-        pinsrd xmm1, eax, 1
-        mov eax, [d]
-        pinsrd xmm1, eax, 0
-        mov rax, [pmv]
-        movdqu xmm2, [rax]
+        movdqu xmm2, [r10+288]
+        pshufd xmm2, xmm2, 27
+        pshufd xmm3, xmm1, 27
+        movd edx, xmm3
+        rol edx, 30
+        mov eax, [r10+288]
+        add eax, r8d
+        pinsrd xmm2, eax, 3
+        mov r8d, edx
         sha1rnds4 xmm1, xmm2, 3
-        mov rax, [pout]
-        movdqu [rax], xmm1
-    }
-    a = ewil_sha1:out1[3];
-    b = ewil_sha1:out1[2];
-    c = ewil_sha1:out1[1];
-    d = ewil_sha1:out1[0];
-    e = tmp;
-    tmp = ((a << 30) | (a >> 2));
-    ewil_sha1:mv[3] = e + ewil_sha1:w[76];
-    ewil_sha1:mv[2] = ewil_sha1:w[77];
-    ewil_sha1:mv[1] = ewil_sha1:w[78];
-    ewil_sha1:mv[0] = ewil_sha1:w[79];
-    ::nasm::{
-        mov eax, [a]
-        pinsrd xmm1, eax, 3
-        mov eax, [b]
-        pinsrd xmm1, eax, 2
-        mov eax, [c]
-        pinsrd xmm1, eax, 1
-        mov eax, [d]
-        pinsrd xmm1, eax, 0
-        mov rax, [pmv]
-        movdqu xmm2, [rax]
+        movdqu xmm2, [r10+304]
+        pshufd xmm2, xmm2, 27
+        pshufd xmm3, xmm1, 27
+        movd edx, xmm3
+        rol edx, 30
+        mov [tmp], edx
+        mov eax, [r10+304]
+        add eax, r8d
+        pinsrd xmm2, eax, 3
+        mov r8d, edx
         sha1rnds4 xmm1, xmm2, 3
         mov rax, [pout]
         movdqu [rax], xmm1
