@@ -48,6 +48,9 @@ sect.regex
     u64 pike_gen = 0;
     u64 pike_cap = 0;
     u64 pike_stack = 0;
+    u64 class_map = 0;
+    u64 class_map_h = 0;
+    u64 class_map_prog = 0;
 EOS
 
 fn re_set_error(u8* msg) {
@@ -1263,6 +1266,42 @@ fn pike_add(u64 h, u64* prog, u64* cps, u64 cplen, u64* list, u64* list_len, u64
 // Single-start Pike VM: boolean match of prog from start_pos over the
 // already-decoded codepoints (dec_cps/dec_len), mirroring re_run semantics
 // for match existence. Caller guarantees no kind10 in prog (header word 8).
+fn pike_class_build(u64 h) {
+    u64 nclasses = load_u64_at(h_addr(h), 5);
+    u64 prog = load_u64_at(h_addr(h), 0);
+    u64 c = 0;
+    u64 b = 0;
+    u8* map = null;
+    if (regex:class_map != 0 && regex:class_map_h == h && regex:class_map_prog == prog) { return; }
+    if (regex:class_map != 0) {
+        mfree((u8*)regex:class_map);
+        regex:class_map = 0;
+    }
+    regex:class_map_h = h;
+    regex:class_map_prog = prog;
+    if (nclasses == 0 || nclasses > 4096) { return; }
+    map = (u8*)malloc(nclasses * 128);
+    if (map == null) { return; }
+    c = 0;
+    while (c < nclasses) {
+        b = 0;
+        while (b < 128) {
+            map[c * 128 + b] = (u8)re_class_matches(h, c, b);
+            b = b + 1;
+        }
+        c = c + 1;
+    }
+    regex:class_map = (u64)map;
+}
+
+fn pike_class_ok(u64 h, u64 cid, u64 cp) -> u64 {
+    u8* map = (u8*)regex:class_map;
+    if (map != null && cp < 128) {
+        return((u64)map[cid * 128 + cp]);
+    }
+    return(re_class_matches(h, cid, cp));
+}
+
 fn re_pike(u64 h, u64 start_pos) -> u64 {
     u64* prog = (u64*)load_u64_at(h_addr(h), 0);
     u64 prog_len = load_u64_at(h_addr(h), 1);
@@ -1280,6 +1319,7 @@ fn re_pike(u64 h, u64 start_pos) -> u64 {
     u64* nlist = null;
     u64* tmp = null;
     if (re_pike_ensure(prog_len) == 0) { return(0); }
+    pike_class_build(h);
     clist = (u64*)regex:pike_clist;
     nlist = (u64*)regex:pike_nlist;
     regex:pike_gen = regex:pike_gen + 1;
@@ -1305,7 +1345,7 @@ fn re_pike(u64 h, u64 start_pos) -> u64 {
             } else if (kind == 1) {
                 if (cps[pos] != 10) { pike_add(h, prog, cps, cplen, nlist, nlen*adr, pc + 1, pos + 1); }
             } else if (kind == 2) {
-                if (re_class_matches(h, x, cps[pos]) == 1) { pike_add(h, prog, cps, cplen, nlist, nlen*adr, pc + 1, pos + 1); }
+                if (pike_class_ok(h, x, cps[pos]) == 1) { pike_add(h, prog, cps, cplen, nlist, nlen*adr, pc + 1, pos + 1); }
             }
             i = i + 1;
         }
@@ -1343,6 +1383,7 @@ fn re_pike_find(u64 h, u64 start_pos) -> u64 {
     u64* nlist = null;
     u64* tmp = null;
     if (re_pike_ensure(prog_len) == 0) { return(0); }
+    pike_class_build(h);
     clist = (u64*)regex:pike_clist;
     nlist = (u64*)regex:pike_nlist;
     regex:pike_gen = regex:pike_gen + 1;
@@ -1367,7 +1408,7 @@ fn re_pike_find(u64 h, u64 start_pos) -> u64 {
             } else if (kind == 1) {
                 if (cps[pos] != 10) { pike_add(h, prog, cps, cplen, nlist, nlen*adr, pc + 1, pos + 1); }
             } else if (kind == 2) {
-                if (re_class_matches(h, x, cps[pos]) == 1) { pike_add(h, prog, cps, cplen, nlist, nlen*adr, pc + 1, pos + 1); }
+                if (pike_class_ok(h, x, cps[pos]) == 1) { pike_add(h, prog, cps, cplen, nlist, nlen*adr, pc + 1, pos + 1); }
             }
             i = i + 1;
         }
