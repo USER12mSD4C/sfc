@@ -8,6 +8,8 @@ sc.true
 sect.ewil_sha1
     u32 h[5];
     u32 w[80];
+    u32 mv[4];
+    u32 out1[4];
     u8 block[64];
     u64 blen = 0;
     u64 total = 0;
@@ -113,6 +115,8 @@ fn sha1_block() {
     u32 w78 = 0;
     u32 w79 = 0;
     u8* blk = ewil_sha1:block*adr;
+    u8* pmv = null;
+    u8* pout = null;
     w0 = ((u32)blk[0] << 24) | ((u32)blk[1] << 16) | ((u32)blk[2] << 8) | (u32)blk[3];
     w1 = ((u32)blk[4] << 24) | ((u32)blk[5] << 16) | ((u32)blk[6] << 8) | (u32)blk[7];
     w2 = ((u32)blk[8] << 24) | ((u32)blk[9] << 16) | ((u32)blk[10] << 8) | (u32)blk[11];
@@ -194,246 +198,508 @@ fn sha1_block() {
     w78 = ((w75 ^ w70 ^ w64 ^ w62) << 1) | ((w75 ^ w70 ^ w64 ^ w62) >> 31);
     w79 = ((w76 ^ w71 ^ w65 ^ w63) << 1) | ((w76 ^ w71 ^ w65 ^ w63) >> 31);
     a = ewil_sha1:h[0]; b = ewil_sha1:h[1]; c = ewil_sha1:h[2]; d = ewil_sha1:h[3]; e = ewil_sha1:h[4];
-    f = (b & c) | ((b ^ 0xffffffff) & d);
-    tmp = ((a << 5) | (a >> 27)) + f + e + 0x5a827999 + w0;
-    e = d; d = c; c = ((b << 30) | (b >> 2)); b = a; a = tmp;
-    f = (b & c) | ((b ^ 0xffffffff) & d);
-    tmp = ((a << 5) | (a >> 27)) + f + e + 0x5a827999 + w1;
-    e = d; d = c; c = ((b << 30) | (b >> 2)); b = a; a = tmp;
-    f = (b & c) | ((b ^ 0xffffffff) & d);
-    tmp = ((a << 5) | (a >> 27)) + f + e + 0x5a827999 + w2;
-    e = d; d = c; c = ((b << 30) | (b >> 2)); b = a; a = tmp;
-    f = (b & c) | ((b ^ 0xffffffff) & d);
-    tmp = ((a << 5) | (a >> 27)) + f + e + 0x5a827999 + w3;
-    e = d; d = c; c = ((b << 30) | (b >> 2)); b = a; a = tmp;
-    f = (b & c) | ((b ^ 0xffffffff) & d);
-    tmp = ((a << 5) | (a >> 27)) + f + e + 0x5a827999 + w4;
-    e = d; d = c; c = ((b << 30) | (b >> 2)); b = a; a = tmp;
-    f = (b & c) | ((b ^ 0xffffffff) & d);
-    tmp = ((a << 5) | (a >> 27)) + f + e + 0x5a827999 + w5;
-    e = d; d = c; c = ((b << 30) | (b >> 2)); b = a; a = tmp;
-    f = (b & c) | ((b ^ 0xffffffff) & d);
-    tmp = ((a << 5) | (a >> 27)) + f + e + 0x5a827999 + w6;
-    e = d; d = c; c = ((b << 30) | (b >> 2)); b = a; a = tmp;
-    f = (b & c) | ((b ^ 0xffffffff) & d);
-    tmp = ((a << 5) | (a >> 27)) + f + e + 0x5a827999 + w7;
-    e = d; d = c; c = ((b << 30) | (b >> 2)); b = a; a = tmp;
-    f = (b & c) | ((b ^ 0xffffffff) & d);
-    tmp = ((a << 5) | (a >> 27)) + f + e + 0x5a827999 + w8;
-    e = d; d = c; c = ((b << 30) | (b >> 2)); b = a; a = tmp;
-    f = (b & c) | ((b ^ 0xffffffff) & d);
-    tmp = ((a << 5) | (a >> 27)) + f + e + 0x5a827999 + w9;
-    e = d; d = c; c = ((b << 30) | (b >> 2)); b = a; a = tmp;
-    f = (b & c) | ((b ^ 0xffffffff) & d);
-    tmp = ((a << 5) | (a >> 27)) + f + e + 0x5a827999 + w10;
-    e = d; d = c; c = ((b << 30) | (b >> 2)); b = a; a = tmp;
-    f = (b & c) | ((b ^ 0xffffffff) & d);
-    tmp = ((a << 5) | (a >> 27)) + f + e + 0x5a827999 + w11;
-    e = d; d = c; c = ((b << 30) | (b >> 2)); b = a; a = tmp;
-    f = (b & c) | ((b ^ 0xffffffff) & d);
-    tmp = ((a << 5) | (a >> 27)) + f + e + 0x5a827999 + w12;
-    e = d; d = c; c = ((b << 30) | (b >> 2)); b = a; a = tmp;
-    f = (b & c) | ((b ^ 0xffffffff) & d);
-    tmp = ((a << 5) | (a >> 27)) + f + e + 0x5a827999 + w13;
-    e = d; d = c; c = ((b << 30) | (b >> 2)); b = a; a = tmp;
-    f = (b & c) | ((b ^ 0xffffffff) & d);
-    tmp = ((a << 5) | (a >> 27)) + f + e + 0x5a827999 + w14;
-    e = d; d = c; c = ((b << 30) | (b >> 2)); b = a; a = tmp;
-    f = (b & c) | ((b ^ 0xffffffff) & d);
-    tmp = ((a << 5) | (a >> 27)) + f + e + 0x5a827999 + w15;
-    e = d; d = c; c = ((b << 30) | (b >> 2)); b = a; a = tmp;
-    f = (b & c) | ((b ^ 0xffffffff) & d);
-    tmp = ((a << 5) | (a >> 27)) + f + e + 0x5a827999 + w16;
-    e = d; d = c; c = ((b << 30) | (b >> 2)); b = a; a = tmp;
-    f = (b & c) | ((b ^ 0xffffffff) & d);
-    tmp = ((a << 5) | (a >> 27)) + f + e + 0x5a827999 + w17;
-    e = d; d = c; c = ((b << 30) | (b >> 2)); b = a; a = tmp;
-    f = (b & c) | ((b ^ 0xffffffff) & d);
-    tmp = ((a << 5) | (a >> 27)) + f + e + 0x5a827999 + w18;
-    e = d; d = c; c = ((b << 30) | (b >> 2)); b = a; a = tmp;
-    f = (b & c) | ((b ^ 0xffffffff) & d);
-    tmp = ((a << 5) | (a >> 27)) + f + e + 0x5a827999 + w19;
-    e = d; d = c; c = ((b << 30) | (b >> 2)); b = a; a = tmp;
-    f = b ^ c ^ d;
-    tmp = ((a << 5) | (a >> 27)) + f + e + 0x6ed9eba1 + w20;
-    e = d; d = c; c = ((b << 30) | (b >> 2)); b = a; a = tmp;
-    f = b ^ c ^ d;
-    tmp = ((a << 5) | (a >> 27)) + f + e + 0x6ed9eba1 + w21;
-    e = d; d = c; c = ((b << 30) | (b >> 2)); b = a; a = tmp;
-    f = b ^ c ^ d;
-    tmp = ((a << 5) | (a >> 27)) + f + e + 0x6ed9eba1 + w22;
-    e = d; d = c; c = ((b << 30) | (b >> 2)); b = a; a = tmp;
-    f = b ^ c ^ d;
-    tmp = ((a << 5) | (a >> 27)) + f + e + 0x6ed9eba1 + w23;
-    e = d; d = c; c = ((b << 30) | (b >> 2)); b = a; a = tmp;
-    f = b ^ c ^ d;
-    tmp = ((a << 5) | (a >> 27)) + f + e + 0x6ed9eba1 + w24;
-    e = d; d = c; c = ((b << 30) | (b >> 2)); b = a; a = tmp;
-    f = b ^ c ^ d;
-    tmp = ((a << 5) | (a >> 27)) + f + e + 0x6ed9eba1 + w25;
-    e = d; d = c; c = ((b << 30) | (b >> 2)); b = a; a = tmp;
-    f = b ^ c ^ d;
-    tmp = ((a << 5) | (a >> 27)) + f + e + 0x6ed9eba1 + w26;
-    e = d; d = c; c = ((b << 30) | (b >> 2)); b = a; a = tmp;
-    f = b ^ c ^ d;
-    tmp = ((a << 5) | (a >> 27)) + f + e + 0x6ed9eba1 + w27;
-    e = d; d = c; c = ((b << 30) | (b >> 2)); b = a; a = tmp;
-    f = b ^ c ^ d;
-    tmp = ((a << 5) | (a >> 27)) + f + e + 0x6ed9eba1 + w28;
-    e = d; d = c; c = ((b << 30) | (b >> 2)); b = a; a = tmp;
-    f = b ^ c ^ d;
-    tmp = ((a << 5) | (a >> 27)) + f + e + 0x6ed9eba1 + w29;
-    e = d; d = c; c = ((b << 30) | (b >> 2)); b = a; a = tmp;
-    f = b ^ c ^ d;
-    tmp = ((a << 5) | (a >> 27)) + f + e + 0x6ed9eba1 + w30;
-    e = d; d = c; c = ((b << 30) | (b >> 2)); b = a; a = tmp;
-    f = b ^ c ^ d;
-    tmp = ((a << 5) | (a >> 27)) + f + e + 0x6ed9eba1 + w31;
-    e = d; d = c; c = ((b << 30) | (b >> 2)); b = a; a = tmp;
-    f = b ^ c ^ d;
-    tmp = ((a << 5) | (a >> 27)) + f + e + 0x6ed9eba1 + w32;
-    e = d; d = c; c = ((b << 30) | (b >> 2)); b = a; a = tmp;
-    f = b ^ c ^ d;
-    tmp = ((a << 5) | (a >> 27)) + f + e + 0x6ed9eba1 + w33;
-    e = d; d = c; c = ((b << 30) | (b >> 2)); b = a; a = tmp;
-    f = b ^ c ^ d;
-    tmp = ((a << 5) | (a >> 27)) + f + e + 0x6ed9eba1 + w34;
-    e = d; d = c; c = ((b << 30) | (b >> 2)); b = a; a = tmp;
-    f = b ^ c ^ d;
-    tmp = ((a << 5) | (a >> 27)) + f + e + 0x6ed9eba1 + w35;
-    e = d; d = c; c = ((b << 30) | (b >> 2)); b = a; a = tmp;
-    f = b ^ c ^ d;
-    tmp = ((a << 5) | (a >> 27)) + f + e + 0x6ed9eba1 + w36;
-    e = d; d = c; c = ((b << 30) | (b >> 2)); b = a; a = tmp;
-    f = b ^ c ^ d;
-    tmp = ((a << 5) | (a >> 27)) + f + e + 0x6ed9eba1 + w37;
-    e = d; d = c; c = ((b << 30) | (b >> 2)); b = a; a = tmp;
-    f = b ^ c ^ d;
-    tmp = ((a << 5) | (a >> 27)) + f + e + 0x6ed9eba1 + w38;
-    e = d; d = c; c = ((b << 30) | (b >> 2)); b = a; a = tmp;
-    f = b ^ c ^ d;
-    tmp = ((a << 5) | (a >> 27)) + f + e + 0x6ed9eba1 + w39;
-    e = d; d = c; c = ((b << 30) | (b >> 2)); b = a; a = tmp;
-    f = (b & c) | (b & d) | (c & d);
-    tmp = ((a << 5) | (a >> 27)) + f + e + 0x8f1bbcdc + w40;
-    e = d; d = c; c = ((b << 30) | (b >> 2)); b = a; a = tmp;
-    f = (b & c) | (b & d) | (c & d);
-    tmp = ((a << 5) | (a >> 27)) + f + e + 0x8f1bbcdc + w41;
-    e = d; d = c; c = ((b << 30) | (b >> 2)); b = a; a = tmp;
-    f = (b & c) | (b & d) | (c & d);
-    tmp = ((a << 5) | (a >> 27)) + f + e + 0x8f1bbcdc + w42;
-    e = d; d = c; c = ((b << 30) | (b >> 2)); b = a; a = tmp;
-    f = (b & c) | (b & d) | (c & d);
-    tmp = ((a << 5) | (a >> 27)) + f + e + 0x8f1bbcdc + w43;
-    e = d; d = c; c = ((b << 30) | (b >> 2)); b = a; a = tmp;
-    f = (b & c) | (b & d) | (c & d);
-    tmp = ((a << 5) | (a >> 27)) + f + e + 0x8f1bbcdc + w44;
-    e = d; d = c; c = ((b << 30) | (b >> 2)); b = a; a = tmp;
-    f = (b & c) | (b & d) | (c & d);
-    tmp = ((a << 5) | (a >> 27)) + f + e + 0x8f1bbcdc + w45;
-    e = d; d = c; c = ((b << 30) | (b >> 2)); b = a; a = tmp;
-    f = (b & c) | (b & d) | (c & d);
-    tmp = ((a << 5) | (a >> 27)) + f + e + 0x8f1bbcdc + w46;
-    e = d; d = c; c = ((b << 30) | (b >> 2)); b = a; a = tmp;
-    f = (b & c) | (b & d) | (c & d);
-    tmp = ((a << 5) | (a >> 27)) + f + e + 0x8f1bbcdc + w47;
-    e = d; d = c; c = ((b << 30) | (b >> 2)); b = a; a = tmp;
-    f = (b & c) | (b & d) | (c & d);
-    tmp = ((a << 5) | (a >> 27)) + f + e + 0x8f1bbcdc + w48;
-    e = d; d = c; c = ((b << 30) | (b >> 2)); b = a; a = tmp;
-    f = (b & c) | (b & d) | (c & d);
-    tmp = ((a << 5) | (a >> 27)) + f + e + 0x8f1bbcdc + w49;
-    e = d; d = c; c = ((b << 30) | (b >> 2)); b = a; a = tmp;
-    f = (b & c) | (b & d) | (c & d);
-    tmp = ((a << 5) | (a >> 27)) + f + e + 0x8f1bbcdc + w50;
-    e = d; d = c; c = ((b << 30) | (b >> 2)); b = a; a = tmp;
-    f = (b & c) | (b & d) | (c & d);
-    tmp = ((a << 5) | (a >> 27)) + f + e + 0x8f1bbcdc + w51;
-    e = d; d = c; c = ((b << 30) | (b >> 2)); b = a; a = tmp;
-    f = (b & c) | (b & d) | (c & d);
-    tmp = ((a << 5) | (a >> 27)) + f + e + 0x8f1bbcdc + w52;
-    e = d; d = c; c = ((b << 30) | (b >> 2)); b = a; a = tmp;
-    f = (b & c) | (b & d) | (c & d);
-    tmp = ((a << 5) | (a >> 27)) + f + e + 0x8f1bbcdc + w53;
-    e = d; d = c; c = ((b << 30) | (b >> 2)); b = a; a = tmp;
-    f = (b & c) | (b & d) | (c & d);
-    tmp = ((a << 5) | (a >> 27)) + f + e + 0x8f1bbcdc + w54;
-    e = d; d = c; c = ((b << 30) | (b >> 2)); b = a; a = tmp;
-    f = (b & c) | (b & d) | (c & d);
-    tmp = ((a << 5) | (a >> 27)) + f + e + 0x8f1bbcdc + w55;
-    e = d; d = c; c = ((b << 30) | (b >> 2)); b = a; a = tmp;
-    f = (b & c) | (b & d) | (c & d);
-    tmp = ((a << 5) | (a >> 27)) + f + e + 0x8f1bbcdc + w56;
-    e = d; d = c; c = ((b << 30) | (b >> 2)); b = a; a = tmp;
-    f = (b & c) | (b & d) | (c & d);
-    tmp = ((a << 5) | (a >> 27)) + f + e + 0x8f1bbcdc + w57;
-    e = d; d = c; c = ((b << 30) | (b >> 2)); b = a; a = tmp;
-    f = (b & c) | (b & d) | (c & d);
-    tmp = ((a << 5) | (a >> 27)) + f + e + 0x8f1bbcdc + w58;
-    e = d; d = c; c = ((b << 30) | (b >> 2)); b = a; a = tmp;
-    f = (b & c) | (b & d) | (c & d);
-    tmp = ((a << 5) | (a >> 27)) + f + e + 0x8f1bbcdc + w59;
-    e = d; d = c; c = ((b << 30) | (b >> 2)); b = a; a = tmp;
-    f = b ^ c ^ d;
-    tmp = ((a << 5) | (a >> 27)) + f + e + 0xca62c1d6 + w60;
-    e = d; d = c; c = ((b << 30) | (b >> 2)); b = a; a = tmp;
-    f = b ^ c ^ d;
-    tmp = ((a << 5) | (a >> 27)) + f + e + 0xca62c1d6 + w61;
-    e = d; d = c; c = ((b << 30) | (b >> 2)); b = a; a = tmp;
-    f = b ^ c ^ d;
-    tmp = ((a << 5) | (a >> 27)) + f + e + 0xca62c1d6 + w62;
-    e = d; d = c; c = ((b << 30) | (b >> 2)); b = a; a = tmp;
-    f = b ^ c ^ d;
-    tmp = ((a << 5) | (a >> 27)) + f + e + 0xca62c1d6 + w63;
-    e = d; d = c; c = ((b << 30) | (b >> 2)); b = a; a = tmp;
-    f = b ^ c ^ d;
-    tmp = ((a << 5) | (a >> 27)) + f + e + 0xca62c1d6 + w64;
-    e = d; d = c; c = ((b << 30) | (b >> 2)); b = a; a = tmp;
-    f = b ^ c ^ d;
-    tmp = ((a << 5) | (a >> 27)) + f + e + 0xca62c1d6 + w65;
-    e = d; d = c; c = ((b << 30) | (b >> 2)); b = a; a = tmp;
-    f = b ^ c ^ d;
-    tmp = ((a << 5) | (a >> 27)) + f + e + 0xca62c1d6 + w66;
-    e = d; d = c; c = ((b << 30) | (b >> 2)); b = a; a = tmp;
-    f = b ^ c ^ d;
-    tmp = ((a << 5) | (a >> 27)) + f + e + 0xca62c1d6 + w67;
-    e = d; d = c; c = ((b << 30) | (b >> 2)); b = a; a = tmp;
-    f = b ^ c ^ d;
-    tmp = ((a << 5) | (a >> 27)) + f + e + 0xca62c1d6 + w68;
-    e = d; d = c; c = ((b << 30) | (b >> 2)); b = a; a = tmp;
-    f = b ^ c ^ d;
-    tmp = ((a << 5) | (a >> 27)) + f + e + 0xca62c1d6 + w69;
-    e = d; d = c; c = ((b << 30) | (b >> 2)); b = a; a = tmp;
-    f = b ^ c ^ d;
-    tmp = ((a << 5) | (a >> 27)) + f + e + 0xca62c1d6 + w70;
-    e = d; d = c; c = ((b << 30) | (b >> 2)); b = a; a = tmp;
-    f = b ^ c ^ d;
-    tmp = ((a << 5) | (a >> 27)) + f + e + 0xca62c1d6 + w71;
-    e = d; d = c; c = ((b << 30) | (b >> 2)); b = a; a = tmp;
-    f = b ^ c ^ d;
-    tmp = ((a << 5) | (a >> 27)) + f + e + 0xca62c1d6 + w72;
-    e = d; d = c; c = ((b << 30) | (b >> 2)); b = a; a = tmp;
-    f = b ^ c ^ d;
-    tmp = ((a << 5) | (a >> 27)) + f + e + 0xca62c1d6 + w73;
-    e = d; d = c; c = ((b << 30) | (b >> 2)); b = a; a = tmp;
-    f = b ^ c ^ d;
-    tmp = ((a << 5) | (a >> 27)) + f + e + 0xca62c1d6 + w74;
-    e = d; d = c; c = ((b << 30) | (b >> 2)); b = a; a = tmp;
-    f = b ^ c ^ d;
-    tmp = ((a << 5) | (a >> 27)) + f + e + 0xca62c1d6 + w75;
-    e = d; d = c; c = ((b << 30) | (b >> 2)); b = a; a = tmp;
-    f = b ^ c ^ d;
-    tmp = ((a << 5) | (a >> 27)) + f + e + 0xca62c1d6 + w76;
-    e = d; d = c; c = ((b << 30) | (b >> 2)); b = a; a = tmp;
-    f = b ^ c ^ d;
-    tmp = ((a << 5) | (a >> 27)) + f + e + 0xca62c1d6 + w77;
-    e = d; d = c; c = ((b << 30) | (b >> 2)); b = a; a = tmp;
-    f = b ^ c ^ d;
-    tmp = ((a << 5) | (a >> 27)) + f + e + 0xca62c1d6 + w78;
-    e = d; d = c; c = ((b << 30) | (b >> 2)); b = a; a = tmp;
-    f = b ^ c ^ d;
-    tmp = ((a << 5) | (a >> 27)) + f + e + 0xca62c1d6 + w79;
-    e = d; d = c; c = ((b << 30) | (b >> 2)); b = a; a = tmp;
+    pmv = ewil_sha1:mv*adr;
+    pout = ewil_sha1:out1*adr;
+    tmp = ((a << 30) | (a >> 2));
+    ewil_sha1:mv[3] = e + w0;
+    ewil_sha1:mv[2] = w1;
+    ewil_sha1:mv[1] = w2;
+    ewil_sha1:mv[0] = w3;
+    ::nasm::{
+        mov eax, [a]
+        pinsrd xmm1, eax, 3
+        mov eax, [b]
+        pinsrd xmm1, eax, 2
+        mov eax, [c]
+        pinsrd xmm1, eax, 1
+        mov eax, [d]
+        pinsrd xmm1, eax, 0
+        mov rax, [pmv]
+        movdqu xmm2, [rax]
+        sha1rnds4 xmm1, xmm2, 0
+        mov rax, [pout]
+        movdqu [rax], xmm1
+    }
+    a = ewil_sha1:out1[3];
+    b = ewil_sha1:out1[2];
+    c = ewil_sha1:out1[1];
+    d = ewil_sha1:out1[0];
+    e = tmp;
+    tmp = ((a << 30) | (a >> 2));
+    ewil_sha1:mv[3] = e + w4;
+    ewil_sha1:mv[2] = w5;
+    ewil_sha1:mv[1] = w6;
+    ewil_sha1:mv[0] = w7;
+    ::nasm::{
+        mov eax, [a]
+        pinsrd xmm1, eax, 3
+        mov eax, [b]
+        pinsrd xmm1, eax, 2
+        mov eax, [c]
+        pinsrd xmm1, eax, 1
+        mov eax, [d]
+        pinsrd xmm1, eax, 0
+        mov rax, [pmv]
+        movdqu xmm2, [rax]
+        sha1rnds4 xmm1, xmm2, 0
+        mov rax, [pout]
+        movdqu [rax], xmm1
+    }
+    a = ewil_sha1:out1[3];
+    b = ewil_sha1:out1[2];
+    c = ewil_sha1:out1[1];
+    d = ewil_sha1:out1[0];
+    e = tmp;
+    tmp = ((a << 30) | (a >> 2));
+    ewil_sha1:mv[3] = e + w8;
+    ewil_sha1:mv[2] = w9;
+    ewil_sha1:mv[1] = w10;
+    ewil_sha1:mv[0] = w11;
+    ::nasm::{
+        mov eax, [a]
+        pinsrd xmm1, eax, 3
+        mov eax, [b]
+        pinsrd xmm1, eax, 2
+        mov eax, [c]
+        pinsrd xmm1, eax, 1
+        mov eax, [d]
+        pinsrd xmm1, eax, 0
+        mov rax, [pmv]
+        movdqu xmm2, [rax]
+        sha1rnds4 xmm1, xmm2, 0
+        mov rax, [pout]
+        movdqu [rax], xmm1
+    }
+    a = ewil_sha1:out1[3];
+    b = ewil_sha1:out1[2];
+    c = ewil_sha1:out1[1];
+    d = ewil_sha1:out1[0];
+    e = tmp;
+    tmp = ((a << 30) | (a >> 2));
+    ewil_sha1:mv[3] = e + w12;
+    ewil_sha1:mv[2] = w13;
+    ewil_sha1:mv[1] = w14;
+    ewil_sha1:mv[0] = w15;
+    ::nasm::{
+        mov eax, [a]
+        pinsrd xmm1, eax, 3
+        mov eax, [b]
+        pinsrd xmm1, eax, 2
+        mov eax, [c]
+        pinsrd xmm1, eax, 1
+        mov eax, [d]
+        pinsrd xmm1, eax, 0
+        mov rax, [pmv]
+        movdqu xmm2, [rax]
+        sha1rnds4 xmm1, xmm2, 0
+        mov rax, [pout]
+        movdqu [rax], xmm1
+    }
+    a = ewil_sha1:out1[3];
+    b = ewil_sha1:out1[2];
+    c = ewil_sha1:out1[1];
+    d = ewil_sha1:out1[0];
+    e = tmp;
+    tmp = ((a << 30) | (a >> 2));
+    ewil_sha1:mv[3] = e + w16;
+    ewil_sha1:mv[2] = w17;
+    ewil_sha1:mv[1] = w18;
+    ewil_sha1:mv[0] = w19;
+    ::nasm::{
+        mov eax, [a]
+        pinsrd xmm1, eax, 3
+        mov eax, [b]
+        pinsrd xmm1, eax, 2
+        mov eax, [c]
+        pinsrd xmm1, eax, 1
+        mov eax, [d]
+        pinsrd xmm1, eax, 0
+        mov rax, [pmv]
+        movdqu xmm2, [rax]
+        sha1rnds4 xmm1, xmm2, 0
+        mov rax, [pout]
+        movdqu [rax], xmm1
+    }
+    a = ewil_sha1:out1[3];
+    b = ewil_sha1:out1[2];
+    c = ewil_sha1:out1[1];
+    d = ewil_sha1:out1[0];
+    e = tmp;
+    tmp = ((a << 30) | (a >> 2));
+    ewil_sha1:mv[3] = e + w20;
+    ewil_sha1:mv[2] = w21;
+    ewil_sha1:mv[1] = w22;
+    ewil_sha1:mv[0] = w23;
+    ::nasm::{
+        mov eax, [a]
+        pinsrd xmm1, eax, 3
+        mov eax, [b]
+        pinsrd xmm1, eax, 2
+        mov eax, [c]
+        pinsrd xmm1, eax, 1
+        mov eax, [d]
+        pinsrd xmm1, eax, 0
+        mov rax, [pmv]
+        movdqu xmm2, [rax]
+        sha1rnds4 xmm1, xmm2, 1
+        mov rax, [pout]
+        movdqu [rax], xmm1
+    }
+    a = ewil_sha1:out1[3];
+    b = ewil_sha1:out1[2];
+    c = ewil_sha1:out1[1];
+    d = ewil_sha1:out1[0];
+    e = tmp;
+    tmp = ((a << 30) | (a >> 2));
+    ewil_sha1:mv[3] = e + w24;
+    ewil_sha1:mv[2] = w25;
+    ewil_sha1:mv[1] = w26;
+    ewil_sha1:mv[0] = w27;
+    ::nasm::{
+        mov eax, [a]
+        pinsrd xmm1, eax, 3
+        mov eax, [b]
+        pinsrd xmm1, eax, 2
+        mov eax, [c]
+        pinsrd xmm1, eax, 1
+        mov eax, [d]
+        pinsrd xmm1, eax, 0
+        mov rax, [pmv]
+        movdqu xmm2, [rax]
+        sha1rnds4 xmm1, xmm2, 1
+        mov rax, [pout]
+        movdqu [rax], xmm1
+    }
+    a = ewil_sha1:out1[3];
+    b = ewil_sha1:out1[2];
+    c = ewil_sha1:out1[1];
+    d = ewil_sha1:out1[0];
+    e = tmp;
+    tmp = ((a << 30) | (a >> 2));
+    ewil_sha1:mv[3] = e + w28;
+    ewil_sha1:mv[2] = w29;
+    ewil_sha1:mv[1] = w30;
+    ewil_sha1:mv[0] = w31;
+    ::nasm::{
+        mov eax, [a]
+        pinsrd xmm1, eax, 3
+        mov eax, [b]
+        pinsrd xmm1, eax, 2
+        mov eax, [c]
+        pinsrd xmm1, eax, 1
+        mov eax, [d]
+        pinsrd xmm1, eax, 0
+        mov rax, [pmv]
+        movdqu xmm2, [rax]
+        sha1rnds4 xmm1, xmm2, 1
+        mov rax, [pout]
+        movdqu [rax], xmm1
+    }
+    a = ewil_sha1:out1[3];
+    b = ewil_sha1:out1[2];
+    c = ewil_sha1:out1[1];
+    d = ewil_sha1:out1[0];
+    e = tmp;
+    tmp = ((a << 30) | (a >> 2));
+    ewil_sha1:mv[3] = e + w32;
+    ewil_sha1:mv[2] = w33;
+    ewil_sha1:mv[1] = w34;
+    ewil_sha1:mv[0] = w35;
+    ::nasm::{
+        mov eax, [a]
+        pinsrd xmm1, eax, 3
+        mov eax, [b]
+        pinsrd xmm1, eax, 2
+        mov eax, [c]
+        pinsrd xmm1, eax, 1
+        mov eax, [d]
+        pinsrd xmm1, eax, 0
+        mov rax, [pmv]
+        movdqu xmm2, [rax]
+        sha1rnds4 xmm1, xmm2, 1
+        mov rax, [pout]
+        movdqu [rax], xmm1
+    }
+    a = ewil_sha1:out1[3];
+    b = ewil_sha1:out1[2];
+    c = ewil_sha1:out1[1];
+    d = ewil_sha1:out1[0];
+    e = tmp;
+    tmp = ((a << 30) | (a >> 2));
+    ewil_sha1:mv[3] = e + w36;
+    ewil_sha1:mv[2] = w37;
+    ewil_sha1:mv[1] = w38;
+    ewil_sha1:mv[0] = w39;
+    ::nasm::{
+        mov eax, [a]
+        pinsrd xmm1, eax, 3
+        mov eax, [b]
+        pinsrd xmm1, eax, 2
+        mov eax, [c]
+        pinsrd xmm1, eax, 1
+        mov eax, [d]
+        pinsrd xmm1, eax, 0
+        mov rax, [pmv]
+        movdqu xmm2, [rax]
+        sha1rnds4 xmm1, xmm2, 1
+        mov rax, [pout]
+        movdqu [rax], xmm1
+    }
+    a = ewil_sha1:out1[3];
+    b = ewil_sha1:out1[2];
+    c = ewil_sha1:out1[1];
+    d = ewil_sha1:out1[0];
+    e = tmp;
+    tmp = ((a << 30) | (a >> 2));
+    ewil_sha1:mv[3] = e + w40;
+    ewil_sha1:mv[2] = w41;
+    ewil_sha1:mv[1] = w42;
+    ewil_sha1:mv[0] = w43;
+    ::nasm::{
+        mov eax, [a]
+        pinsrd xmm1, eax, 3
+        mov eax, [b]
+        pinsrd xmm1, eax, 2
+        mov eax, [c]
+        pinsrd xmm1, eax, 1
+        mov eax, [d]
+        pinsrd xmm1, eax, 0
+        mov rax, [pmv]
+        movdqu xmm2, [rax]
+        sha1rnds4 xmm1, xmm2, 2
+        mov rax, [pout]
+        movdqu [rax], xmm1
+    }
+    a = ewil_sha1:out1[3];
+    b = ewil_sha1:out1[2];
+    c = ewil_sha1:out1[1];
+    d = ewil_sha1:out1[0];
+    e = tmp;
+    tmp = ((a << 30) | (a >> 2));
+    ewil_sha1:mv[3] = e + w44;
+    ewil_sha1:mv[2] = w45;
+    ewil_sha1:mv[1] = w46;
+    ewil_sha1:mv[0] = w47;
+    ::nasm::{
+        mov eax, [a]
+        pinsrd xmm1, eax, 3
+        mov eax, [b]
+        pinsrd xmm1, eax, 2
+        mov eax, [c]
+        pinsrd xmm1, eax, 1
+        mov eax, [d]
+        pinsrd xmm1, eax, 0
+        mov rax, [pmv]
+        movdqu xmm2, [rax]
+        sha1rnds4 xmm1, xmm2, 2
+        mov rax, [pout]
+        movdqu [rax], xmm1
+    }
+    a = ewil_sha1:out1[3];
+    b = ewil_sha1:out1[2];
+    c = ewil_sha1:out1[1];
+    d = ewil_sha1:out1[0];
+    e = tmp;
+    tmp = ((a << 30) | (a >> 2));
+    ewil_sha1:mv[3] = e + w48;
+    ewil_sha1:mv[2] = w49;
+    ewil_sha1:mv[1] = w50;
+    ewil_sha1:mv[0] = w51;
+    ::nasm::{
+        mov eax, [a]
+        pinsrd xmm1, eax, 3
+        mov eax, [b]
+        pinsrd xmm1, eax, 2
+        mov eax, [c]
+        pinsrd xmm1, eax, 1
+        mov eax, [d]
+        pinsrd xmm1, eax, 0
+        mov rax, [pmv]
+        movdqu xmm2, [rax]
+        sha1rnds4 xmm1, xmm2, 2
+        mov rax, [pout]
+        movdqu [rax], xmm1
+    }
+    a = ewil_sha1:out1[3];
+    b = ewil_sha1:out1[2];
+    c = ewil_sha1:out1[1];
+    d = ewil_sha1:out1[0];
+    e = tmp;
+    tmp = ((a << 30) | (a >> 2));
+    ewil_sha1:mv[3] = e + w52;
+    ewil_sha1:mv[2] = w53;
+    ewil_sha1:mv[1] = w54;
+    ewil_sha1:mv[0] = w55;
+    ::nasm::{
+        mov eax, [a]
+        pinsrd xmm1, eax, 3
+        mov eax, [b]
+        pinsrd xmm1, eax, 2
+        mov eax, [c]
+        pinsrd xmm1, eax, 1
+        mov eax, [d]
+        pinsrd xmm1, eax, 0
+        mov rax, [pmv]
+        movdqu xmm2, [rax]
+        sha1rnds4 xmm1, xmm2, 2
+        mov rax, [pout]
+        movdqu [rax], xmm1
+    }
+    a = ewil_sha1:out1[3];
+    b = ewil_sha1:out1[2];
+    c = ewil_sha1:out1[1];
+    d = ewil_sha1:out1[0];
+    e = tmp;
+    tmp = ((a << 30) | (a >> 2));
+    ewil_sha1:mv[3] = e + w56;
+    ewil_sha1:mv[2] = w57;
+    ewil_sha1:mv[1] = w58;
+    ewil_sha1:mv[0] = w59;
+    ::nasm::{
+        mov eax, [a]
+        pinsrd xmm1, eax, 3
+        mov eax, [b]
+        pinsrd xmm1, eax, 2
+        mov eax, [c]
+        pinsrd xmm1, eax, 1
+        mov eax, [d]
+        pinsrd xmm1, eax, 0
+        mov rax, [pmv]
+        movdqu xmm2, [rax]
+        sha1rnds4 xmm1, xmm2, 2
+        mov rax, [pout]
+        movdqu [rax], xmm1
+    }
+    a = ewil_sha1:out1[3];
+    b = ewil_sha1:out1[2];
+    c = ewil_sha1:out1[1];
+    d = ewil_sha1:out1[0];
+    e = tmp;
+    tmp = ((a << 30) | (a >> 2));
+    ewil_sha1:mv[3] = e + w60;
+    ewil_sha1:mv[2] = w61;
+    ewil_sha1:mv[1] = w62;
+    ewil_sha1:mv[0] = w63;
+    ::nasm::{
+        mov eax, [a]
+        pinsrd xmm1, eax, 3
+        mov eax, [b]
+        pinsrd xmm1, eax, 2
+        mov eax, [c]
+        pinsrd xmm1, eax, 1
+        mov eax, [d]
+        pinsrd xmm1, eax, 0
+        mov rax, [pmv]
+        movdqu xmm2, [rax]
+        sha1rnds4 xmm1, xmm2, 3
+        mov rax, [pout]
+        movdqu [rax], xmm1
+    }
+    a = ewil_sha1:out1[3];
+    b = ewil_sha1:out1[2];
+    c = ewil_sha1:out1[1];
+    d = ewil_sha1:out1[0];
+    e = tmp;
+    tmp = ((a << 30) | (a >> 2));
+    ewil_sha1:mv[3] = e + w64;
+    ewil_sha1:mv[2] = w65;
+    ewil_sha1:mv[1] = w66;
+    ewil_sha1:mv[0] = w67;
+    ::nasm::{
+        mov eax, [a]
+        pinsrd xmm1, eax, 3
+        mov eax, [b]
+        pinsrd xmm1, eax, 2
+        mov eax, [c]
+        pinsrd xmm1, eax, 1
+        mov eax, [d]
+        pinsrd xmm1, eax, 0
+        mov rax, [pmv]
+        movdqu xmm2, [rax]
+        sha1rnds4 xmm1, xmm2, 3
+        mov rax, [pout]
+        movdqu [rax], xmm1
+    }
+    a = ewil_sha1:out1[3];
+    b = ewil_sha1:out1[2];
+    c = ewil_sha1:out1[1];
+    d = ewil_sha1:out1[0];
+    e = tmp;
+    tmp = ((a << 30) | (a >> 2));
+    ewil_sha1:mv[3] = e + w68;
+    ewil_sha1:mv[2] = w69;
+    ewil_sha1:mv[1] = w70;
+    ewil_sha1:mv[0] = w71;
+    ::nasm::{
+        mov eax, [a]
+        pinsrd xmm1, eax, 3
+        mov eax, [b]
+        pinsrd xmm1, eax, 2
+        mov eax, [c]
+        pinsrd xmm1, eax, 1
+        mov eax, [d]
+        pinsrd xmm1, eax, 0
+        mov rax, [pmv]
+        movdqu xmm2, [rax]
+        sha1rnds4 xmm1, xmm2, 3
+        mov rax, [pout]
+        movdqu [rax], xmm1
+    }
+    a = ewil_sha1:out1[3];
+    b = ewil_sha1:out1[2];
+    c = ewil_sha1:out1[1];
+    d = ewil_sha1:out1[0];
+    e = tmp;
+    tmp = ((a << 30) | (a >> 2));
+    ewil_sha1:mv[3] = e + w72;
+    ewil_sha1:mv[2] = w73;
+    ewil_sha1:mv[1] = w74;
+    ewil_sha1:mv[0] = w75;
+    ::nasm::{
+        mov eax, [a]
+        pinsrd xmm1, eax, 3
+        mov eax, [b]
+        pinsrd xmm1, eax, 2
+        mov eax, [c]
+        pinsrd xmm1, eax, 1
+        mov eax, [d]
+        pinsrd xmm1, eax, 0
+        mov rax, [pmv]
+        movdqu xmm2, [rax]
+        sha1rnds4 xmm1, xmm2, 3
+        mov rax, [pout]
+        movdqu [rax], xmm1
+    }
+    a = ewil_sha1:out1[3];
+    b = ewil_sha1:out1[2];
+    c = ewil_sha1:out1[1];
+    d = ewil_sha1:out1[0];
+    e = tmp;
+    tmp = ((a << 30) | (a >> 2));
+    ewil_sha1:mv[3] = e + w76;
+    ewil_sha1:mv[2] = w77;
+    ewil_sha1:mv[1] = w78;
+    ewil_sha1:mv[0] = w79;
+    ::nasm::{
+        mov eax, [a]
+        pinsrd xmm1, eax, 3
+        mov eax, [b]
+        pinsrd xmm1, eax, 2
+        mov eax, [c]
+        pinsrd xmm1, eax, 1
+        mov eax, [d]
+        pinsrd xmm1, eax, 0
+        mov rax, [pmv]
+        movdqu xmm2, [rax]
+        sha1rnds4 xmm1, xmm2, 3
+        mov rax, [pout]
+        movdqu [rax], xmm1
+    }
+    a = ewil_sha1:out1[3];
+    b = ewil_sha1:out1[2];
+    c = ewil_sha1:out1[1];
+    d = ewil_sha1:out1[0];
+    e = tmp;
     ewil_sha1:h[0] = ewil_sha1:h[0] + a; ewil_sha1:h[1] = ewil_sha1:h[1] + b;
     ewil_sha1:h[2] = ewil_sha1:h[2] + c; ewil_sha1:h[3] = ewil_sha1:h[3] + d;
     ewil_sha1:h[4] = ewil_sha1:h[4] + e;
