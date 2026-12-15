@@ -1437,6 +1437,75 @@ fn re_pike(u64 h, u64 start_pos) -> u64 {
 
 
 
+// Byte-direct single-start Pike for pure-ASCII input (see
+// re_pike_find_bytes). Caller verifies text_is_ascii.
+fn re_pike_bytes(u64 h, u8* bytes, u64 bytelen, u64 start_pos) -> u64 {
+    u64* prog = null;
+    u64 prog_len = 0;
+    re_hdr_load(h);
+    prog = (u64*)regex:hdr_prog;
+    prog_len = regex:hdr_prog_len;
+    u64 pos = start_pos;
+    u64 clen = 0;
+    u64 nlen = 0;
+    u64 i = 0;
+    u64 pc = 0;
+    u64 kind = 0;
+    u64 x = 0;
+    u64 found = 0;
+    u64 cp = 0;
+    u64* clist = null;
+    u64* nlist = null;
+    u64* tmp = null;
+    if (pike_prepare(h, prog_len) == 0) { return(0); }
+    clist = (u64*)regex:pike_clist;
+    nlist = (u64*)regex:pike_nlist;
+    regex:pike_gen = regex:pike_gen + 1;
+    clen = 0;
+    regex:pike_bytes = (u64)bytes;
+    pike_add(h, prog, null, bytelen, clist, clen*adr, 0, pos);
+    if (clen == 0) {
+        regex:pike_bytes = 0;
+        return(0);
+    }
+    while (pos <= bytelen && found == 0) {
+        i = 0;
+        while (i < clen) {
+            if (prog[clist[i] * 4] == 11) { found = 1; break; }
+            i = i + 1;
+        }
+        if (found == 1 || pos == bytelen) { break; }
+        regex:pike_gen = regex:pike_gen + 1;
+        nlen = 0;
+        cp = (u64)bytes[pos];
+        i = 0;
+        while (i < clen) {
+            pc = clist[i];
+            kind = prog[pc * 4];
+            x = prog[pc * 4 + 1];
+            if (kind == 0) {
+                if (cp == x) { pike_add(h, prog, null, bytelen, nlist, nlen*adr, pc + 1, pos + 1); }
+            } else if (kind == 1) {
+                if (cp != 10) { pike_add(h, prog, null, bytelen, nlist, nlen*adr, pc + 1, pos + 1); }
+            } else if (kind == 2) {
+                if (pike_class_ok(h, x, cp) == 1) { pike_add(h, prog, null, bytelen, nlist, nlen*adr, pc + 1, pos + 1); }
+            }
+            i = i + 1;
+        }
+        tmp = clist;
+        clist = nlist;
+        nlist = tmp;
+        clen = nlen;
+        pos = pos + 1;
+        if (clen == 0) { break; }
+    }
+    regex:pike_bytes = 0;
+    regex:pike_clist = (u64)clist;
+    regex:pike_nlist = (u64)nlist;
+    return(found);
+}
+
+
 fn firstset_can(u64 h, u64 cp) -> u64 {
     u64* kinds = (u64*)regex:fs_kinds;
     u64* args = (u64*)regex:fs_args;
@@ -2219,6 +2288,13 @@ fn re_match_at_bytepos(u64 h, u8* text, u64 textlen, u64 bytepos_want) -> u64 {
     u64* bytepos = null;
     u64 cp = 0;
     u64 r = 0;
+    if (regex:pike_on == 1 && regex:hdr_word8 == 1 && text_is_ascii(text, textlen) == 1) {
+        if (bytepos_want <= textlen) {
+            r = re_pike_bytes(h, text, textlen, bytepos_want);
+        }
+        utf8_free();
+        return(r);
+    }
     if (regex:pike_on == 1 && regex:hdr_word8 == 1 && ncaps * 8 <= 1024) {
         caps_slots = regex:caps_scratch2*adr;
     } else {
