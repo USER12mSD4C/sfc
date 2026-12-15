@@ -138,345 +138,1057 @@ fn md5_block() {
     u32 m14 = 0;
     u32 m15 = 0;
     u32* bp = (u32*)ewil_md5:block*adr;
-    m0 = bp[0];
-    m1 = bp[1];
-    m2 = bp[2];
-    m3 = bp[3];
-    m4 = bp[4];
-    m5 = bp[5];
-    m6 = bp[6];
-    m7 = bp[7];
-    m8 = bp[8];
-    m9 = bp[9];
-    m10 = bp[10];
-    m11 = bp[11];
-    m12 = bp[12];
-    m13 = bp[13];
-    m14 = bp[14];
-    m15 = bp[15];
-    a = ewil_md5:h[0]; b = ewil_md5:h[1]; c = ewil_md5:h[2]; d = ewil_md5:h[3];
-    f = (b & c) | ((b ^ 0xffffffff) & d);
-    x = a + f + 0xd76aa478 + m0;
-    tmp = d; d = c; c = b;
-    b = b + ((x << 7) | (x >> 25));
-    a = tmp;
-    f = (b & c) | ((b ^ 0xffffffff) & d);
-    x = a + f + 0xe8c7b756 + m1;
-    tmp = d; d = c; c = b;
-    b = b + ((x << 12) | (x >> 20));
-    a = tmp;
-    f = (b & c) | ((b ^ 0xffffffff) & d);
-    x = a + f + 0x242070db + m2;
-    tmp = d; d = c; c = b;
-    b = b + ((x << 17) | (x >> 15));
-    a = tmp;
-    f = (b & c) | ((b ^ 0xffffffff) & d);
-    x = a + f + 0xc1bdceee + m3;
-    tmp = d; d = c; c = b;
-    b = b + ((x << 22) | (x >> 10));
-    a = tmp;
-    f = (b & c) | ((b ^ 0xffffffff) & d);
-    x = a + f + 0xf57c0faf + m4;
-    tmp = d; d = c; c = b;
-    b = b + ((x << 7) | (x >> 25));
-    a = tmp;
-    f = (b & c) | ((b ^ 0xffffffff) & d);
-    x = a + f + 0x4787c62a + m5;
-    tmp = d; d = c; c = b;
-    b = b + ((x << 12) | (x >> 20));
-    a = tmp;
-    f = (b & c) | ((b ^ 0xffffffff) & d);
-    x = a + f + 0xa8304613 + m6;
-    tmp = d; d = c; c = b;
-    b = b + ((x << 17) | (x >> 15));
-    a = tmp;
-    f = (b & c) | ((b ^ 0xffffffff) & d);
-    x = a + f + 0xfd469501 + m7;
-    tmp = d; d = c; c = b;
-    b = b + ((x << 22) | (x >> 10));
-    a = tmp;
-    f = (b & c) | ((b ^ 0xffffffff) & d);
-    x = a + f + 0x698098d8 + m8;
-    tmp = d; d = c; c = b;
-    b = b + ((x << 7) | (x >> 25));
-    a = tmp;
-    f = (b & c) | ((b ^ 0xffffffff) & d);
-    x = a + f + 0x8b44f7af + m9;
-    tmp = d; d = c; c = b;
-    b = b + ((x << 12) | (x >> 20));
-    a = tmp;
-    f = (b & c) | ((b ^ 0xffffffff) & d);
-    x = a + f + 0xffff5bb1 + m10;
-    tmp = d; d = c; c = b;
-    b = b + ((x << 17) | (x >> 15));
-    a = tmp;
-    f = (b & c) | ((b ^ 0xffffffff) & d);
-    x = a + f + 0x895cd7be + m11;
-    tmp = d; d = c; c = b;
-    b = b + ((x << 22) | (x >> 10));
-    a = tmp;
-    f = (b & c) | ((b ^ 0xffffffff) & d);
-    x = a + f + 0x6b901122 + m12;
-    tmp = d; d = c; c = b;
-    b = b + ((x << 7) | (x >> 25));
-    a = tmp;
-    f = (b & c) | ((b ^ 0xffffffff) & d);
-    x = a + f + 0xfd987193 + m13;
-    tmp = d; d = c; c = b;
-    b = b + ((x << 12) | (x >> 20));
-    a = tmp;
-    f = (b & c) | ((b ^ 0xffffffff) & d);
-    x = a + f + 0xa679438e + m14;
-    tmp = d; d = c; c = b;
-    b = b + ((x << 17) | (x >> 15));
-    a = tmp;
-    f = (b & c) | ((b ^ 0xffffffff) & d);
-    x = a + f + 0x49b40821 + m15;
-    tmp = d; d = c; c = b;
-    b = b + ((x << 22) | (x >> 10));
-    a = tmp;
-    f = (d & b) | ((d ^ 0xffffffff) & c);
-    x = a + f + 0xf61e2562 + m1;
-    tmp = d; d = c; c = b;
-    b = b + ((x << 5) | (x >> 27));
-    a = tmp;
-    f = (d & b) | ((d ^ 0xffffffff) & c);
-    x = a + f + 0xc040b340 + m6;
-    tmp = d; d = c; c = b;
-    b = b + ((x << 9) | (x >> 23));
-    a = tmp;
-    f = (d & b) | ((d ^ 0xffffffff) & c);
-    x = a + f + 0x265e5a51 + m11;
-    tmp = d; d = c; c = b;
-    b = b + ((x << 14) | (x >> 18));
-    a = tmp;
-    f = (d & b) | ((d ^ 0xffffffff) & c);
-    x = a + f + 0xe9b6c7aa + m0;
-    tmp = d; d = c; c = b;
-    b = b + ((x << 20) | (x >> 12));
-    a = tmp;
-    f = (d & b) | ((d ^ 0xffffffff) & c);
-    x = a + f + 0xd62f105d + m5;
-    tmp = d; d = c; c = b;
-    b = b + ((x << 5) | (x >> 27));
-    a = tmp;
-    f = (d & b) | ((d ^ 0xffffffff) & c);
-    x = a + f + 0x02441453 + m10;
-    tmp = d; d = c; c = b;
-    b = b + ((x << 9) | (x >> 23));
-    a = tmp;
-    f = (d & b) | ((d ^ 0xffffffff) & c);
-    x = a + f + 0xd8a1e681 + m15;
-    tmp = d; d = c; c = b;
-    b = b + ((x << 14) | (x >> 18));
-    a = tmp;
-    f = (d & b) | ((d ^ 0xffffffff) & c);
-    x = a + f + 0xe7d3fbc8 + m4;
-    tmp = d; d = c; c = b;
-    b = b + ((x << 20) | (x >> 12));
-    a = tmp;
-    f = (d & b) | ((d ^ 0xffffffff) & c);
-    x = a + f + 0x21e1cde6 + m9;
-    tmp = d; d = c; c = b;
-    b = b + ((x << 5) | (x >> 27));
-    a = tmp;
-    f = (d & b) | ((d ^ 0xffffffff) & c);
-    x = a + f + 0xc33707d6 + m14;
-    tmp = d; d = c; c = b;
-    b = b + ((x << 9) | (x >> 23));
-    a = tmp;
-    f = (d & b) | ((d ^ 0xffffffff) & c);
-    x = a + f + 0xf4d50d87 + m3;
-    tmp = d; d = c; c = b;
-    b = b + ((x << 14) | (x >> 18));
-    a = tmp;
-    f = (d & b) | ((d ^ 0xffffffff) & c);
-    x = a + f + 0x455a14ed + m8;
-    tmp = d; d = c; c = b;
-    b = b + ((x << 20) | (x >> 12));
-    a = tmp;
-    f = (d & b) | ((d ^ 0xffffffff) & c);
-    x = a + f + 0xa9e3e905 + m13;
-    tmp = d; d = c; c = b;
-    b = b + ((x << 5) | (x >> 27));
-    a = tmp;
-    f = (d & b) | ((d ^ 0xffffffff) & c);
-    x = a + f + 0xfcefa3f8 + m2;
-    tmp = d; d = c; c = b;
-    b = b + ((x << 9) | (x >> 23));
-    a = tmp;
-    f = (d & b) | ((d ^ 0xffffffff) & c);
-    x = a + f + 0x676f02d9 + m7;
-    tmp = d; d = c; c = b;
-    b = b + ((x << 14) | (x >> 18));
-    a = tmp;
-    f = (d & b) | ((d ^ 0xffffffff) & c);
-    x = a + f + 0x8d2a4c8a + m12;
-    tmp = d; d = c; c = b;
-    b = b + ((x << 20) | (x >> 12));
-    a = tmp;
-    f = b ^ c ^ d;
-    x = a + f + 0xfffa3942 + m5;
-    tmp = d; d = c; c = b;
-    b = b + ((x << 4) | (x >> 28));
-    a = tmp;
-    f = b ^ c ^ d;
-    x = a + f + 0x8771f681 + m8;
-    tmp = d; d = c; c = b;
-    b = b + ((x << 11) | (x >> 21));
-    a = tmp;
-    f = b ^ c ^ d;
-    x = a + f + 0x6d9d6122 + m11;
-    tmp = d; d = c; c = b;
-    b = b + ((x << 16) | (x >> 16));
-    a = tmp;
-    f = b ^ c ^ d;
-    x = a + f + 0xfde5380c + m14;
-    tmp = d; d = c; c = b;
-    b = b + ((x << 23) | (x >> 9));
-    a = tmp;
-    f = b ^ c ^ d;
-    x = a + f + 0xa4beea44 + m1;
-    tmp = d; d = c; c = b;
-    b = b + ((x << 4) | (x >> 28));
-    a = tmp;
-    f = b ^ c ^ d;
-    x = a + f + 0x4bdecfa9 + m4;
-    tmp = d; d = c; c = b;
-    b = b + ((x << 11) | (x >> 21));
-    a = tmp;
-    f = b ^ c ^ d;
-    x = a + f + 0xf6bb4b60 + m7;
-    tmp = d; d = c; c = b;
-    b = b + ((x << 16) | (x >> 16));
-    a = tmp;
-    f = b ^ c ^ d;
-    x = a + f + 0xbebfbc70 + m10;
-    tmp = d; d = c; c = b;
-    b = b + ((x << 23) | (x >> 9));
-    a = tmp;
-    f = b ^ c ^ d;
-    x = a + f + 0x289b7ec6 + m13;
-    tmp = d; d = c; c = b;
-    b = b + ((x << 4) | (x >> 28));
-    a = tmp;
-    f = b ^ c ^ d;
-    x = a + f + 0xeaa127fa + m0;
-    tmp = d; d = c; c = b;
-    b = b + ((x << 11) | (x >> 21));
-    a = tmp;
-    f = b ^ c ^ d;
-    x = a + f + 0xd4ef3085 + m3;
-    tmp = d; d = c; c = b;
-    b = b + ((x << 16) | (x >> 16));
-    a = tmp;
-    f = b ^ c ^ d;
-    x = a + f + 0x04881d05 + m6;
-    tmp = d; d = c; c = b;
-    b = b + ((x << 23) | (x >> 9));
-    a = tmp;
-    f = b ^ c ^ d;
-    x = a + f + 0xd9d4d039 + m9;
-    tmp = d; d = c; c = b;
-    b = b + ((x << 4) | (x >> 28));
-    a = tmp;
-    f = b ^ c ^ d;
-    x = a + f + 0xe6db99e5 + m12;
-    tmp = d; d = c; c = b;
-    b = b + ((x << 11) | (x >> 21));
-    a = tmp;
-    f = b ^ c ^ d;
-    x = a + f + 0x1fa27cf8 + m15;
-    tmp = d; d = c; c = b;
-    b = b + ((x << 16) | (x >> 16));
-    a = tmp;
-    f = b ^ c ^ d;
-    x = a + f + 0xc4ac5665 + m2;
-    tmp = d; d = c; c = b;
-    b = b + ((x << 23) | (x >> 9));
-    a = tmp;
-    f = c ^ (b | (d ^ 0xffffffff));
-    x = a + f + 0xf4292244 + m0;
-    tmp = d; d = c; c = b;
-    b = b + ((x << 6) | (x >> 26));
-    a = tmp;
-    f = c ^ (b | (d ^ 0xffffffff));
-    x = a + f + 0x432aff97 + m7;
-    tmp = d; d = c; c = b;
-    b = b + ((x << 10) | (x >> 22));
-    a = tmp;
-    f = c ^ (b | (d ^ 0xffffffff));
-    x = a + f + 0xab9423a7 + m14;
-    tmp = d; d = c; c = b;
-    b = b + ((x << 15) | (x >> 17));
-    a = tmp;
-    f = c ^ (b | (d ^ 0xffffffff));
-    x = a + f + 0xfc93a039 + m5;
-    tmp = d; d = c; c = b;
-    b = b + ((x << 21) | (x >> 11));
-    a = tmp;
-    f = c ^ (b | (d ^ 0xffffffff));
-    x = a + f + 0x655b59c3 + m12;
-    tmp = d; d = c; c = b;
-    b = b + ((x << 6) | (x >> 26));
-    a = tmp;
-    f = c ^ (b | (d ^ 0xffffffff));
-    x = a + f + 0x8f0ccc92 + m3;
-    tmp = d; d = c; c = b;
-    b = b + ((x << 10) | (x >> 22));
-    a = tmp;
-    f = c ^ (b | (d ^ 0xffffffff));
-    x = a + f + 0xffeff47d + m10;
-    tmp = d; d = c; c = b;
-    b = b + ((x << 15) | (x >> 17));
-    a = tmp;
-    f = c ^ (b | (d ^ 0xffffffff));
-    x = a + f + 0x85845dd1 + m1;
-    tmp = d; d = c; c = b;
-    b = b + ((x << 21) | (x >> 11));
-    a = tmp;
-    f = c ^ (b | (d ^ 0xffffffff));
-    x = a + f + 0x6fa87e4f + m8;
-    tmp = d; d = c; c = b;
-    b = b + ((x << 6) | (x >> 26));
-    a = tmp;
-    f = c ^ (b | (d ^ 0xffffffff));
-    x = a + f + 0xfe2ce6e0 + m15;
-    tmp = d; d = c; c = b;
-    b = b + ((x << 10) | (x >> 22));
-    a = tmp;
-    f = c ^ (b | (d ^ 0xffffffff));
-    x = a + f + 0xa3014314 + m6;
-    tmp = d; d = c; c = b;
-    b = b + ((x << 15) | (x >> 17));
-    a = tmp;
-    f = c ^ (b | (d ^ 0xffffffff));
-    x = a + f + 0x4e0811a1 + m13;
-    tmp = d; d = c; c = b;
-    b = b + ((x << 21) | (x >> 11));
-    a = tmp;
-    f = c ^ (b | (d ^ 0xffffffff));
-    x = a + f + 0xf7537e82 + m4;
-    tmp = d; d = c; c = b;
-    b = b + ((x << 6) | (x >> 26));
-    a = tmp;
-    f = c ^ (b | (d ^ 0xffffffff));
-    x = a + f + 0xbd3af235 + m11;
-    tmp = d; d = c; c = b;
-    b = b + ((x << 10) | (x >> 22));
-    a = tmp;
-    f = c ^ (b | (d ^ 0xffffffff));
-    x = a + f + 0x2ad7d2bb + m2;
-    tmp = d; d = c; c = b;
-    b = b + ((x << 15) | (x >> 17));
-    a = tmp;
-    f = c ^ (b | (d ^ 0xffffffff));
-    x = a + f + 0xeb86d391 + m9;
-    tmp = d; d = c; c = b;
-    b = b + ((x << 21) | (x >> 11));
-    a = tmp;
-    ewil_md5:h[0] = ewil_md5:h[0] + a; ewil_md5:h[1] = ewil_md5:h[1] + b;
-    ewil_md5:h[2] = ewil_md5:h[2] + c; ewil_md5:h[3] = ewil_md5:h[3] + d;
+    u8* pb2 = null;
+    u8* pk2 = null;
+    u8* ph2 = null;
+    pb2 = ewil_md5:block*adr;
+    pk2 = ewil_md5:k*adr;
+    ph2 = ewil_md5:h*adr;
+    ::nasm::{
+        mov r13, [pb2]
+        mov r14, [pk2]
+        mov r15, [ph2]
+        mov eax, [r15+0]
+        mov ebx, [r15+4]
+        mov ecx, [r15+8]
+        mov edx, [r15+12]
+        mov esi, edx
+        mov edx, ecx
+        mov ecx, ebx
+        mov edi, ebx
+        and edi, edx
+        mov r8d, ebx
+        not r8d
+        and r8d, esi
+        or edi, r8d
+        add edi, eax
+        mov r9d, [r13+0]
+        add edi, r9d
+        mov r9d, [r14+0]
+        add edi, r9d
+        rol edi, 7
+        add ebx, edi
+        mov eax, esi
+        mov esi, edx
+        mov edx, ecx
+        mov ecx, ebx
+        mov edi, ebx
+        and edi, edx
+        mov r8d, ebx
+        not r8d
+        and r8d, esi
+        or edi, r8d
+        add edi, eax
+        mov r9d, [r13+4]
+        add edi, r9d
+        mov r9d, [r14+4]
+        add edi, r9d
+        rol edi, 12
+        add ebx, edi
+        mov eax, esi
+        mov esi, edx
+        mov edx, ecx
+        mov ecx, ebx
+        mov edi, ebx
+        and edi, edx
+        mov r8d, ebx
+        not r8d
+        and r8d, esi
+        or edi, r8d
+        add edi, eax
+        mov r9d, [r13+8]
+        add edi, r9d
+        mov r9d, [r14+8]
+        add edi, r9d
+        rol edi, 17
+        add ebx, edi
+        mov eax, esi
+        mov esi, edx
+        mov edx, ecx
+        mov ecx, ebx
+        mov edi, ebx
+        and edi, edx
+        mov r8d, ebx
+        not r8d
+        and r8d, esi
+        or edi, r8d
+        add edi, eax
+        mov r9d, [r13+12]
+        add edi, r9d
+        mov r9d, [r14+12]
+        add edi, r9d
+        rol edi, 22
+        add ebx, edi
+        mov eax, esi
+        mov esi, edx
+        mov edx, ecx
+        mov ecx, ebx
+        mov edi, ebx
+        and edi, edx
+        mov r8d, ebx
+        not r8d
+        and r8d, esi
+        or edi, r8d
+        add edi, eax
+        mov r9d, [r13+16]
+        add edi, r9d
+        mov r9d, [r14+16]
+        add edi, r9d
+        rol edi, 7
+        add ebx, edi
+        mov eax, esi
+        mov esi, edx
+        mov edx, ecx
+        mov ecx, ebx
+        mov edi, ebx
+        and edi, edx
+        mov r8d, ebx
+        not r8d
+        and r8d, esi
+        or edi, r8d
+        add edi, eax
+        mov r9d, [r13+20]
+        add edi, r9d
+        mov r9d, [r14+20]
+        add edi, r9d
+        rol edi, 12
+        add ebx, edi
+        mov eax, esi
+        mov esi, edx
+        mov edx, ecx
+        mov ecx, ebx
+        mov edi, ebx
+        and edi, edx
+        mov r8d, ebx
+        not r8d
+        and r8d, esi
+        or edi, r8d
+        add edi, eax
+        mov r9d, [r13+24]
+        add edi, r9d
+        mov r9d, [r14+24]
+        add edi, r9d
+        rol edi, 17
+        add ebx, edi
+        mov eax, esi
+        mov esi, edx
+        mov edx, ecx
+        mov ecx, ebx
+        mov edi, ebx
+        and edi, edx
+        mov r8d, ebx
+        not r8d
+        and r8d, esi
+        or edi, r8d
+        add edi, eax
+        mov r9d, [r13+28]
+        add edi, r9d
+        mov r9d, [r14+28]
+        add edi, r9d
+        rol edi, 22
+        add ebx, edi
+        mov eax, esi
+        mov esi, edx
+        mov edx, ecx
+        mov ecx, ebx
+        mov edi, ebx
+        and edi, edx
+        mov r8d, ebx
+        not r8d
+        and r8d, esi
+        or edi, r8d
+        add edi, eax
+        mov r9d, [r13+32]
+        add edi, r9d
+        mov r9d, [r14+32]
+        add edi, r9d
+        rol edi, 7
+        add ebx, edi
+        mov eax, esi
+        mov esi, edx
+        mov edx, ecx
+        mov ecx, ebx
+        mov edi, ebx
+        and edi, edx
+        mov r8d, ebx
+        not r8d
+        and r8d, esi
+        or edi, r8d
+        add edi, eax
+        mov r9d, [r13+36]
+        add edi, r9d
+        mov r9d, [r14+36]
+        add edi, r9d
+        rol edi, 12
+        add ebx, edi
+        mov eax, esi
+        mov esi, edx
+        mov edx, ecx
+        mov ecx, ebx
+        mov edi, ebx
+        and edi, edx
+        mov r8d, ebx
+        not r8d
+        and r8d, esi
+        or edi, r8d
+        add edi, eax
+        mov r9d, [r13+40]
+        add edi, r9d
+        mov r9d, [r14+40]
+        add edi, r9d
+        rol edi, 17
+        add ebx, edi
+        mov eax, esi
+        mov esi, edx
+        mov edx, ecx
+        mov ecx, ebx
+        mov edi, ebx
+        and edi, edx
+        mov r8d, ebx
+        not r8d
+        and r8d, esi
+        or edi, r8d
+        add edi, eax
+        mov r9d, [r13+44]
+        add edi, r9d
+        mov r9d, [r14+44]
+        add edi, r9d
+        rol edi, 22
+        add ebx, edi
+        mov eax, esi
+        mov esi, edx
+        mov edx, ecx
+        mov ecx, ebx
+        mov edi, ebx
+        and edi, edx
+        mov r8d, ebx
+        not r8d
+        and r8d, esi
+        or edi, r8d
+        add edi, eax
+        mov r9d, [r13+48]
+        add edi, r9d
+        mov r9d, [r14+48]
+        add edi, r9d
+        rol edi, 7
+        add ebx, edi
+        mov eax, esi
+        mov esi, edx
+        mov edx, ecx
+        mov ecx, ebx
+        mov edi, ebx
+        and edi, edx
+        mov r8d, ebx
+        not r8d
+        and r8d, esi
+        or edi, r8d
+        add edi, eax
+        mov r9d, [r13+52]
+        add edi, r9d
+        mov r9d, [r14+52]
+        add edi, r9d
+        rol edi, 12
+        add ebx, edi
+        mov eax, esi
+        mov esi, edx
+        mov edx, ecx
+        mov ecx, ebx
+        mov edi, ebx
+        and edi, edx
+        mov r8d, ebx
+        not r8d
+        and r8d, esi
+        or edi, r8d
+        add edi, eax
+        mov r9d, [r13+56]
+        add edi, r9d
+        mov r9d, [r14+56]
+        add edi, r9d
+        rol edi, 17
+        add ebx, edi
+        mov eax, esi
+        mov esi, edx
+        mov edx, ecx
+        mov ecx, ebx
+        mov edi, ebx
+        and edi, edx
+        mov r8d, ebx
+        not r8d
+        and r8d, esi
+        or edi, r8d
+        add edi, eax
+        mov r9d, [r13+60]
+        add edi, r9d
+        mov r9d, [r14+60]
+        add edi, r9d
+        rol edi, 22
+        add ebx, edi
+        mov eax, esi
+        mov esi, edx
+        mov edx, ecx
+        mov ecx, ebx
+        mov edi, esi
+        and edi, ebx
+        mov r8d, esi
+        not r8d
+        and r8d, edx
+        or edi, r8d
+        add edi, eax
+        mov r9d, [r13+4]
+        add edi, r9d
+        mov r9d, [r14+64]
+        add edi, r9d
+        rol edi, 5
+        add ebx, edi
+        mov eax, esi
+        mov esi, edx
+        mov edx, ecx
+        mov ecx, ebx
+        mov edi, esi
+        and edi, ebx
+        mov r8d, esi
+        not r8d
+        and r8d, edx
+        or edi, r8d
+        add edi, eax
+        mov r9d, [r13+24]
+        add edi, r9d
+        mov r9d, [r14+68]
+        add edi, r9d
+        rol edi, 9
+        add ebx, edi
+        mov eax, esi
+        mov esi, edx
+        mov edx, ecx
+        mov ecx, ebx
+        mov edi, esi
+        and edi, ebx
+        mov r8d, esi
+        not r8d
+        and r8d, edx
+        or edi, r8d
+        add edi, eax
+        mov r9d, [r13+44]
+        add edi, r9d
+        mov r9d, [r14+72]
+        add edi, r9d
+        rol edi, 14
+        add ebx, edi
+        mov eax, esi
+        mov esi, edx
+        mov edx, ecx
+        mov ecx, ebx
+        mov edi, esi
+        and edi, ebx
+        mov r8d, esi
+        not r8d
+        and r8d, edx
+        or edi, r8d
+        add edi, eax
+        mov r9d, [r13+0]
+        add edi, r9d
+        mov r9d, [r14+76]
+        add edi, r9d
+        rol edi, 20
+        add ebx, edi
+        mov eax, esi
+        mov esi, edx
+        mov edx, ecx
+        mov ecx, ebx
+        mov edi, esi
+        and edi, ebx
+        mov r8d, esi
+        not r8d
+        and r8d, edx
+        or edi, r8d
+        add edi, eax
+        mov r9d, [r13+20]
+        add edi, r9d
+        mov r9d, [r14+80]
+        add edi, r9d
+        rol edi, 5
+        add ebx, edi
+        mov eax, esi
+        mov esi, edx
+        mov edx, ecx
+        mov ecx, ebx
+        mov edi, esi
+        and edi, ebx
+        mov r8d, esi
+        not r8d
+        and r8d, edx
+        or edi, r8d
+        add edi, eax
+        mov r9d, [r13+40]
+        add edi, r9d
+        mov r9d, [r14+84]
+        add edi, r9d
+        rol edi, 9
+        add ebx, edi
+        mov eax, esi
+        mov esi, edx
+        mov edx, ecx
+        mov ecx, ebx
+        mov edi, esi
+        and edi, ebx
+        mov r8d, esi
+        not r8d
+        and r8d, edx
+        or edi, r8d
+        add edi, eax
+        mov r9d, [r13+60]
+        add edi, r9d
+        mov r9d, [r14+88]
+        add edi, r9d
+        rol edi, 14
+        add ebx, edi
+        mov eax, esi
+        mov esi, edx
+        mov edx, ecx
+        mov ecx, ebx
+        mov edi, esi
+        and edi, ebx
+        mov r8d, esi
+        not r8d
+        and r8d, edx
+        or edi, r8d
+        add edi, eax
+        mov r9d, [r13+16]
+        add edi, r9d
+        mov r9d, [r14+92]
+        add edi, r9d
+        rol edi, 20
+        add ebx, edi
+        mov eax, esi
+        mov esi, edx
+        mov edx, ecx
+        mov ecx, ebx
+        mov edi, esi
+        and edi, ebx
+        mov r8d, esi
+        not r8d
+        and r8d, edx
+        or edi, r8d
+        add edi, eax
+        mov r9d, [r13+36]
+        add edi, r9d
+        mov r9d, [r14+96]
+        add edi, r9d
+        rol edi, 5
+        add ebx, edi
+        mov eax, esi
+        mov esi, edx
+        mov edx, ecx
+        mov ecx, ebx
+        mov edi, esi
+        and edi, ebx
+        mov r8d, esi
+        not r8d
+        and r8d, edx
+        or edi, r8d
+        add edi, eax
+        mov r9d, [r13+56]
+        add edi, r9d
+        mov r9d, [r14+100]
+        add edi, r9d
+        rol edi, 9
+        add ebx, edi
+        mov eax, esi
+        mov esi, edx
+        mov edx, ecx
+        mov ecx, ebx
+        mov edi, esi
+        and edi, ebx
+        mov r8d, esi
+        not r8d
+        and r8d, edx
+        or edi, r8d
+        add edi, eax
+        mov r9d, [r13+12]
+        add edi, r9d
+        mov r9d, [r14+104]
+        add edi, r9d
+        rol edi, 14
+        add ebx, edi
+        mov eax, esi
+        mov esi, edx
+        mov edx, ecx
+        mov ecx, ebx
+        mov edi, esi
+        and edi, ebx
+        mov r8d, esi
+        not r8d
+        and r8d, edx
+        or edi, r8d
+        add edi, eax
+        mov r9d, [r13+32]
+        add edi, r9d
+        mov r9d, [r14+108]
+        add edi, r9d
+        rol edi, 20
+        add ebx, edi
+        mov eax, esi
+        mov esi, edx
+        mov edx, ecx
+        mov ecx, ebx
+        mov edi, esi
+        and edi, ebx
+        mov r8d, esi
+        not r8d
+        and r8d, edx
+        or edi, r8d
+        add edi, eax
+        mov r9d, [r13+52]
+        add edi, r9d
+        mov r9d, [r14+112]
+        add edi, r9d
+        rol edi, 5
+        add ebx, edi
+        mov eax, esi
+        mov esi, edx
+        mov edx, ecx
+        mov ecx, ebx
+        mov edi, esi
+        and edi, ebx
+        mov r8d, esi
+        not r8d
+        and r8d, edx
+        or edi, r8d
+        add edi, eax
+        mov r9d, [r13+8]
+        add edi, r9d
+        mov r9d, [r14+116]
+        add edi, r9d
+        rol edi, 9
+        add ebx, edi
+        mov eax, esi
+        mov esi, edx
+        mov edx, ecx
+        mov ecx, ebx
+        mov edi, esi
+        and edi, ebx
+        mov r8d, esi
+        not r8d
+        and r8d, edx
+        or edi, r8d
+        add edi, eax
+        mov r9d, [r13+28]
+        add edi, r9d
+        mov r9d, [r14+120]
+        add edi, r9d
+        rol edi, 14
+        add ebx, edi
+        mov eax, esi
+        mov esi, edx
+        mov edx, ecx
+        mov ecx, ebx
+        mov edi, esi
+        and edi, ebx
+        mov r8d, esi
+        not r8d
+        and r8d, edx
+        or edi, r8d
+        add edi, eax
+        mov r9d, [r13+48]
+        add edi, r9d
+        mov r9d, [r14+124]
+        add edi, r9d
+        rol edi, 20
+        add ebx, edi
+        mov eax, esi
+        mov esi, edx
+        mov edx, ecx
+        mov ecx, ebx
+        mov edi, ebx
+        xor edi, edx
+        xor edi, esi
+        add edi, eax
+        mov r9d, [r13+20]
+        add edi, r9d
+        mov r9d, [r14+128]
+        add edi, r9d
+        rol edi, 4
+        add ebx, edi
+        mov eax, esi
+        mov esi, edx
+        mov edx, ecx
+        mov ecx, ebx
+        mov edi, ebx
+        xor edi, edx
+        xor edi, esi
+        add edi, eax
+        mov r9d, [r13+32]
+        add edi, r9d
+        mov r9d, [r14+132]
+        add edi, r9d
+        rol edi, 11
+        add ebx, edi
+        mov eax, esi
+        mov esi, edx
+        mov edx, ecx
+        mov ecx, ebx
+        mov edi, ebx
+        xor edi, edx
+        xor edi, esi
+        add edi, eax
+        mov r9d, [r13+44]
+        add edi, r9d
+        mov r9d, [r14+136]
+        add edi, r9d
+        rol edi, 16
+        add ebx, edi
+        mov eax, esi
+        mov esi, edx
+        mov edx, ecx
+        mov ecx, ebx
+        mov edi, ebx
+        xor edi, edx
+        xor edi, esi
+        add edi, eax
+        mov r9d, [r13+56]
+        add edi, r9d
+        mov r9d, [r14+140]
+        add edi, r9d
+        rol edi, 23
+        add ebx, edi
+        mov eax, esi
+        mov esi, edx
+        mov edx, ecx
+        mov ecx, ebx
+        mov edi, ebx
+        xor edi, edx
+        xor edi, esi
+        add edi, eax
+        mov r9d, [r13+4]
+        add edi, r9d
+        mov r9d, [r14+144]
+        add edi, r9d
+        rol edi, 4
+        add ebx, edi
+        mov eax, esi
+        mov esi, edx
+        mov edx, ecx
+        mov ecx, ebx
+        mov edi, ebx
+        xor edi, edx
+        xor edi, esi
+        add edi, eax
+        mov r9d, [r13+16]
+        add edi, r9d
+        mov r9d, [r14+148]
+        add edi, r9d
+        rol edi, 11
+        add ebx, edi
+        mov eax, esi
+        mov esi, edx
+        mov edx, ecx
+        mov ecx, ebx
+        mov edi, ebx
+        xor edi, edx
+        xor edi, esi
+        add edi, eax
+        mov r9d, [r13+28]
+        add edi, r9d
+        mov r9d, [r14+152]
+        add edi, r9d
+        rol edi, 16
+        add ebx, edi
+        mov eax, esi
+        mov esi, edx
+        mov edx, ecx
+        mov ecx, ebx
+        mov edi, ebx
+        xor edi, edx
+        xor edi, esi
+        add edi, eax
+        mov r9d, [r13+40]
+        add edi, r9d
+        mov r9d, [r14+156]
+        add edi, r9d
+        rol edi, 23
+        add ebx, edi
+        mov eax, esi
+        mov esi, edx
+        mov edx, ecx
+        mov ecx, ebx
+        mov edi, ebx
+        xor edi, edx
+        xor edi, esi
+        add edi, eax
+        mov r9d, [r13+52]
+        add edi, r9d
+        mov r9d, [r14+160]
+        add edi, r9d
+        rol edi, 4
+        add ebx, edi
+        mov eax, esi
+        mov esi, edx
+        mov edx, ecx
+        mov ecx, ebx
+        mov edi, ebx
+        xor edi, edx
+        xor edi, esi
+        add edi, eax
+        mov r9d, [r13+0]
+        add edi, r9d
+        mov r9d, [r14+164]
+        add edi, r9d
+        rol edi, 11
+        add ebx, edi
+        mov eax, esi
+        mov esi, edx
+        mov edx, ecx
+        mov ecx, ebx
+        mov edi, ebx
+        xor edi, edx
+        xor edi, esi
+        add edi, eax
+        mov r9d, [r13+12]
+        add edi, r9d
+        mov r9d, [r14+168]
+        add edi, r9d
+        rol edi, 16
+        add ebx, edi
+        mov eax, esi
+        mov esi, edx
+        mov edx, ecx
+        mov ecx, ebx
+        mov edi, ebx
+        xor edi, edx
+        xor edi, esi
+        add edi, eax
+        mov r9d, [r13+24]
+        add edi, r9d
+        mov r9d, [r14+172]
+        add edi, r9d
+        rol edi, 23
+        add ebx, edi
+        mov eax, esi
+        mov esi, edx
+        mov edx, ecx
+        mov ecx, ebx
+        mov edi, ebx
+        xor edi, edx
+        xor edi, esi
+        add edi, eax
+        mov r9d, [r13+36]
+        add edi, r9d
+        mov r9d, [r14+176]
+        add edi, r9d
+        rol edi, 4
+        add ebx, edi
+        mov eax, esi
+        mov esi, edx
+        mov edx, ecx
+        mov ecx, ebx
+        mov edi, ebx
+        xor edi, edx
+        xor edi, esi
+        add edi, eax
+        mov r9d, [r13+48]
+        add edi, r9d
+        mov r9d, [r14+180]
+        add edi, r9d
+        rol edi, 11
+        add ebx, edi
+        mov eax, esi
+        mov esi, edx
+        mov edx, ecx
+        mov ecx, ebx
+        mov edi, ebx
+        xor edi, edx
+        xor edi, esi
+        add edi, eax
+        mov r9d, [r13+60]
+        add edi, r9d
+        mov r9d, [r14+184]
+        add edi, r9d
+        rol edi, 16
+        add ebx, edi
+        mov eax, esi
+        mov esi, edx
+        mov edx, ecx
+        mov ecx, ebx
+        mov edi, ebx
+        xor edi, edx
+        xor edi, esi
+        add edi, eax
+        mov r9d, [r13+8]
+        add edi, r9d
+        mov r9d, [r14+188]
+        add edi, r9d
+        rol edi, 23
+        add ebx, edi
+        mov eax, esi
+        mov esi, edx
+        mov edx, ecx
+        mov ecx, ebx
+        mov edi, ebx
+        mov r8d, esi
+        not r8d
+        or edi, r8d
+        xor edi, edx
+        add edi, eax
+        mov r9d, [r13+0]
+        add edi, r9d
+        mov r9d, [r14+192]
+        add edi, r9d
+        rol edi, 6
+        add ebx, edi
+        mov eax, esi
+        mov esi, edx
+        mov edx, ecx
+        mov ecx, ebx
+        mov edi, ebx
+        mov r8d, esi
+        not r8d
+        or edi, r8d
+        xor edi, edx
+        add edi, eax
+        mov r9d, [r13+28]
+        add edi, r9d
+        mov r9d, [r14+196]
+        add edi, r9d
+        rol edi, 10
+        add ebx, edi
+        mov eax, esi
+        mov esi, edx
+        mov edx, ecx
+        mov ecx, ebx
+        mov edi, ebx
+        mov r8d, esi
+        not r8d
+        or edi, r8d
+        xor edi, edx
+        add edi, eax
+        mov r9d, [r13+56]
+        add edi, r9d
+        mov r9d, [r14+200]
+        add edi, r9d
+        rol edi, 15
+        add ebx, edi
+        mov eax, esi
+        mov esi, edx
+        mov edx, ecx
+        mov ecx, ebx
+        mov edi, ebx
+        mov r8d, esi
+        not r8d
+        or edi, r8d
+        xor edi, edx
+        add edi, eax
+        mov r9d, [r13+20]
+        add edi, r9d
+        mov r9d, [r14+204]
+        add edi, r9d
+        rol edi, 21
+        add ebx, edi
+        mov eax, esi
+        mov esi, edx
+        mov edx, ecx
+        mov ecx, ebx
+        mov edi, ebx
+        mov r8d, esi
+        not r8d
+        or edi, r8d
+        xor edi, edx
+        add edi, eax
+        mov r9d, [r13+48]
+        add edi, r9d
+        mov r9d, [r14+208]
+        add edi, r9d
+        rol edi, 6
+        add ebx, edi
+        mov eax, esi
+        mov esi, edx
+        mov edx, ecx
+        mov ecx, ebx
+        mov edi, ebx
+        mov r8d, esi
+        not r8d
+        or edi, r8d
+        xor edi, edx
+        add edi, eax
+        mov r9d, [r13+12]
+        add edi, r9d
+        mov r9d, [r14+212]
+        add edi, r9d
+        rol edi, 10
+        add ebx, edi
+        mov eax, esi
+        mov esi, edx
+        mov edx, ecx
+        mov ecx, ebx
+        mov edi, ebx
+        mov r8d, esi
+        not r8d
+        or edi, r8d
+        xor edi, edx
+        add edi, eax
+        mov r9d, [r13+40]
+        add edi, r9d
+        mov r9d, [r14+216]
+        add edi, r9d
+        rol edi, 15
+        add ebx, edi
+        mov eax, esi
+        mov esi, edx
+        mov edx, ecx
+        mov ecx, ebx
+        mov edi, ebx
+        mov r8d, esi
+        not r8d
+        or edi, r8d
+        xor edi, edx
+        add edi, eax
+        mov r9d, [r13+4]
+        add edi, r9d
+        mov r9d, [r14+220]
+        add edi, r9d
+        rol edi, 21
+        add ebx, edi
+        mov eax, esi
+        mov esi, edx
+        mov edx, ecx
+        mov ecx, ebx
+        mov edi, ebx
+        mov r8d, esi
+        not r8d
+        or edi, r8d
+        xor edi, edx
+        add edi, eax
+        mov r9d, [r13+32]
+        add edi, r9d
+        mov r9d, [r14+224]
+        add edi, r9d
+        rol edi, 6
+        add ebx, edi
+        mov eax, esi
+        mov esi, edx
+        mov edx, ecx
+        mov ecx, ebx
+        mov edi, ebx
+        mov r8d, esi
+        not r8d
+        or edi, r8d
+        xor edi, edx
+        add edi, eax
+        mov r9d, [r13+60]
+        add edi, r9d
+        mov r9d, [r14+228]
+        add edi, r9d
+        rol edi, 10
+        add ebx, edi
+        mov eax, esi
+        mov esi, edx
+        mov edx, ecx
+        mov ecx, ebx
+        mov edi, ebx
+        mov r8d, esi
+        not r8d
+        or edi, r8d
+        xor edi, edx
+        add edi, eax
+        mov r9d, [r13+24]
+        add edi, r9d
+        mov r9d, [r14+232]
+        add edi, r9d
+        rol edi, 15
+        add ebx, edi
+        mov eax, esi
+        mov esi, edx
+        mov edx, ecx
+        mov ecx, ebx
+        mov edi, ebx
+        mov r8d, esi
+        not r8d
+        or edi, r8d
+        xor edi, edx
+        add edi, eax
+        mov r9d, [r13+52]
+        add edi, r9d
+        mov r9d, [r14+236]
+        add edi, r9d
+        rol edi, 21
+        add ebx, edi
+        mov eax, esi
+        mov esi, edx
+        mov edx, ecx
+        mov ecx, ebx
+        mov edi, ebx
+        mov r8d, esi
+        not r8d
+        or edi, r8d
+        xor edi, edx
+        add edi, eax
+        mov r9d, [r13+16]
+        add edi, r9d
+        mov r9d, [r14+240]
+        add edi, r9d
+        rol edi, 6
+        add ebx, edi
+        mov eax, esi
+        mov esi, edx
+        mov edx, ecx
+        mov ecx, ebx
+        mov edi, ebx
+        mov r8d, esi
+        not r8d
+        or edi, r8d
+        xor edi, edx
+        add edi, eax
+        mov r9d, [r13+44]
+        add edi, r9d
+        mov r9d, [r14+244]
+        add edi, r9d
+        rol edi, 10
+        add ebx, edi
+        mov eax, esi
+        mov esi, edx
+        mov edx, ecx
+        mov ecx, ebx
+        mov edi, ebx
+        mov r8d, esi
+        not r8d
+        or edi, r8d
+        xor edi, edx
+        add edi, eax
+        mov r9d, [r13+8]
+        add edi, r9d
+        mov r9d, [r14+248]
+        add edi, r9d
+        rol edi, 15
+        add ebx, edi
+        mov eax, esi
+        mov esi, edx
+        mov edx, ecx
+        mov ecx, ebx
+        mov edi, ebx
+        mov r8d, esi
+        not r8d
+        or edi, r8d
+        xor edi, edx
+        add edi, eax
+        mov r9d, [r13+36]
+        add edi, r9d
+        mov r9d, [r14+252]
+        add edi, r9d
+        rol edi, 21
+        add ebx, edi
+        mov eax, esi
+        mov r9d, [r15+0]
+        add eax, r9d
+        mov [r15+0], eax
+        mov r9d, [r15+4]
+        add ebx, r9d
+        mov [r15+4], ebx
+        mov r9d, [r15+8]
+        add ecx, r9d
+        mov [r15+8], ecx
+        mov r9d, [r15+12]
+        add edx, r9d
+        mov [r15+12], edx
+    }
     ewil_md5:blen = 0;
 }
 
