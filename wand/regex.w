@@ -58,6 +58,9 @@ sect.regex
     u64 fs_args = 0;
     u64 fs_disabled = 0;
     u8 fstable[256];
+    u8 caps_scratch[1024];
+    u8 caps_scratch2[1024];
+    u64 dec_skip_pos = 0;
 EOS
 
 fn re_set_error(u8* msg) {
@@ -180,21 +183,23 @@ fn utf8_decode(u8* bytes, u64 len) -> u64 {
             u64 wbits = load_u64_at(bytes + i, 0);
             if ((wbits & 0x8080808080808080) == 0) {
                 cps[n] = (wbits) & 255;
-                pos[n] = i;
                 cps[n + 1] = (wbits >> 8) & 255;
-                pos[n + 1] = i + 1;
                 cps[n + 2] = (wbits >> 16) & 255;
-                pos[n + 2] = i + 2;
                 cps[n + 3] = (wbits >> 24) & 255;
-                pos[n + 3] = i + 3;
                 cps[n + 4] = (wbits >> 32) & 255;
-                pos[n + 4] = i + 4;
                 cps[n + 5] = (wbits >> 40) & 255;
-                pos[n + 5] = i + 5;
                 cps[n + 6] = (wbits >> 48) & 255;
-                pos[n + 6] = i + 6;
                 cps[n + 7] = (wbits >> 56) & 255;
-                pos[n + 7] = i + 7;
+                if (regex:dec_skip_pos == 0) {
+                    pos[n] = i;
+                    pos[n + 1] = i + 1;
+                    pos[n + 2] = i + 2;
+                    pos[n + 3] = i + 3;
+                    pos[n + 4] = i + 4;
+                    pos[n + 5] = i + 5;
+                    pos[n + 6] = i + 6;
+                    pos[n + 7] = i + 7;
+                }
                 n = n + 8;
                 i = i + 8;
                 continue;
@@ -235,11 +240,15 @@ fn utf8_decode(u8* bytes, u64 len) -> u64 {
             need = 1;
         }
         store_u64_at(cps, n, cp);
-        store_u64_at(pos, n, i);
+        if (regex:dec_skip_pos == 0) {
+            store_u64_at(pos, n, i);
+        }
         n = n + 1;
         i = i + need;
     }
-    store_u64_at(pos, n, len);
+    if (regex:dec_skip_pos == 0) {
+        store_u64_at(pos, n, len);
+    }
     regex:dec_cps = (u64)cps;
     regex:dec_pos = (u64)pos;
     regex:dec_len = n;
@@ -1952,21 +1961,26 @@ fn re_find_at(u64 h, u8* text, u64 textlen, u64 start_param, u8* caps_bytes) -> 
     u64 startcp = 0;
     u64 pos = 0;
     u64 found = 0;
-    u8* caps_slots = malloc(ncaps * 8);
+    u8* caps_slots = null;
     u64* bytepos = null;
     u64 g = 0;
     u64 s1 = 0;
     u64 s2 = 0;
-    if (caps_slots == null) {
-        return(0);
+    u64 pike_ok = 0;
+    if (regex:pike_on == 1 && load_u64_at(h_addr(h), 8) == 1) {
+        pike_ok = 1;
+    }
+    if (pike_ok == 1) {
+        regex:dec_skip_pos = 1;
     }
     cplen = utf8_decode(text, textlen);
+    regex:dec_skip_pos = 0;
     bytepos = (u64*)regex:dec_pos;
     startcp = start_param;
     if (startcp > cplen) {
         startcp = cplen;
     }
-    if (regex:pike_on == 1 && load_u64_at(h_addr(h), 8) == 1) {
+    if (pike_ok == 1) {
         found = re_pike_find(h, startcp);
         if (found == 1) {
             g = 0;
@@ -1976,9 +1990,12 @@ fn re_find_at(u64 h, u8* text, u64 textlen, u64 start_param, u8* caps_bytes) -> 
                 g = g + 1;
             }
         }
-        mfree(caps_slots);
         utf8_free();
         return(found);
+    }
+    caps_slots = malloc(ncaps * 8);
+    if (caps_slots == null) {
+        return(0);
     }
     pos = startcp;
     while (pos <= cplen && found == 0) {
@@ -2012,11 +2029,18 @@ fn re_find_at(u64 h, u8* text, u64 textlen, u64 start_param, u8* caps_bytes) -> 
 
 fn re_match_at_bytepos(u64 h, u8* text, u64 textlen, u64 bytepos_want) -> u64 {
     u64 ncaps = load_u64_at(h_addr(h), 3);
-    u8* caps_slots = malloc(ncaps * 8);
+    u8* caps_slots = null;
+    u64 slot_malloc = 0;
     u64 cplen = 0;
     u64* bytepos = null;
     u64 cp = 0;
     u64 r = 0;
+    if (regex:pike_on == 1 && load_u64_at(h_addr(h), 8) == 1 && ncaps * 8 <= 1024) {
+        caps_slots = regex:caps_scratch2*adr;
+    } else {
+        caps_slots = malloc(ncaps * 8);
+        slot_malloc = 1;
+    }
     if (caps_slots == null) {
         return(0);
     }
@@ -2041,15 +2065,21 @@ fn re_match_at_bytepos(u64 h, u8* text, u64 textlen, u64 bytepos_want) -> u64 {
     if (cp <= cplen) {
         r = re_run(h, cp, (u64*)caps_slots);
     }
-    mfree(caps_slots);
+    if (slot_malloc == 1) {
+        mfree(caps_slots);
+    }
     utf8_free();
     return(r);
 }
 
 fn re_is_match(u64 h, u8* text, u64 textlen) -> u64 {
     u64 ngroups = load_u64_at(h_addr(h), 2);
-    u8* caps = malloc((ngroups + 1) * 16);
+    u8* caps = null;
     u64 r = 0;
+    if (regex:pike_on == 1 && load_u64_at(h_addr(h), 8) == 1 && (ngroups + 1) * 16 <= 1024) {
+        return(re_find_at(h, text, textlen, 0, regex:caps_scratch*adr));
+    }
+    caps = malloc((ngroups + 1) * 16);
     if (caps == null) {
         return(0);
     }
