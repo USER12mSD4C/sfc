@@ -116,6 +116,7 @@ fn sha1_block() {
     u32 w79 = 0;
     u8* blk = ewil_sha1:block*adr;
     u8* pmv = null;
+    u8* pw = null;
     u8* pout = null;
     w0 = ((u32)blk[0] << 24) | ((u32)blk[1] << 16) | ((u32)blk[2] << 8) | (u32)blk[3];
     w1 = ((u32)blk[4] << 24) | ((u32)blk[5] << 16) | ((u32)blk[6] << 8) | (u32)blk[7];
@@ -133,78 +134,610 @@ fn sha1_block() {
     w13 = ((u32)blk[52] << 24) | ((u32)blk[53] << 16) | ((u32)blk[54] << 8) | (u32)blk[55];
     w14 = ((u32)blk[56] << 24) | ((u32)blk[57] << 16) | ((u32)blk[58] << 8) | (u32)blk[59];
     w15 = ((u32)blk[60] << 24) | ((u32)blk[61] << 16) | ((u32)blk[62] << 8) | (u32)blk[63];
-    w16 = ((w13 ^ w8 ^ w2 ^ w0) << 1) | ((w13 ^ w8 ^ w2 ^ w0) >> 31);
-    w17 = ((w14 ^ w9 ^ w3 ^ w1) << 1) | ((w14 ^ w9 ^ w3 ^ w1) >> 31);
-    w18 = ((w15 ^ w10 ^ w4 ^ w2) << 1) | ((w15 ^ w10 ^ w4 ^ w2) >> 31);
-    w19 = ((w16 ^ w11 ^ w5 ^ w3) << 1) | ((w16 ^ w11 ^ w5 ^ w3) >> 31);
-    w20 = ((w17 ^ w12 ^ w6 ^ w4) << 1) | ((w17 ^ w12 ^ w6 ^ w4) >> 31);
-    w21 = ((w18 ^ w13 ^ w7 ^ w5) << 1) | ((w18 ^ w13 ^ w7 ^ w5) >> 31);
-    w22 = ((w19 ^ w14 ^ w8 ^ w6) << 1) | ((w19 ^ w14 ^ w8 ^ w6) >> 31);
-    w23 = ((w20 ^ w15 ^ w9 ^ w7) << 1) | ((w20 ^ w15 ^ w9 ^ w7) >> 31);
-    w24 = ((w21 ^ w16 ^ w10 ^ w8) << 1) | ((w21 ^ w16 ^ w10 ^ w8) >> 31);
-    w25 = ((w22 ^ w17 ^ w11 ^ w9) << 1) | ((w22 ^ w17 ^ w11 ^ w9) >> 31);
-    w26 = ((w23 ^ w18 ^ w12 ^ w10) << 1) | ((w23 ^ w18 ^ w12 ^ w10) >> 31);
-    w27 = ((w24 ^ w19 ^ w13 ^ w11) << 1) | ((w24 ^ w19 ^ w13 ^ w11) >> 31);
-    w28 = ((w25 ^ w20 ^ w14 ^ w12) << 1) | ((w25 ^ w20 ^ w14 ^ w12) >> 31);
-    w29 = ((w26 ^ w21 ^ w15 ^ w13) << 1) | ((w26 ^ w21 ^ w15 ^ w13) >> 31);
-    w30 = ((w27 ^ w22 ^ w16 ^ w14) << 1) | ((w27 ^ w22 ^ w16 ^ w14) >> 31);
-    w31 = ((w28 ^ w23 ^ w17 ^ w15) << 1) | ((w28 ^ w23 ^ w17 ^ w15) >> 31);
-    w32 = ((w29 ^ w24 ^ w18 ^ w16) << 1) | ((w29 ^ w24 ^ w18 ^ w16) >> 31);
-    w33 = ((w30 ^ w25 ^ w19 ^ w17) << 1) | ((w30 ^ w25 ^ w19 ^ w17) >> 31);
-    w34 = ((w31 ^ w26 ^ w20 ^ w18) << 1) | ((w31 ^ w26 ^ w20 ^ w18) >> 31);
-    w35 = ((w32 ^ w27 ^ w21 ^ w19) << 1) | ((w32 ^ w27 ^ w21 ^ w19) >> 31);
-    w36 = ((w33 ^ w28 ^ w22 ^ w20) << 1) | ((w33 ^ w28 ^ w22 ^ w20) >> 31);
-    w37 = ((w34 ^ w29 ^ w23 ^ w21) << 1) | ((w34 ^ w29 ^ w23 ^ w21) >> 31);
-    w38 = ((w35 ^ w30 ^ w24 ^ w22) << 1) | ((w35 ^ w30 ^ w24 ^ w22) >> 31);
-    w39 = ((w36 ^ w31 ^ w25 ^ w23) << 1) | ((w36 ^ w31 ^ w25 ^ w23) >> 31);
-    w40 = ((w37 ^ w32 ^ w26 ^ w24) << 1) | ((w37 ^ w32 ^ w26 ^ w24) >> 31);
-    w41 = ((w38 ^ w33 ^ w27 ^ w25) << 1) | ((w38 ^ w33 ^ w27 ^ w25) >> 31);
-    w42 = ((w39 ^ w34 ^ w28 ^ w26) << 1) | ((w39 ^ w34 ^ w28 ^ w26) >> 31);
-    w43 = ((w40 ^ w35 ^ w29 ^ w27) << 1) | ((w40 ^ w35 ^ w29 ^ w27) >> 31);
-    w44 = ((w41 ^ w36 ^ w30 ^ w28) << 1) | ((w41 ^ w36 ^ w30 ^ w28) >> 31);
-    w45 = ((w42 ^ w37 ^ w31 ^ w29) << 1) | ((w42 ^ w37 ^ w31 ^ w29) >> 31);
-    w46 = ((w43 ^ w38 ^ w32 ^ w30) << 1) | ((w43 ^ w38 ^ w32 ^ w30) >> 31);
-    w47 = ((w44 ^ w39 ^ w33 ^ w31) << 1) | ((w44 ^ w39 ^ w33 ^ w31) >> 31);
-    w48 = ((w45 ^ w40 ^ w34 ^ w32) << 1) | ((w45 ^ w40 ^ w34 ^ w32) >> 31);
-    w49 = ((w46 ^ w41 ^ w35 ^ w33) << 1) | ((w46 ^ w41 ^ w35 ^ w33) >> 31);
-    w50 = ((w47 ^ w42 ^ w36 ^ w34) << 1) | ((w47 ^ w42 ^ w36 ^ w34) >> 31);
-    w51 = ((w48 ^ w43 ^ w37 ^ w35) << 1) | ((w48 ^ w43 ^ w37 ^ w35) >> 31);
-    w52 = ((w49 ^ w44 ^ w38 ^ w36) << 1) | ((w49 ^ w44 ^ w38 ^ w36) >> 31);
-    w53 = ((w50 ^ w45 ^ w39 ^ w37) << 1) | ((w50 ^ w45 ^ w39 ^ w37) >> 31);
-    w54 = ((w51 ^ w46 ^ w40 ^ w38) << 1) | ((w51 ^ w46 ^ w40 ^ w38) >> 31);
-    w55 = ((w52 ^ w47 ^ w41 ^ w39) << 1) | ((w52 ^ w47 ^ w41 ^ w39) >> 31);
-    w56 = ((w53 ^ w48 ^ w42 ^ w40) << 1) | ((w53 ^ w48 ^ w42 ^ w40) >> 31);
-    w57 = ((w54 ^ w49 ^ w43 ^ w41) << 1) | ((w54 ^ w49 ^ w43 ^ w41) >> 31);
-    w58 = ((w55 ^ w50 ^ w44 ^ w42) << 1) | ((w55 ^ w50 ^ w44 ^ w42) >> 31);
-    w59 = ((w56 ^ w51 ^ w45 ^ w43) << 1) | ((w56 ^ w51 ^ w45 ^ w43) >> 31);
-    w60 = ((w57 ^ w52 ^ w46 ^ w44) << 1) | ((w57 ^ w52 ^ w46 ^ w44) >> 31);
-    w61 = ((w58 ^ w53 ^ w47 ^ w45) << 1) | ((w58 ^ w53 ^ w47 ^ w45) >> 31);
-    w62 = ((w59 ^ w54 ^ w48 ^ w46) << 1) | ((w59 ^ w54 ^ w48 ^ w46) >> 31);
-    w63 = ((w60 ^ w55 ^ w49 ^ w47) << 1) | ((w60 ^ w55 ^ w49 ^ w47) >> 31);
-    w64 = ((w61 ^ w56 ^ w50 ^ w48) << 1) | ((w61 ^ w56 ^ w50 ^ w48) >> 31);
-    w65 = ((w62 ^ w57 ^ w51 ^ w49) << 1) | ((w62 ^ w57 ^ w51 ^ w49) >> 31);
-    w66 = ((w63 ^ w58 ^ w52 ^ w50) << 1) | ((w63 ^ w58 ^ w52 ^ w50) >> 31);
-    w67 = ((w64 ^ w59 ^ w53 ^ w51) << 1) | ((w64 ^ w59 ^ w53 ^ w51) >> 31);
-    w68 = ((w65 ^ w60 ^ w54 ^ w52) << 1) | ((w65 ^ w60 ^ w54 ^ w52) >> 31);
-    w69 = ((w66 ^ w61 ^ w55 ^ w53) << 1) | ((w66 ^ w61 ^ w55 ^ w53) >> 31);
-    w70 = ((w67 ^ w62 ^ w56 ^ w54) << 1) | ((w67 ^ w62 ^ w56 ^ w54) >> 31);
-    w71 = ((w68 ^ w63 ^ w57 ^ w55) << 1) | ((w68 ^ w63 ^ w57 ^ w55) >> 31);
-    w72 = ((w69 ^ w64 ^ w58 ^ w56) << 1) | ((w69 ^ w64 ^ w58 ^ w56) >> 31);
-    w73 = ((w70 ^ w65 ^ w59 ^ w57) << 1) | ((w70 ^ w65 ^ w59 ^ w57) >> 31);
-    w74 = ((w71 ^ w66 ^ w60 ^ w58) << 1) | ((w71 ^ w66 ^ w60 ^ w58) >> 31);
-    w75 = ((w72 ^ w67 ^ w61 ^ w59) << 1) | ((w72 ^ w67 ^ w61 ^ w59) >> 31);
-    w76 = ((w73 ^ w68 ^ w62 ^ w60) << 1) | ((w73 ^ w68 ^ w62 ^ w60) >> 31);
-    w77 = ((w74 ^ w69 ^ w63 ^ w61) << 1) | ((w74 ^ w69 ^ w63 ^ w61) >> 31);
-    w78 = ((w75 ^ w70 ^ w64 ^ w62) << 1) | ((w75 ^ w70 ^ w64 ^ w62) >> 31);
-    w79 = ((w76 ^ w71 ^ w65 ^ w63) << 1) | ((w76 ^ w71 ^ w65 ^ w63) >> 31);
+    ewil_sha1:w[0] = w0;
+    ewil_sha1:w[1] = w1;
+    ewil_sha1:w[2] = w2;
+    ewil_sha1:w[3] = w3;
+    ewil_sha1:w[4] = w4;
+    ewil_sha1:w[5] = w5;
+    ewil_sha1:w[6] = w6;
+    ewil_sha1:w[7] = w7;
+    ewil_sha1:w[8] = w8;
+    ewil_sha1:w[9] = w9;
+    ewil_sha1:w[10] = w10;
+    ewil_sha1:w[11] = w11;
+    ewil_sha1:w[12] = w12;
+    ewil_sha1:w[13] = w13;
+    ewil_sha1:w[14] = w14;
+    ewil_sha1:w[15] = w15;
+    pw = ewil_sha1:w*adr;
+    ::nasm::{
+        mov rax, [pw]
+        mov ecx, [rax+52]
+        mov edx, [rax+32]
+        xor ecx, edx
+        mov edx, [rax+8]
+        xor ecx, edx
+        mov edx, [rax+0]
+        xor ecx, edx
+        rol ecx, 1
+        mov [rax+64], ecx
+        mov ecx, [rax+56]
+        mov edx, [rax+36]
+        xor ecx, edx
+        mov edx, [rax+12]
+        xor ecx, edx
+        mov edx, [rax+4]
+        xor ecx, edx
+        rol ecx, 1
+        mov [rax+68], ecx
+        mov ecx, [rax+60]
+        mov edx, [rax+40]
+        xor ecx, edx
+        mov edx, [rax+16]
+        xor ecx, edx
+        mov edx, [rax+8]
+        xor ecx, edx
+        rol ecx, 1
+        mov [rax+72], ecx
+        mov ecx, [rax+64]
+        mov edx, [rax+44]
+        xor ecx, edx
+        mov edx, [rax+20]
+        xor ecx, edx
+        mov edx, [rax+12]
+        xor ecx, edx
+        rol ecx, 1
+        mov [rax+76], ecx
+        mov ecx, [rax+68]
+        mov edx, [rax+48]
+        xor ecx, edx
+        mov edx, [rax+24]
+        xor ecx, edx
+        mov edx, [rax+16]
+        xor ecx, edx
+        rol ecx, 1
+        mov [rax+80], ecx
+        mov ecx, [rax+72]
+        mov edx, [rax+52]
+        xor ecx, edx
+        mov edx, [rax+28]
+        xor ecx, edx
+        mov edx, [rax+20]
+        xor ecx, edx
+        rol ecx, 1
+        mov [rax+84], ecx
+        mov ecx, [rax+76]
+        mov edx, [rax+56]
+        xor ecx, edx
+        mov edx, [rax+32]
+        xor ecx, edx
+        mov edx, [rax+24]
+        xor ecx, edx
+        rol ecx, 1
+        mov [rax+88], ecx
+        mov ecx, [rax+80]
+        mov edx, [rax+60]
+        xor ecx, edx
+        mov edx, [rax+36]
+        xor ecx, edx
+        mov edx, [rax+28]
+        xor ecx, edx
+        rol ecx, 1
+        mov [rax+92], ecx
+        mov ecx, [rax+84]
+        mov edx, [rax+64]
+        xor ecx, edx
+        mov edx, [rax+40]
+        xor ecx, edx
+        mov edx, [rax+32]
+        xor ecx, edx
+        rol ecx, 1
+        mov [rax+96], ecx
+        mov ecx, [rax+88]
+        mov edx, [rax+68]
+        xor ecx, edx
+        mov edx, [rax+44]
+        xor ecx, edx
+        mov edx, [rax+36]
+        xor ecx, edx
+        rol ecx, 1
+        mov [rax+100], ecx
+        mov ecx, [rax+92]
+        mov edx, [rax+72]
+        xor ecx, edx
+        mov edx, [rax+48]
+        xor ecx, edx
+        mov edx, [rax+40]
+        xor ecx, edx
+        rol ecx, 1
+        mov [rax+104], ecx
+        mov ecx, [rax+96]
+        mov edx, [rax+76]
+        xor ecx, edx
+        mov edx, [rax+52]
+        xor ecx, edx
+        mov edx, [rax+44]
+        xor ecx, edx
+        rol ecx, 1
+        mov [rax+108], ecx
+        mov ecx, [rax+100]
+        mov edx, [rax+80]
+        xor ecx, edx
+        mov edx, [rax+56]
+        xor ecx, edx
+        mov edx, [rax+48]
+        xor ecx, edx
+        rol ecx, 1
+        mov [rax+112], ecx
+        mov ecx, [rax+104]
+        mov edx, [rax+84]
+        xor ecx, edx
+        mov edx, [rax+60]
+        xor ecx, edx
+        mov edx, [rax+52]
+        xor ecx, edx
+        rol ecx, 1
+        mov [rax+116], ecx
+        mov ecx, [rax+108]
+        mov edx, [rax+88]
+        xor ecx, edx
+        mov edx, [rax+64]
+        xor ecx, edx
+        mov edx, [rax+56]
+        xor ecx, edx
+        rol ecx, 1
+        mov [rax+120], ecx
+        mov ecx, [rax+112]
+        mov edx, [rax+92]
+        xor ecx, edx
+        mov edx, [rax+68]
+        xor ecx, edx
+        mov edx, [rax+60]
+        xor ecx, edx
+        rol ecx, 1
+        mov [rax+124], ecx
+        mov ecx, [rax+116]
+        mov edx, [rax+96]
+        xor ecx, edx
+        mov edx, [rax+72]
+        xor ecx, edx
+        mov edx, [rax+64]
+        xor ecx, edx
+        rol ecx, 1
+        mov [rax+128], ecx
+        mov ecx, [rax+120]
+        mov edx, [rax+100]
+        xor ecx, edx
+        mov edx, [rax+76]
+        xor ecx, edx
+        mov edx, [rax+68]
+        xor ecx, edx
+        rol ecx, 1
+        mov [rax+132], ecx
+        mov ecx, [rax+124]
+        mov edx, [rax+104]
+        xor ecx, edx
+        mov edx, [rax+80]
+        xor ecx, edx
+        mov edx, [rax+72]
+        xor ecx, edx
+        rol ecx, 1
+        mov [rax+136], ecx
+        mov ecx, [rax+128]
+        mov edx, [rax+108]
+        xor ecx, edx
+        mov edx, [rax+84]
+        xor ecx, edx
+        mov edx, [rax+76]
+        xor ecx, edx
+        rol ecx, 1
+        mov [rax+140], ecx
+        mov ecx, [rax+132]
+        mov edx, [rax+112]
+        xor ecx, edx
+        mov edx, [rax+88]
+        xor ecx, edx
+        mov edx, [rax+80]
+        xor ecx, edx
+        rol ecx, 1
+        mov [rax+144], ecx
+        mov ecx, [rax+136]
+        mov edx, [rax+116]
+        xor ecx, edx
+        mov edx, [rax+92]
+        xor ecx, edx
+        mov edx, [rax+84]
+        xor ecx, edx
+        rol ecx, 1
+        mov [rax+148], ecx
+        mov ecx, [rax+140]
+        mov edx, [rax+120]
+        xor ecx, edx
+        mov edx, [rax+96]
+        xor ecx, edx
+        mov edx, [rax+88]
+        xor ecx, edx
+        rol ecx, 1
+        mov [rax+152], ecx
+        mov ecx, [rax+144]
+        mov edx, [rax+124]
+        xor ecx, edx
+        mov edx, [rax+100]
+        xor ecx, edx
+        mov edx, [rax+92]
+        xor ecx, edx
+        rol ecx, 1
+        mov [rax+156], ecx
+        mov ecx, [rax+148]
+        mov edx, [rax+128]
+        xor ecx, edx
+        mov edx, [rax+104]
+        xor ecx, edx
+        mov edx, [rax+96]
+        xor ecx, edx
+        rol ecx, 1
+        mov [rax+160], ecx
+        mov ecx, [rax+152]
+        mov edx, [rax+132]
+        xor ecx, edx
+        mov edx, [rax+108]
+        xor ecx, edx
+        mov edx, [rax+100]
+        xor ecx, edx
+        rol ecx, 1
+        mov [rax+164], ecx
+        mov ecx, [rax+156]
+        mov edx, [rax+136]
+        xor ecx, edx
+        mov edx, [rax+112]
+        xor ecx, edx
+        mov edx, [rax+104]
+        xor ecx, edx
+        rol ecx, 1
+        mov [rax+168], ecx
+        mov ecx, [rax+160]
+        mov edx, [rax+140]
+        xor ecx, edx
+        mov edx, [rax+116]
+        xor ecx, edx
+        mov edx, [rax+108]
+        xor ecx, edx
+        rol ecx, 1
+        mov [rax+172], ecx
+        mov ecx, [rax+164]
+        mov edx, [rax+144]
+        xor ecx, edx
+        mov edx, [rax+120]
+        xor ecx, edx
+        mov edx, [rax+112]
+        xor ecx, edx
+        rol ecx, 1
+        mov [rax+176], ecx
+        mov ecx, [rax+168]
+        mov edx, [rax+148]
+        xor ecx, edx
+        mov edx, [rax+124]
+        xor ecx, edx
+        mov edx, [rax+116]
+        xor ecx, edx
+        rol ecx, 1
+        mov [rax+180], ecx
+        mov ecx, [rax+172]
+        mov edx, [rax+152]
+        xor ecx, edx
+        mov edx, [rax+128]
+        xor ecx, edx
+        mov edx, [rax+120]
+        xor ecx, edx
+        rol ecx, 1
+        mov [rax+184], ecx
+        mov ecx, [rax+176]
+        mov edx, [rax+156]
+        xor ecx, edx
+        mov edx, [rax+132]
+        xor ecx, edx
+        mov edx, [rax+124]
+        xor ecx, edx
+        rol ecx, 1
+        mov [rax+188], ecx
+        mov ecx, [rax+180]
+        mov edx, [rax+160]
+        xor ecx, edx
+        mov edx, [rax+136]
+        xor ecx, edx
+        mov edx, [rax+128]
+        xor ecx, edx
+        rol ecx, 1
+        mov [rax+192], ecx
+        mov ecx, [rax+184]
+        mov edx, [rax+164]
+        xor ecx, edx
+        mov edx, [rax+140]
+        xor ecx, edx
+        mov edx, [rax+132]
+        xor ecx, edx
+        rol ecx, 1
+        mov [rax+196], ecx
+        mov ecx, [rax+188]
+        mov edx, [rax+168]
+        xor ecx, edx
+        mov edx, [rax+144]
+        xor ecx, edx
+        mov edx, [rax+136]
+        xor ecx, edx
+        rol ecx, 1
+        mov [rax+200], ecx
+        mov ecx, [rax+192]
+        mov edx, [rax+172]
+        xor ecx, edx
+        mov edx, [rax+148]
+        xor ecx, edx
+        mov edx, [rax+140]
+        xor ecx, edx
+        rol ecx, 1
+        mov [rax+204], ecx
+        mov ecx, [rax+196]
+        mov edx, [rax+176]
+        xor ecx, edx
+        mov edx, [rax+152]
+        xor ecx, edx
+        mov edx, [rax+144]
+        xor ecx, edx
+        rol ecx, 1
+        mov [rax+208], ecx
+        mov ecx, [rax+200]
+        mov edx, [rax+180]
+        xor ecx, edx
+        mov edx, [rax+156]
+        xor ecx, edx
+        mov edx, [rax+148]
+        xor ecx, edx
+        rol ecx, 1
+        mov [rax+212], ecx
+        mov ecx, [rax+204]
+        mov edx, [rax+184]
+        xor ecx, edx
+        mov edx, [rax+160]
+        xor ecx, edx
+        mov edx, [rax+152]
+        xor ecx, edx
+        rol ecx, 1
+        mov [rax+216], ecx
+        mov ecx, [rax+208]
+        mov edx, [rax+188]
+        xor ecx, edx
+        mov edx, [rax+164]
+        xor ecx, edx
+        mov edx, [rax+156]
+        xor ecx, edx
+        rol ecx, 1
+        mov [rax+220], ecx
+        mov ecx, [rax+212]
+        mov edx, [rax+192]
+        xor ecx, edx
+        mov edx, [rax+168]
+        xor ecx, edx
+        mov edx, [rax+160]
+        xor ecx, edx
+        rol ecx, 1
+        mov [rax+224], ecx
+        mov ecx, [rax+216]
+        mov edx, [rax+196]
+        xor ecx, edx
+        mov edx, [rax+172]
+        xor ecx, edx
+        mov edx, [rax+164]
+        xor ecx, edx
+        rol ecx, 1
+        mov [rax+228], ecx
+        mov ecx, [rax+220]
+        mov edx, [rax+200]
+        xor ecx, edx
+        mov edx, [rax+176]
+        xor ecx, edx
+        mov edx, [rax+168]
+        xor ecx, edx
+        rol ecx, 1
+        mov [rax+232], ecx
+        mov ecx, [rax+224]
+        mov edx, [rax+204]
+        xor ecx, edx
+        mov edx, [rax+180]
+        xor ecx, edx
+        mov edx, [rax+172]
+        xor ecx, edx
+        rol ecx, 1
+        mov [rax+236], ecx
+        mov ecx, [rax+228]
+        mov edx, [rax+208]
+        xor ecx, edx
+        mov edx, [rax+184]
+        xor ecx, edx
+        mov edx, [rax+176]
+        xor ecx, edx
+        rol ecx, 1
+        mov [rax+240], ecx
+        mov ecx, [rax+232]
+        mov edx, [rax+212]
+        xor ecx, edx
+        mov edx, [rax+188]
+        xor ecx, edx
+        mov edx, [rax+180]
+        xor ecx, edx
+        rol ecx, 1
+        mov [rax+244], ecx
+        mov ecx, [rax+236]
+        mov edx, [rax+216]
+        xor ecx, edx
+        mov edx, [rax+192]
+        xor ecx, edx
+        mov edx, [rax+184]
+        xor ecx, edx
+        rol ecx, 1
+        mov [rax+248], ecx
+        mov ecx, [rax+240]
+        mov edx, [rax+220]
+        xor ecx, edx
+        mov edx, [rax+196]
+        xor ecx, edx
+        mov edx, [rax+188]
+        xor ecx, edx
+        rol ecx, 1
+        mov [rax+252], ecx
+        mov ecx, [rax+244]
+        mov edx, [rax+224]
+        xor ecx, edx
+        mov edx, [rax+200]
+        xor ecx, edx
+        mov edx, [rax+192]
+        xor ecx, edx
+        rol ecx, 1
+        mov [rax+256], ecx
+        mov ecx, [rax+248]
+        mov edx, [rax+228]
+        xor ecx, edx
+        mov edx, [rax+204]
+        xor ecx, edx
+        mov edx, [rax+196]
+        xor ecx, edx
+        rol ecx, 1
+        mov [rax+260], ecx
+        mov ecx, [rax+252]
+        mov edx, [rax+232]
+        xor ecx, edx
+        mov edx, [rax+208]
+        xor ecx, edx
+        mov edx, [rax+200]
+        xor ecx, edx
+        rol ecx, 1
+        mov [rax+264], ecx
+        mov ecx, [rax+256]
+        mov edx, [rax+236]
+        xor ecx, edx
+        mov edx, [rax+212]
+        xor ecx, edx
+        mov edx, [rax+204]
+        xor ecx, edx
+        rol ecx, 1
+        mov [rax+268], ecx
+        mov ecx, [rax+260]
+        mov edx, [rax+240]
+        xor ecx, edx
+        mov edx, [rax+216]
+        xor ecx, edx
+        mov edx, [rax+208]
+        xor ecx, edx
+        rol ecx, 1
+        mov [rax+272], ecx
+        mov ecx, [rax+264]
+        mov edx, [rax+244]
+        xor ecx, edx
+        mov edx, [rax+220]
+        xor ecx, edx
+        mov edx, [rax+212]
+        xor ecx, edx
+        rol ecx, 1
+        mov [rax+276], ecx
+        mov ecx, [rax+268]
+        mov edx, [rax+248]
+        xor ecx, edx
+        mov edx, [rax+224]
+        xor ecx, edx
+        mov edx, [rax+216]
+        xor ecx, edx
+        rol ecx, 1
+        mov [rax+280], ecx
+        mov ecx, [rax+272]
+        mov edx, [rax+252]
+        xor ecx, edx
+        mov edx, [rax+228]
+        xor ecx, edx
+        mov edx, [rax+220]
+        xor ecx, edx
+        rol ecx, 1
+        mov [rax+284], ecx
+        mov ecx, [rax+276]
+        mov edx, [rax+256]
+        xor ecx, edx
+        mov edx, [rax+232]
+        xor ecx, edx
+        mov edx, [rax+224]
+        xor ecx, edx
+        rol ecx, 1
+        mov [rax+288], ecx
+        mov ecx, [rax+280]
+        mov edx, [rax+260]
+        xor ecx, edx
+        mov edx, [rax+236]
+        xor ecx, edx
+        mov edx, [rax+228]
+        xor ecx, edx
+        rol ecx, 1
+        mov [rax+292], ecx
+        mov ecx, [rax+284]
+        mov edx, [rax+264]
+        xor ecx, edx
+        mov edx, [rax+240]
+        xor ecx, edx
+        mov edx, [rax+232]
+        xor ecx, edx
+        rol ecx, 1
+        mov [rax+296], ecx
+        mov ecx, [rax+288]
+        mov edx, [rax+268]
+        xor ecx, edx
+        mov edx, [rax+244]
+        xor ecx, edx
+        mov edx, [rax+236]
+        xor ecx, edx
+        rol ecx, 1
+        mov [rax+300], ecx
+        mov ecx, [rax+292]
+        mov edx, [rax+272]
+        xor ecx, edx
+        mov edx, [rax+248]
+        xor ecx, edx
+        mov edx, [rax+240]
+        xor ecx, edx
+        rol ecx, 1
+        mov [rax+304], ecx
+        mov ecx, [rax+296]
+        mov edx, [rax+276]
+        xor ecx, edx
+        mov edx, [rax+252]
+        xor ecx, edx
+        mov edx, [rax+244]
+        xor ecx, edx
+        rol ecx, 1
+        mov [rax+308], ecx
+        mov ecx, [rax+300]
+        mov edx, [rax+280]
+        xor ecx, edx
+        mov edx, [rax+256]
+        xor ecx, edx
+        mov edx, [rax+248]
+        xor ecx, edx
+        rol ecx, 1
+        mov [rax+312], ecx
+        mov ecx, [rax+304]
+        mov edx, [rax+284]
+        xor ecx, edx
+        mov edx, [rax+260]
+        xor ecx, edx
+        mov edx, [rax+252]
+        xor ecx, edx
+        rol ecx, 1
+        mov [rax+316], ecx
+    }
     a = ewil_sha1:h[0]; b = ewil_sha1:h[1]; c = ewil_sha1:h[2]; d = ewil_sha1:h[3]; e = ewil_sha1:h[4];
     pmv = ewil_sha1:mv*adr;
     pout = ewil_sha1:out1*adr;
     tmp = ((a << 30) | (a >> 2));
-    ewil_sha1:mv[3] = e + w0;
-    ewil_sha1:mv[2] = w1;
-    ewil_sha1:mv[1] = w2;
-    ewil_sha1:mv[0] = w3;
+    ewil_sha1:mv[3] = e + ewil_sha1:w[0];
+    ewil_sha1:mv[2] = ewil_sha1:w[1];
+    ewil_sha1:mv[1] = ewil_sha1:w[2];
+    ewil_sha1:mv[0] = ewil_sha1:w[3];
     ::nasm::{
         mov eax, [a]
         pinsrd xmm1, eax, 3
@@ -226,10 +759,10 @@ fn sha1_block() {
     d = ewil_sha1:out1[0];
     e = tmp;
     tmp = ((a << 30) | (a >> 2));
-    ewil_sha1:mv[3] = e + w4;
-    ewil_sha1:mv[2] = w5;
-    ewil_sha1:mv[1] = w6;
-    ewil_sha1:mv[0] = w7;
+    ewil_sha1:mv[3] = e + ewil_sha1:w[4];
+    ewil_sha1:mv[2] = ewil_sha1:w[5];
+    ewil_sha1:mv[1] = ewil_sha1:w[6];
+    ewil_sha1:mv[0] = ewil_sha1:w[7];
     ::nasm::{
         mov eax, [a]
         pinsrd xmm1, eax, 3
@@ -251,10 +784,10 @@ fn sha1_block() {
     d = ewil_sha1:out1[0];
     e = tmp;
     tmp = ((a << 30) | (a >> 2));
-    ewil_sha1:mv[3] = e + w8;
-    ewil_sha1:mv[2] = w9;
-    ewil_sha1:mv[1] = w10;
-    ewil_sha1:mv[0] = w11;
+    ewil_sha1:mv[3] = e + ewil_sha1:w[8];
+    ewil_sha1:mv[2] = ewil_sha1:w[9];
+    ewil_sha1:mv[1] = ewil_sha1:w[10];
+    ewil_sha1:mv[0] = ewil_sha1:w[11];
     ::nasm::{
         mov eax, [a]
         pinsrd xmm1, eax, 3
@@ -276,10 +809,10 @@ fn sha1_block() {
     d = ewil_sha1:out1[0];
     e = tmp;
     tmp = ((a << 30) | (a >> 2));
-    ewil_sha1:mv[3] = e + w12;
-    ewil_sha1:mv[2] = w13;
-    ewil_sha1:mv[1] = w14;
-    ewil_sha1:mv[0] = w15;
+    ewil_sha1:mv[3] = e + ewil_sha1:w[12];
+    ewil_sha1:mv[2] = ewil_sha1:w[13];
+    ewil_sha1:mv[1] = ewil_sha1:w[14];
+    ewil_sha1:mv[0] = ewil_sha1:w[15];
     ::nasm::{
         mov eax, [a]
         pinsrd xmm1, eax, 3
@@ -301,10 +834,10 @@ fn sha1_block() {
     d = ewil_sha1:out1[0];
     e = tmp;
     tmp = ((a << 30) | (a >> 2));
-    ewil_sha1:mv[3] = e + w16;
-    ewil_sha1:mv[2] = w17;
-    ewil_sha1:mv[1] = w18;
-    ewil_sha1:mv[0] = w19;
+    ewil_sha1:mv[3] = e + ewil_sha1:w[16];
+    ewil_sha1:mv[2] = ewil_sha1:w[17];
+    ewil_sha1:mv[1] = ewil_sha1:w[18];
+    ewil_sha1:mv[0] = ewil_sha1:w[19];
     ::nasm::{
         mov eax, [a]
         pinsrd xmm1, eax, 3
@@ -326,10 +859,10 @@ fn sha1_block() {
     d = ewil_sha1:out1[0];
     e = tmp;
     tmp = ((a << 30) | (a >> 2));
-    ewil_sha1:mv[3] = e + w20;
-    ewil_sha1:mv[2] = w21;
-    ewil_sha1:mv[1] = w22;
-    ewil_sha1:mv[0] = w23;
+    ewil_sha1:mv[3] = e + ewil_sha1:w[20];
+    ewil_sha1:mv[2] = ewil_sha1:w[21];
+    ewil_sha1:mv[1] = ewil_sha1:w[22];
+    ewil_sha1:mv[0] = ewil_sha1:w[23];
     ::nasm::{
         mov eax, [a]
         pinsrd xmm1, eax, 3
@@ -351,10 +884,10 @@ fn sha1_block() {
     d = ewil_sha1:out1[0];
     e = tmp;
     tmp = ((a << 30) | (a >> 2));
-    ewil_sha1:mv[3] = e + w24;
-    ewil_sha1:mv[2] = w25;
-    ewil_sha1:mv[1] = w26;
-    ewil_sha1:mv[0] = w27;
+    ewil_sha1:mv[3] = e + ewil_sha1:w[24];
+    ewil_sha1:mv[2] = ewil_sha1:w[25];
+    ewil_sha1:mv[1] = ewil_sha1:w[26];
+    ewil_sha1:mv[0] = ewil_sha1:w[27];
     ::nasm::{
         mov eax, [a]
         pinsrd xmm1, eax, 3
@@ -376,10 +909,10 @@ fn sha1_block() {
     d = ewil_sha1:out1[0];
     e = tmp;
     tmp = ((a << 30) | (a >> 2));
-    ewil_sha1:mv[3] = e + w28;
-    ewil_sha1:mv[2] = w29;
-    ewil_sha1:mv[1] = w30;
-    ewil_sha1:mv[0] = w31;
+    ewil_sha1:mv[3] = e + ewil_sha1:w[28];
+    ewil_sha1:mv[2] = ewil_sha1:w[29];
+    ewil_sha1:mv[1] = ewil_sha1:w[30];
+    ewil_sha1:mv[0] = ewil_sha1:w[31];
     ::nasm::{
         mov eax, [a]
         pinsrd xmm1, eax, 3
@@ -401,10 +934,10 @@ fn sha1_block() {
     d = ewil_sha1:out1[0];
     e = tmp;
     tmp = ((a << 30) | (a >> 2));
-    ewil_sha1:mv[3] = e + w32;
-    ewil_sha1:mv[2] = w33;
-    ewil_sha1:mv[1] = w34;
-    ewil_sha1:mv[0] = w35;
+    ewil_sha1:mv[3] = e + ewil_sha1:w[32];
+    ewil_sha1:mv[2] = ewil_sha1:w[33];
+    ewil_sha1:mv[1] = ewil_sha1:w[34];
+    ewil_sha1:mv[0] = ewil_sha1:w[35];
     ::nasm::{
         mov eax, [a]
         pinsrd xmm1, eax, 3
@@ -426,10 +959,10 @@ fn sha1_block() {
     d = ewil_sha1:out1[0];
     e = tmp;
     tmp = ((a << 30) | (a >> 2));
-    ewil_sha1:mv[3] = e + w36;
-    ewil_sha1:mv[2] = w37;
-    ewil_sha1:mv[1] = w38;
-    ewil_sha1:mv[0] = w39;
+    ewil_sha1:mv[3] = e + ewil_sha1:w[36];
+    ewil_sha1:mv[2] = ewil_sha1:w[37];
+    ewil_sha1:mv[1] = ewil_sha1:w[38];
+    ewil_sha1:mv[0] = ewil_sha1:w[39];
     ::nasm::{
         mov eax, [a]
         pinsrd xmm1, eax, 3
@@ -451,10 +984,10 @@ fn sha1_block() {
     d = ewil_sha1:out1[0];
     e = tmp;
     tmp = ((a << 30) | (a >> 2));
-    ewil_sha1:mv[3] = e + w40;
-    ewil_sha1:mv[2] = w41;
-    ewil_sha1:mv[1] = w42;
-    ewil_sha1:mv[0] = w43;
+    ewil_sha1:mv[3] = e + ewil_sha1:w[40];
+    ewil_sha1:mv[2] = ewil_sha1:w[41];
+    ewil_sha1:mv[1] = ewil_sha1:w[42];
+    ewil_sha1:mv[0] = ewil_sha1:w[43];
     ::nasm::{
         mov eax, [a]
         pinsrd xmm1, eax, 3
@@ -476,10 +1009,10 @@ fn sha1_block() {
     d = ewil_sha1:out1[0];
     e = tmp;
     tmp = ((a << 30) | (a >> 2));
-    ewil_sha1:mv[3] = e + w44;
-    ewil_sha1:mv[2] = w45;
-    ewil_sha1:mv[1] = w46;
-    ewil_sha1:mv[0] = w47;
+    ewil_sha1:mv[3] = e + ewil_sha1:w[44];
+    ewil_sha1:mv[2] = ewil_sha1:w[45];
+    ewil_sha1:mv[1] = ewil_sha1:w[46];
+    ewil_sha1:mv[0] = ewil_sha1:w[47];
     ::nasm::{
         mov eax, [a]
         pinsrd xmm1, eax, 3
@@ -501,10 +1034,10 @@ fn sha1_block() {
     d = ewil_sha1:out1[0];
     e = tmp;
     tmp = ((a << 30) | (a >> 2));
-    ewil_sha1:mv[3] = e + w48;
-    ewil_sha1:mv[2] = w49;
-    ewil_sha1:mv[1] = w50;
-    ewil_sha1:mv[0] = w51;
+    ewil_sha1:mv[3] = e + ewil_sha1:w[48];
+    ewil_sha1:mv[2] = ewil_sha1:w[49];
+    ewil_sha1:mv[1] = ewil_sha1:w[50];
+    ewil_sha1:mv[0] = ewil_sha1:w[51];
     ::nasm::{
         mov eax, [a]
         pinsrd xmm1, eax, 3
@@ -526,10 +1059,10 @@ fn sha1_block() {
     d = ewil_sha1:out1[0];
     e = tmp;
     tmp = ((a << 30) | (a >> 2));
-    ewil_sha1:mv[3] = e + w52;
-    ewil_sha1:mv[2] = w53;
-    ewil_sha1:mv[1] = w54;
-    ewil_sha1:mv[0] = w55;
+    ewil_sha1:mv[3] = e + ewil_sha1:w[52];
+    ewil_sha1:mv[2] = ewil_sha1:w[53];
+    ewil_sha1:mv[1] = ewil_sha1:w[54];
+    ewil_sha1:mv[0] = ewil_sha1:w[55];
     ::nasm::{
         mov eax, [a]
         pinsrd xmm1, eax, 3
@@ -551,10 +1084,10 @@ fn sha1_block() {
     d = ewil_sha1:out1[0];
     e = tmp;
     tmp = ((a << 30) | (a >> 2));
-    ewil_sha1:mv[3] = e + w56;
-    ewil_sha1:mv[2] = w57;
-    ewil_sha1:mv[1] = w58;
-    ewil_sha1:mv[0] = w59;
+    ewil_sha1:mv[3] = e + ewil_sha1:w[56];
+    ewil_sha1:mv[2] = ewil_sha1:w[57];
+    ewil_sha1:mv[1] = ewil_sha1:w[58];
+    ewil_sha1:mv[0] = ewil_sha1:w[59];
     ::nasm::{
         mov eax, [a]
         pinsrd xmm1, eax, 3
@@ -576,10 +1109,10 @@ fn sha1_block() {
     d = ewil_sha1:out1[0];
     e = tmp;
     tmp = ((a << 30) | (a >> 2));
-    ewil_sha1:mv[3] = e + w60;
-    ewil_sha1:mv[2] = w61;
-    ewil_sha1:mv[1] = w62;
-    ewil_sha1:mv[0] = w63;
+    ewil_sha1:mv[3] = e + ewil_sha1:w[60];
+    ewil_sha1:mv[2] = ewil_sha1:w[61];
+    ewil_sha1:mv[1] = ewil_sha1:w[62];
+    ewil_sha1:mv[0] = ewil_sha1:w[63];
     ::nasm::{
         mov eax, [a]
         pinsrd xmm1, eax, 3
@@ -601,10 +1134,10 @@ fn sha1_block() {
     d = ewil_sha1:out1[0];
     e = tmp;
     tmp = ((a << 30) | (a >> 2));
-    ewil_sha1:mv[3] = e + w64;
-    ewil_sha1:mv[2] = w65;
-    ewil_sha1:mv[1] = w66;
-    ewil_sha1:mv[0] = w67;
+    ewil_sha1:mv[3] = e + ewil_sha1:w[64];
+    ewil_sha1:mv[2] = ewil_sha1:w[65];
+    ewil_sha1:mv[1] = ewil_sha1:w[66];
+    ewil_sha1:mv[0] = ewil_sha1:w[67];
     ::nasm::{
         mov eax, [a]
         pinsrd xmm1, eax, 3
@@ -626,10 +1159,10 @@ fn sha1_block() {
     d = ewil_sha1:out1[0];
     e = tmp;
     tmp = ((a << 30) | (a >> 2));
-    ewil_sha1:mv[3] = e + w68;
-    ewil_sha1:mv[2] = w69;
-    ewil_sha1:mv[1] = w70;
-    ewil_sha1:mv[0] = w71;
+    ewil_sha1:mv[3] = e + ewil_sha1:w[68];
+    ewil_sha1:mv[2] = ewil_sha1:w[69];
+    ewil_sha1:mv[1] = ewil_sha1:w[70];
+    ewil_sha1:mv[0] = ewil_sha1:w[71];
     ::nasm::{
         mov eax, [a]
         pinsrd xmm1, eax, 3
@@ -651,10 +1184,10 @@ fn sha1_block() {
     d = ewil_sha1:out1[0];
     e = tmp;
     tmp = ((a << 30) | (a >> 2));
-    ewil_sha1:mv[3] = e + w72;
-    ewil_sha1:mv[2] = w73;
-    ewil_sha1:mv[1] = w74;
-    ewil_sha1:mv[0] = w75;
+    ewil_sha1:mv[3] = e + ewil_sha1:w[72];
+    ewil_sha1:mv[2] = ewil_sha1:w[73];
+    ewil_sha1:mv[1] = ewil_sha1:w[74];
+    ewil_sha1:mv[0] = ewil_sha1:w[75];
     ::nasm::{
         mov eax, [a]
         pinsrd xmm1, eax, 3
@@ -676,10 +1209,10 @@ fn sha1_block() {
     d = ewil_sha1:out1[0];
     e = tmp;
     tmp = ((a << 30) | (a >> 2));
-    ewil_sha1:mv[3] = e + w76;
-    ewil_sha1:mv[2] = w77;
-    ewil_sha1:mv[1] = w78;
-    ewil_sha1:mv[0] = w79;
+    ewil_sha1:mv[3] = e + ewil_sha1:w[76];
+    ewil_sha1:mv[2] = ewil_sha1:w[77];
+    ewil_sha1:mv[1] = ewil_sha1:w[78];
+    ewil_sha1:mv[0] = ewil_sha1:w[79];
     ::nasm::{
         mov eax, [a]
         pinsrd xmm1, eax, 3
