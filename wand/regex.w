@@ -1321,6 +1321,67 @@ fn re_pike(u64 h, u64 start_pos) -> u64 {
     return(found);
 }
 
+
+// Inject-start Pike search: one Thompson simulation over the whole
+// input, injecting a fresh start thread at every position. Used by
+// re_find_at for unanchored search (grep's general path). Match
+// existence only; caps are left unset (callers here discard them).
+fn re_pike_find(u64 h, u64 start_pos) -> u64 {
+    u64* prog = (u64*)load_u64_at(h_addr(h), 0);
+    u64 prog_len = load_u64_at(h_addr(h), 1);
+    u64* cps = (u64*)regex:dec_cps;
+    u64 cplen = regex:dec_len;
+    u64 pos = start_pos;
+    u64 clen = 0;
+    u64 nlen = 0;
+    u64 i = 0;
+    u64 pc = 0;
+    u64 kind = 0;
+    u64 x = 0;
+    u64 found = 0;
+    u64* clist = null;
+    u64* nlist = null;
+    u64* tmp = null;
+    if (re_pike_ensure(prog_len) == 0) { return(0); }
+    clist = (u64*)regex:pike_clist;
+    nlist = (u64*)regex:pike_nlist;
+    regex:pike_gen = regex:pike_gen + 1;
+    clen = 0;
+    while (pos <= cplen && found == 0) {
+        pike_add(h, prog, cps, cplen, clist, clen*adr, 0, pos);
+        i = 0;
+        while (i < clen) {
+            if (prog[clist[i] * 4] == 11) { found = 1; break; }
+            i = i + 1;
+        }
+        if (found == 1 || pos == cplen) { break; }
+        regex:pike_gen = regex:pike_gen + 1;
+        nlen = 0;
+        i = 0;
+        while (i < clen) {
+            pc = clist[i];
+            kind = prog[pc * 4];
+            x = prog[pc * 4 + 1];
+            if (kind == 0) {
+                if (cps[pos] == x) { pike_add(h, prog, cps, cplen, nlist, nlen*adr, pc + 1, pos + 1); }
+            } else if (kind == 1) {
+                if (cps[pos] != 10) { pike_add(h, prog, cps, cplen, nlist, nlen*adr, pc + 1, pos + 1); }
+            } else if (kind == 2) {
+                if (re_class_matches(h, x, cps[pos]) == 1) { pike_add(h, prog, cps, cplen, nlist, nlen*adr, pc + 1, pos + 1); }
+            }
+            i = i + 1;
+        }
+        tmp = clist;
+        clist = nlist;
+        nlist = tmp;
+        clen = nlen;
+        pos = pos + 1;
+    }
+    regex:pike_clist = (u64)clist;
+    regex:pike_nlist = (u64)nlist;
+    return(found);
+}
+
 fn re_run(u64 h, u64 start_pos, u64* caps_out) -> u64 {
     u64* prog = (u64*)load_u64_at(h_addr(h), 0);
     u64 ncaps = load_u64_at(h_addr(h), 3);
@@ -1734,6 +1795,20 @@ fn re_find_at(u64 h, u8* text, u64 textlen, u64 start_param, u8* caps_bytes) -> 
     startcp = start_param;
     if (startcp > cplen) {
         startcp = cplen;
+    }
+    if (regex:pike_on == 1 && load_u64_at(h_addr(h), 8) == 1) {
+        found = re_pike_find(h, startcp);
+        if (found == 1) {
+            g = 0;
+            while (g <= ngroups) {
+                store_u64_at(caps_bytes, g * 2, 18446744073709551615);
+                store_u64_at(caps_bytes, g * 2 + 1, 18446744073709551615);
+                g = g + 1;
+            }
+        }
+        mfree(caps_slots);
+        utf8_free();
+        return(found);
     }
     pos = startcp;
     while (pos <= cplen && found == 0) {
