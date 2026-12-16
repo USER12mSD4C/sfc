@@ -138,6 +138,9 @@ fn sha1_block() {
     ewil_sha1:bswap[15] = 12;
     pw = ewil_sha1:w*adr;
     pswp = ewil_sha1:bswap*adr;
+    a = ewil_sha1:h[0]; b = ewil_sha1:h[1]; c = ewil_sha1:h[2]; d = ewil_sha1:h[3]; e = ewil_sha1:h[4];
+    pout = ewil_sha1:out1*adr;
+    tmp = e;
     ::nasm::{
         mov rax, [blk]
         movdqu xmm0, [rax+0]
@@ -154,313 +157,266 @@ fn sha1_block() {
         pshufd xmm1, xmm1, 27
         pshufd xmm2, xmm2, 27
         pshufd xmm3, xmm3, 27
-        mov rax, [pw]
-        pshufd xmm4, xmm0, 27
-        movdqu [rax+0], xmm4
-        pshufd xmm4, xmm1, 27
-        movdqu [rax+16], xmm4
-        pshufd xmm4, xmm2, 27
-        movdqu [rax+32], xmm4
-        pshufd xmm4, xmm3, 27
-        movdqu [rax+48], xmm4
-        sha1msg1 xmm0, xmm1
-        pxor xmm0, xmm2
-        sha1msg1 xmm1, xmm2
-        sha1msg2 xmm0, xmm3
-        pxor xmm1, xmm3
-        sha1msg1 xmm2, xmm3
-        sha1msg2 xmm1, xmm0
-        pxor xmm2, xmm0
-        sha1msg1 xmm3, xmm0
-        sha1msg2 xmm2, xmm1
-        pxor xmm3, xmm1
-        sha1msg2 xmm3, xmm2
-        pshufd xmm4, xmm0, 27
-        movdqu [rax+64], xmm4
-        pshufd xmm4, xmm1, 27
-        movdqu [rax+80], xmm4
-        pshufd xmm4, xmm2, 27
-        movdqu [rax+96], xmm4
-        pshufd xmm4, xmm3, 27
-        movdqu [rax+112], xmm4
-        sha1msg1 xmm0, xmm1
-        pxor xmm0, xmm2
-        sha1msg1 xmm1, xmm2
-        sha1msg2 xmm0, xmm3
-        pxor xmm1, xmm3
-        sha1msg1 xmm2, xmm3
-        sha1msg2 xmm1, xmm0
-        pxor xmm2, xmm0
-        sha1msg1 xmm3, xmm0
-        sha1msg2 xmm2, xmm1
-        pxor xmm3, xmm1
-        sha1msg2 xmm3, xmm2
-        pshufd xmm4, xmm0, 27
-        movdqu [rax+128], xmm4
-        pshufd xmm4, xmm1, 27
-        movdqu [rax+144], xmm4
-        pshufd xmm4, xmm2, 27
-        movdqu [rax+160], xmm4
-        pshufd xmm4, xmm3, 27
-        movdqu [rax+176], xmm4
-        sha1msg1 xmm0, xmm1
-        pxor xmm0, xmm2
-        sha1msg1 xmm1, xmm2
-        sha1msg2 xmm0, xmm3
-        pxor xmm1, xmm3
-        sha1msg1 xmm2, xmm3
-        sha1msg2 xmm1, xmm0
-        pxor xmm2, xmm0
-        sha1msg1 xmm3, xmm0
-        sha1msg2 xmm2, xmm1
-        pxor xmm3, xmm1
-        sha1msg2 xmm3, xmm2
-        pshufd xmm4, xmm0, 27
-        movdqu [rax+192], xmm4
-        pshufd xmm4, xmm1, 27
-        movdqu [rax+208], xmm4
-        pshufd xmm4, xmm2, 27
-        movdqu [rax+224], xmm4
-        pshufd xmm4, xmm3, 27
-        movdqu [rax+240], xmm4
-        sha1msg1 xmm0, xmm1
-        pxor xmm0, xmm2
-        sha1msg1 xmm1, xmm2
-        sha1msg2 xmm0, xmm3
-        pxor xmm1, xmm3
-        sha1msg1 xmm2, xmm3
-        sha1msg2 xmm1, xmm0
-        pxor xmm2, xmm0
-        sha1msg1 xmm3, xmm0
-        sha1msg2 xmm2, xmm1
-        pxor xmm3, xmm1
-        sha1msg2 xmm3, xmm2
-        pshufd xmm4, xmm0, 27
-        movdqu [rax+256], xmm4
-        pshufd xmm4, xmm1, 27
-        movdqu [rax+272], xmm4
-        pshufd xmm4, xmm2, 27
-        movdqu [rax+288], xmm4
-        pshufd xmm4, xmm3, 27
-        movdqu [rax+304], xmm4
-    }
-    a = ewil_sha1:h[0]; b = ewil_sha1:h[1]; c = ewil_sha1:h[2]; d = ewil_sha1:h[3]; e = ewil_sha1:h[4];
-    pout = ewil_sha1:out1*adr;
-    tmp = e;
-    ::nasm::{
         mov eax, [a]
-        pinsrd xmm1, eax, 3
+        pinsrd xmm5, eax, 3
         mov eax, [b]
-        pinsrd xmm1, eax, 2
+        pinsrd xmm5, eax, 2
         mov eax, [c]
-        pinsrd xmm1, eax, 1
+        pinsrd xmm5, eax, 1
         mov eax, [d]
-        pinsrd xmm1, eax, 0
-        mov r10, [pw]
+        pinsrd xmm5, eax, 0
         mov r8d, [e]
-        movdqu xmm2, [r10+0]
-        pshufd xmm2, xmm2, 27
-        pshufd xmm3, xmm1, 27
-        movd edx, xmm3
+        movdqa xmm6, xmm0
+        pshufd xmm7, xmm5, 27
+        movd edx, xmm7
         rol edx, 30
-        mov eax, [r10+0]
+        pshufd xmm7, xmm0, 255
+        movd eax, xmm7
         add eax, r8d
-        pinsrd xmm2, eax, 3
+        pinsrd xmm6, eax, 3
         mov r8d, edx
-        sha1rnds4 xmm1, xmm2, 0
-        movdqu xmm2, [r10+16]
-        pshufd xmm2, xmm2, 27
-        pshufd xmm3, xmm1, 27
-        movd edx, xmm3
+        sha1rnds4 xmm5, xmm6, 0
+        movdqa xmm6, xmm1
+        pshufd xmm7, xmm5, 27
+        movd edx, xmm7
         rol edx, 30
-        mov eax, [r10+16]
+        pshufd xmm7, xmm1, 255
+        movd eax, xmm7
         add eax, r8d
-        pinsrd xmm2, eax, 3
+        pinsrd xmm6, eax, 3
         mov r8d, edx
-        sha1rnds4 xmm1, xmm2, 0
-        movdqu xmm2, [r10+32]
-        pshufd xmm2, xmm2, 27
-        pshufd xmm3, xmm1, 27
-        movd edx, xmm3
+        sha1rnds4 xmm5, xmm6, 0
+        movdqa xmm6, xmm2
+        pshufd xmm7, xmm5, 27
+        movd edx, xmm7
         rol edx, 30
-        mov eax, [r10+32]
+        pshufd xmm7, xmm2, 255
+        movd eax, xmm7
         add eax, r8d
-        pinsrd xmm2, eax, 3
+        pinsrd xmm6, eax, 3
         mov r8d, edx
-        sha1rnds4 xmm1, xmm2, 0
-        movdqu xmm2, [r10+48]
-        pshufd xmm2, xmm2, 27
-        pshufd xmm3, xmm1, 27
-        movd edx, xmm3
+        sha1rnds4 xmm5, xmm6, 0
+        movdqa xmm6, xmm3
+        pshufd xmm7, xmm5, 27
+        movd edx, xmm7
         rol edx, 30
-        mov eax, [r10+48]
+        pshufd xmm7, xmm3, 255
+        movd eax, xmm7
         add eax, r8d
-        pinsrd xmm2, eax, 3
+        pinsrd xmm6, eax, 3
         mov r8d, edx
-        sha1rnds4 xmm1, xmm2, 0
-        movdqu xmm2, [r10+64]
-        pshufd xmm2, xmm2, 27
-        pshufd xmm3, xmm1, 27
-        movd edx, xmm3
+        sha1rnds4 xmm5, xmm6, 0
+        sha1msg1 xmm0, xmm1
+        pxor xmm0, xmm2
+        sha1msg1 xmm1, xmm2
+        sha1msg2 xmm0, xmm3
+        pxor xmm1, xmm3
+        sha1msg1 xmm2, xmm3
+        sha1msg2 xmm1, xmm0
+        pxor xmm2, xmm0
+        sha1msg1 xmm3, xmm0
+        sha1msg2 xmm2, xmm1
+        pxor xmm3, xmm1
+        sha1msg2 xmm3, xmm2
+        movdqa xmm6, xmm0
+        pshufd xmm7, xmm5, 27
+        movd edx, xmm7
         rol edx, 30
-        mov eax, [r10+64]
+        pshufd xmm7, xmm0, 255
+        movd eax, xmm7
         add eax, r8d
-        pinsrd xmm2, eax, 3
+        pinsrd xmm6, eax, 3
         mov r8d, edx
-        sha1rnds4 xmm1, xmm2, 0
-        movdqu xmm2, [r10+80]
-        pshufd xmm2, xmm2, 27
-        pshufd xmm3, xmm1, 27
-        movd edx, xmm3
+        sha1rnds4 xmm5, xmm6, 0
+        movdqa xmm6, xmm1
+        pshufd xmm7, xmm5, 27
+        movd edx, xmm7
         rol edx, 30
-        mov eax, [r10+80]
+        pshufd xmm7, xmm1, 255
+        movd eax, xmm7
         add eax, r8d
-        pinsrd xmm2, eax, 3
+        pinsrd xmm6, eax, 3
         mov r8d, edx
-        sha1rnds4 xmm1, xmm2, 1
-        movdqu xmm2, [r10+96]
-        pshufd xmm2, xmm2, 27
-        pshufd xmm3, xmm1, 27
-        movd edx, xmm3
+        sha1rnds4 xmm5, xmm6, 1
+        movdqa xmm6, xmm2
+        pshufd xmm7, xmm5, 27
+        movd edx, xmm7
         rol edx, 30
-        mov eax, [r10+96]
+        pshufd xmm7, xmm2, 255
+        movd eax, xmm7
         add eax, r8d
-        pinsrd xmm2, eax, 3
+        pinsrd xmm6, eax, 3
         mov r8d, edx
-        sha1rnds4 xmm1, xmm2, 1
-        movdqu xmm2, [r10+112]
-        pshufd xmm2, xmm2, 27
-        pshufd xmm3, xmm1, 27
-        movd edx, xmm3
+        sha1rnds4 xmm5, xmm6, 1
+        movdqa xmm6, xmm3
+        pshufd xmm7, xmm5, 27
+        movd edx, xmm7
         rol edx, 30
-        mov eax, [r10+112]
+        pshufd xmm7, xmm3, 255
+        movd eax, xmm7
         add eax, r8d
-        pinsrd xmm2, eax, 3
+        pinsrd xmm6, eax, 3
         mov r8d, edx
-        sha1rnds4 xmm1, xmm2, 1
-        movdqu xmm2, [r10+128]
-        pshufd xmm2, xmm2, 27
-        pshufd xmm3, xmm1, 27
-        movd edx, xmm3
+        sha1rnds4 xmm5, xmm6, 1
+        sha1msg1 xmm0, xmm1
+        pxor xmm0, xmm2
+        sha1msg1 xmm1, xmm2
+        sha1msg2 xmm0, xmm3
+        pxor xmm1, xmm3
+        sha1msg1 xmm2, xmm3
+        sha1msg2 xmm1, xmm0
+        pxor xmm2, xmm0
+        sha1msg1 xmm3, xmm0
+        sha1msg2 xmm2, xmm1
+        pxor xmm3, xmm1
+        sha1msg2 xmm3, xmm2
+        movdqa xmm6, xmm0
+        pshufd xmm7, xmm5, 27
+        movd edx, xmm7
         rol edx, 30
-        mov eax, [r10+128]
+        pshufd xmm7, xmm0, 255
+        movd eax, xmm7
         add eax, r8d
-        pinsrd xmm2, eax, 3
+        pinsrd xmm6, eax, 3
         mov r8d, edx
-        sha1rnds4 xmm1, xmm2, 1
-        movdqu xmm2, [r10+144]
-        pshufd xmm2, xmm2, 27
-        pshufd xmm3, xmm1, 27
-        movd edx, xmm3
+        sha1rnds4 xmm5, xmm6, 1
+        movdqa xmm6, xmm1
+        pshufd xmm7, xmm5, 27
+        movd edx, xmm7
         rol edx, 30
-        mov eax, [r10+144]
+        pshufd xmm7, xmm1, 255
+        movd eax, xmm7
         add eax, r8d
-        pinsrd xmm2, eax, 3
+        pinsrd xmm6, eax, 3
         mov r8d, edx
-        sha1rnds4 xmm1, xmm2, 1
-        movdqu xmm2, [r10+160]
-        pshufd xmm2, xmm2, 27
-        pshufd xmm3, xmm1, 27
-        movd edx, xmm3
+        sha1rnds4 xmm5, xmm6, 1
+        movdqa xmm6, xmm2
+        pshufd xmm7, xmm5, 27
+        movd edx, xmm7
         rol edx, 30
-        mov eax, [r10+160]
+        pshufd xmm7, xmm2, 255
+        movd eax, xmm7
         add eax, r8d
-        pinsrd xmm2, eax, 3
+        pinsrd xmm6, eax, 3
         mov r8d, edx
-        sha1rnds4 xmm1, xmm2, 2
-        movdqu xmm2, [r10+176]
-        pshufd xmm2, xmm2, 27
-        pshufd xmm3, xmm1, 27
-        movd edx, xmm3
+        sha1rnds4 xmm5, xmm6, 2
+        movdqa xmm6, xmm3
+        pshufd xmm7, xmm5, 27
+        movd edx, xmm7
         rol edx, 30
-        mov eax, [r10+176]
+        pshufd xmm7, xmm3, 255
+        movd eax, xmm7
         add eax, r8d
-        pinsrd xmm2, eax, 3
+        pinsrd xmm6, eax, 3
         mov r8d, edx
-        sha1rnds4 xmm1, xmm2, 2
-        movdqu xmm2, [r10+192]
-        pshufd xmm2, xmm2, 27
-        pshufd xmm3, xmm1, 27
-        movd edx, xmm3
+        sha1rnds4 xmm5, xmm6, 2
+        sha1msg1 xmm0, xmm1
+        pxor xmm0, xmm2
+        sha1msg1 xmm1, xmm2
+        sha1msg2 xmm0, xmm3
+        pxor xmm1, xmm3
+        sha1msg1 xmm2, xmm3
+        sha1msg2 xmm1, xmm0
+        pxor xmm2, xmm0
+        sha1msg1 xmm3, xmm0
+        sha1msg2 xmm2, xmm1
+        pxor xmm3, xmm1
+        sha1msg2 xmm3, xmm2
+        movdqa xmm6, xmm0
+        pshufd xmm7, xmm5, 27
+        movd edx, xmm7
         rol edx, 30
-        mov eax, [r10+192]
+        pshufd xmm7, xmm0, 255
+        movd eax, xmm7
         add eax, r8d
-        pinsrd xmm2, eax, 3
+        pinsrd xmm6, eax, 3
         mov r8d, edx
-        sha1rnds4 xmm1, xmm2, 2
-        movdqu xmm2, [r10+208]
-        pshufd xmm2, xmm2, 27
-        pshufd xmm3, xmm1, 27
-        movd edx, xmm3
+        sha1rnds4 xmm5, xmm6, 2
+        movdqa xmm6, xmm1
+        pshufd xmm7, xmm5, 27
+        movd edx, xmm7
         rol edx, 30
-        mov eax, [r10+208]
+        pshufd xmm7, xmm1, 255
+        movd eax, xmm7
         add eax, r8d
-        pinsrd xmm2, eax, 3
+        pinsrd xmm6, eax, 3
         mov r8d, edx
-        sha1rnds4 xmm1, xmm2, 2
-        movdqu xmm2, [r10+224]
-        pshufd xmm2, xmm2, 27
-        pshufd xmm3, xmm1, 27
-        movd edx, xmm3
+        sha1rnds4 xmm5, xmm6, 2
+        movdqa xmm6, xmm2
+        pshufd xmm7, xmm5, 27
+        movd edx, xmm7
         rol edx, 30
-        mov eax, [r10+224]
+        pshufd xmm7, xmm2, 255
+        movd eax, xmm7
         add eax, r8d
-        pinsrd xmm2, eax, 3
+        pinsrd xmm6, eax, 3
         mov r8d, edx
-        sha1rnds4 xmm1, xmm2, 2
-        movdqu xmm2, [r10+240]
-        pshufd xmm2, xmm2, 27
-        pshufd xmm3, xmm1, 27
-        movd edx, xmm3
+        sha1rnds4 xmm5, xmm6, 2
+        movdqa xmm6, xmm3
+        pshufd xmm7, xmm5, 27
+        movd edx, xmm7
         rol edx, 30
-        mov eax, [r10+240]
+        pshufd xmm7, xmm3, 255
+        movd eax, xmm7
         add eax, r8d
-        pinsrd xmm2, eax, 3
+        pinsrd xmm6, eax, 3
         mov r8d, edx
-        sha1rnds4 xmm1, xmm2, 3
-        movdqu xmm2, [r10+256]
-        pshufd xmm2, xmm2, 27
-        pshufd xmm3, xmm1, 27
-        movd edx, xmm3
+        sha1rnds4 xmm5, xmm6, 3
+        sha1msg1 xmm0, xmm1
+        pxor xmm0, xmm2
+        sha1msg1 xmm1, xmm2
+        sha1msg2 xmm0, xmm3
+        pxor xmm1, xmm3
+        sha1msg1 xmm2, xmm3
+        sha1msg2 xmm1, xmm0
+        pxor xmm2, xmm0
+        sha1msg1 xmm3, xmm0
+        sha1msg2 xmm2, xmm1
+        pxor xmm3, xmm1
+        sha1msg2 xmm3, xmm2
+        movdqa xmm6, xmm0
+        pshufd xmm7, xmm5, 27
+        movd edx, xmm7
         rol edx, 30
-        mov eax, [r10+256]
+        pshufd xmm7, xmm0, 255
+        movd eax, xmm7
         add eax, r8d
-        pinsrd xmm2, eax, 3
+        pinsrd xmm6, eax, 3
         mov r8d, edx
-        sha1rnds4 xmm1, xmm2, 3
-        movdqu xmm2, [r10+272]
-        pshufd xmm2, xmm2, 27
-        pshufd xmm3, xmm1, 27
-        movd edx, xmm3
+        sha1rnds4 xmm5, xmm6, 3
+        movdqa xmm6, xmm1
+        pshufd xmm7, xmm5, 27
+        movd edx, xmm7
         rol edx, 30
-        mov eax, [r10+272]
+        pshufd xmm7, xmm1, 255
+        movd eax, xmm7
         add eax, r8d
-        pinsrd xmm2, eax, 3
+        pinsrd xmm6, eax, 3
         mov r8d, edx
-        sha1rnds4 xmm1, xmm2, 3
-        movdqu xmm2, [r10+288]
-        pshufd xmm2, xmm2, 27
-        pshufd xmm3, xmm1, 27
-        movd edx, xmm3
+        sha1rnds4 xmm5, xmm6, 3
+        movdqa xmm6, xmm2
+        pshufd xmm7, xmm5, 27
+        movd edx, xmm7
         rol edx, 30
-        mov eax, [r10+288]
+        pshufd xmm7, xmm2, 255
+        movd eax, xmm7
         add eax, r8d
-        pinsrd xmm2, eax, 3
+        pinsrd xmm6, eax, 3
         mov r8d, edx
-        sha1rnds4 xmm1, xmm2, 3
-        movdqu xmm2, [r10+304]
-        pshufd xmm2, xmm2, 27
-        pshufd xmm3, xmm1, 27
-        movd edx, xmm3
+        sha1rnds4 xmm5, xmm6, 3
+        movdqa xmm6, xmm3
+        pshufd xmm7, xmm5, 27
+        movd edx, xmm7
         rol edx, 30
         mov [tmp], edx
-        mov eax, [r10+304]
+        pshufd xmm7, xmm3, 255
+        movd eax, xmm7
         add eax, r8d
-        pinsrd xmm2, eax, 3
+        pinsrd xmm6, eax, 3
         mov r8d, edx
-        sha1rnds4 xmm1, xmm2, 3
+        sha1rnds4 xmm5, xmm6, 3
         mov rax, [pout]
-        movdqu [rax], xmm1
+        movdqu [rax], xmm5
     }
     a = ewil_sha1:out1[3];
     b = ewil_sha1:out1[2];
