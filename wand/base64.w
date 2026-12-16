@@ -8,6 +8,7 @@ sc.true
 
 sect.b64dec
     u8 tab[256];
+    u8 entab[72];
     u64 ready = 0;
     u64 wrap_bad = 0;
 EOS
@@ -86,8 +87,14 @@ fn enc_fd(u64 fd, u64 wrap) -> u64 {
     u64 avail = 0;
     u64 fit = 0;
     u64 qq = 0;
+    u8* pbuf2 = null;
+    u8* pob2 = null;
+    u8* ptab2 = null;
+    u64 ei = 0;
     i64 n = 0;
     if (wrap == 0 || (wrap % 4) == 0) { aligned = 1; }
+    while (ei < 64) { b64dec:entab[ei] = tab[ei]; ei = ei + 1; }
+    ptab2 = b64dec:entab*adr;
     while (1) {
         n = sys_read(fd, buf*adr + pendn, 49152 - pendn);
         if (n < 0) {
@@ -117,38 +124,174 @@ fn enc_fd(u64 fd, u64 wrap) -> u64 {
                 }
                 qq = 0;
                 while (qq + 4 <= runq) {
-                    b0 = (u64)buf[g + 0];
-                    b1 = (u64)buf[g + 0 + 1];
-                    b2 = (u64)buf[g + 0 + 2];
-                    ob[on] = tab[b0 >> 2];
-                    ob[on + 1] = tab[((b0 & 3) << 4) | (b1 >> 4)];
-                    ob[on + 2] = tab[((b1 & 15) << 2) | (b2 >> 6)];
-                    ob[on + 3] = tab[b2 & 63];
-                    on = on + 4;
-                    b0 = (u64)buf[g + 3];
-                    b1 = (u64)buf[g + 3 + 1];
-                    b2 = (u64)buf[g + 3 + 2];
-                    ob[on] = tab[b0 >> 2];
-                    ob[on + 1] = tab[((b0 & 3) << 4) | (b1 >> 4)];
-                    ob[on + 2] = tab[((b1 & 15) << 2) | (b2 >> 6)];
-                    ob[on + 3] = tab[b2 & 63];
-                    on = on + 4;
-                    b0 = (u64)buf[g + 6];
-                    b1 = (u64)buf[g + 6 + 1];
-                    b2 = (u64)buf[g + 6 + 2];
-                    ob[on] = tab[b0 >> 2];
-                    ob[on + 1] = tab[((b0 & 3) << 4) | (b1 >> 4)];
-                    ob[on + 2] = tab[((b1 & 15) << 2) | (b2 >> 6)];
-                    ob[on + 3] = tab[b2 & 63];
-                    on = on + 4;
-                    b0 = (u64)buf[g + 9];
-                    b1 = (u64)buf[g + 9 + 1];
-                    b2 = (u64)buf[g + 9 + 2];
-                    ob[on] = tab[b0 >> 2];
-                    ob[on + 1] = tab[((b0 & 3) << 4) | (b1 >> 4)];
-                    ob[on + 2] = tab[((b1 & 15) << 2) | (b2 >> 6)];
-                    ob[on + 3] = tab[b2 & 63];
-                    on = on + 4;
+                    pbuf2 = buf*adr + g;
+                    pob2 = ob*adr + on;
+                    ::nasm::{
+                        mov r10, [pbuf2]
+                        mov r11, [pob2]
+                        mov r12, [ptab2]
+                    mov rax, [r10+0]
+                    mov ecx, eax
+                    shr ecx, 2
+                    and ecx, 63
+                    mov edx, [r12+rcx]
+                    and edx, 255
+                    mov r8d, edx
+                    mov ecx, eax
+                    and ecx, 3
+                    shl ecx, 4
+                    mov edx, eax
+                    shr edx, 12
+                    and edx, 15
+                    or ecx, edx
+                    mov edx, [r12+rcx]
+                    and edx, 255
+                    shl edx, 8
+                    or r8d, edx
+                    mov ecx, eax
+                    shr ecx, 8
+                    and ecx, 15
+                    shl ecx, 2
+                    mov edx, eax
+                    shr edx, 22
+                    and edx, 3
+                    or ecx, edx
+                    mov edx, [r12+rcx]
+                    and edx, 255
+                    shl edx, 16
+                    or r8d, edx
+                    mov ecx, eax
+                    shr ecx, 16
+                    and ecx, 63
+                    mov edx, [r12+rcx]
+                    and edx, 255
+                    shl edx, 24
+                    or r8d, edx
+                    mov [r11+0], r8d
+                    add r10, 3
+                    add r11, 4
+                    mov rax, [r10+0]
+                    mov ecx, eax
+                    shr ecx, 2
+                    and ecx, 63
+                    mov edx, [r12+rcx]
+                    and edx, 255
+                    mov r8d, edx
+                    mov ecx, eax
+                    and ecx, 3
+                    shl ecx, 4
+                    mov edx, eax
+                    shr edx, 12
+                    and edx, 15
+                    or ecx, edx
+                    mov edx, [r12+rcx]
+                    and edx, 255
+                    shl edx, 8
+                    or r8d, edx
+                    mov ecx, eax
+                    shr ecx, 8
+                    and ecx, 15
+                    shl ecx, 2
+                    mov edx, eax
+                    shr edx, 22
+                    and edx, 3
+                    or ecx, edx
+                    mov edx, [r12+rcx]
+                    and edx, 255
+                    shl edx, 16
+                    or r8d, edx
+                    mov ecx, eax
+                    shr ecx, 16
+                    and ecx, 63
+                    mov edx, [r12+rcx]
+                    and edx, 255
+                    shl edx, 24
+                    or r8d, edx
+                    mov [r11+0], r8d
+                    add r10, 3
+                    add r11, 4
+                    mov rax, [r10+0]
+                    mov ecx, eax
+                    shr ecx, 2
+                    and ecx, 63
+                    mov edx, [r12+rcx]
+                    and edx, 255
+                    mov r8d, edx
+                    mov ecx, eax
+                    and ecx, 3
+                    shl ecx, 4
+                    mov edx, eax
+                    shr edx, 12
+                    and edx, 15
+                    or ecx, edx
+                    mov edx, [r12+rcx]
+                    and edx, 255
+                    shl edx, 8
+                    or r8d, edx
+                    mov ecx, eax
+                    shr ecx, 8
+                    and ecx, 15
+                    shl ecx, 2
+                    mov edx, eax
+                    shr edx, 22
+                    and edx, 3
+                    or ecx, edx
+                    mov edx, [r12+rcx]
+                    and edx, 255
+                    shl edx, 16
+                    or r8d, edx
+                    mov ecx, eax
+                    shr ecx, 16
+                    and ecx, 63
+                    mov edx, [r12+rcx]
+                    and edx, 255
+                    shl edx, 24
+                    or r8d, edx
+                    mov [r11+0], r8d
+                    add r10, 3
+                    add r11, 4
+                    mov rax, [r10+0]
+                    mov ecx, eax
+                    shr ecx, 2
+                    and ecx, 63
+                    mov edx, [r12+rcx]
+                    and edx, 255
+                    mov r8d, edx
+                    mov ecx, eax
+                    and ecx, 3
+                    shl ecx, 4
+                    mov edx, eax
+                    shr edx, 12
+                    and edx, 15
+                    or ecx, edx
+                    mov edx, [r12+rcx]
+                    and edx, 255
+                    shl edx, 8
+                    or r8d, edx
+                    mov ecx, eax
+                    shr ecx, 8
+                    and ecx, 15
+                    shl ecx, 2
+                    mov edx, eax
+                    shr edx, 22
+                    and edx, 3
+                    or ecx, edx
+                    mov edx, [r12+rcx]
+                    and edx, 255
+                    shl edx, 16
+                    or r8d, edx
+                    mov ecx, eax
+                    shr ecx, 16
+                    and ecx, 63
+                    mov edx, [r12+rcx]
+                    and edx, 255
+                    shl edx, 24
+                    or r8d, edx
+                    mov [r11+0], r8d
+                    add r10, 3
+                    add r11, 4
+                    }
+                    on = on + 16;
                     g = g + 12;
                     qq = qq + 4;
                 }
