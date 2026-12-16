@@ -8,6 +8,7 @@ sc.true
 
 sect.wcws
     u8 tab[256];
+    u8 nlvec[16];
     u64 ready = 0;
     u64 carry_len = 0;
     u64 sc_l = 0;
@@ -26,6 +27,8 @@ fn wc_ws_init() {
     wcws:tab[12] = 1;
     wcws:tab[13] = 1;
     wcws:tab[160] = 1;
+    u64 ni = 0;
+    while (ni < 16) { wcws:nlvec[ni] = 10; ni = ni + 1; }
 }
 
 
@@ -164,6 +167,8 @@ fn wc_fd(u64 fd, u64 need_l, u64 need_w, u64 need_b, u64 utf8_mode, u64* lines*o
 
     u64 buf[8192];
     u8* bp = (u8*)(buf*adr);
+    u8* pbuf2 = null;
+    u8* pconst = null;
     u64 l = 0;
     u64 w = 0;
     u64 b = 0;
@@ -185,6 +190,8 @@ fn wc_fd(u64 fd, u64 need_l, u64 need_w, u64 need_b, u64 utf8_mode, u64* lines*o
     u64 mt = 0;
     u64 zm = 0;
     wcws:carry_len = 0;
+    wc_ws_init();
+    pconst = wcws:nlvec*adr;
     while (1) {
         i64 n = 0;
         carry0 = wcws:carry_len;
@@ -276,52 +283,36 @@ fn wc_fd(u64 fd, u64 need_l, u64 need_w, u64 need_b, u64 utf8_mode, u64* lines*o
             u64 nwords = nn / 8;
             if (need_l == 1 && need_w == 0) {
                 wi = 0;
-                while (wi + 4 <= nwords) {
-                wv = buf[wi];
-                mx = wv ^ 0x0a0a0a0a0a0a0a0a;
-                im = (mx - 0x0101010101010101) & ~mx & 0x8080808080808080;
-                if (im != 0) {
-                    mt = (mx & 0x7f7f7f7f7f7f7f7f) + 0x7f7f7f7f7f7f7f7f;
-                    zm = ~(mt | mx) & 0x8080808080808080;
-                    while (zm != 0) {
-                        zm = zm & (zm - 1);
-                        l = l + 1;
-                    }
-                }
-                wv = buf[wi + 1];
-                mx = wv ^ 0x0a0a0a0a0a0a0a0a;
-                im = (mx - 0x0101010101010101) & ~mx & 0x8080808080808080;
-                if (im != 0) {
-                    mt = (mx & 0x7f7f7f7f7f7f7f7f) + 0x7f7f7f7f7f7f7f7f;
-                    zm = ~(mt | mx) & 0x8080808080808080;
-                    while (zm != 0) {
-                        zm = zm & (zm - 1);
-                        l = l + 1;
-                    }
-                }
-                wv = buf[wi + 2];
-                mx = wv ^ 0x0a0a0a0a0a0a0a0a;
-                im = (mx - 0x0101010101010101) & ~mx & 0x8080808080808080;
-                if (im != 0) {
-                    mt = (mx & 0x7f7f7f7f7f7f7f7f) + 0x7f7f7f7f7f7f7f7f;
-                    zm = ~(mt | mx) & 0x8080808080808080;
-                    while (zm != 0) {
-                        zm = zm & (zm - 1);
-                        l = l + 1;
-                    }
-                }
-                wv = buf[wi + 3];
-                mx = wv ^ 0x0a0a0a0a0a0a0a0a;
-                im = (mx - 0x0101010101010101) & ~mx & 0x8080808080808080;
-                if (im != 0) {
-                    mt = (mx & 0x7f7f7f7f7f7f7f7f) + 0x7f7f7f7f7f7f7f7f;
-                    zm = ~(mt | mx) & 0x8080808080808080;
-                    while (zm != 0) {
-                        zm = zm & (zm - 1);
-                        l = l + 1;
-                    }
-                }
-                    wi = wi + 4;
+                while (wi + 8 <= nwords) {
+                    pbuf2 = bp + wi * 8;
+    ::nasm::{
+        mov r10, [pbuf2]
+        mov rax, [pconst]
+        movdqu xmm15, [rax+0]
+        mov rbx, [l]
+        movdqu xmm0, [r10+0]
+        pcmpeqb xmm0, xmm15
+        pmovmskb eax, xmm0
+        popcnt eax, eax
+        add rbx, rax
+        movdqu xmm0, [r10+16]
+        pcmpeqb xmm0, xmm15
+        pmovmskb eax, xmm0
+        popcnt eax, eax
+        add rbx, rax
+        movdqu xmm0, [r10+32]
+        pcmpeqb xmm0, xmm15
+        pmovmskb eax, xmm0
+        popcnt eax, eax
+        add rbx, rax
+        movdqu xmm0, [r10+48]
+        pcmpeqb xmm0, xmm15
+        pmovmskb eax, xmm0
+        popcnt eax, eax
+        add rbx, rax
+        mov [l], rbx
+    }
+                    wi = wi + 8;
                 }
                 while (wi < nwords) {
                 wv = buf[wi];
