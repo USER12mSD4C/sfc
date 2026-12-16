@@ -154,19 +154,15 @@ fn b2_block(u64 final, u64 tbytes) {
         mov r13, [r14+88]
         mov r15, [pblk2]
         add rax, rsi
-        mov r14, [r15+0]
-        add rax, r14
+        add rax, [r15+0]
         mov r14, [r15-440]
         xor r14, rax
         ror r14, 32
-        mov [r15-440], r14
         add r10, r14
         xor rsi, r10
         ror rsi, 24
         add rax, rsi
-        mov r14, [r15+8]
-        add rax, r14
-        mov r14, [r15-440]
+        add rax, [r15+8]
         xor r14, rax
         ror r14, 16
         mov [r15-440], r14
@@ -174,19 +170,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor rsi, r10
         ror rsi, 63
         add rbx, rdi
-        mov r14, [r15+16]
-        add rbx, r14
+        add rbx, [r15+16]
         mov r14, [r15-432]
         xor r14, rbx
         ror r14, 32
-        mov [r15-432], r14
         add r11, r14
         xor rdi, r11
         ror rdi, 24
         add rbx, rdi
-        mov r14, [r15+24]
-        add rbx, r14
-        mov r14, [r15-432]
+        add rbx, [r15+24]
         xor r14, rbx
         ror r14, 16
         mov [r15-432], r14
@@ -194,19 +186,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor rdi, r11
         ror rdi, 63
         add rcx, r8
-        mov r14, [r15+32]
-        add rcx, r14
+        add rcx, [r15+32]
         mov r14, [r15-424]
         xor r14, rcx
         ror r14, 32
-        mov [r15-424], r14
         add r12, r14
         xor r8, r12
         ror r8, 24
         add rcx, r8
-        mov r14, [r15+40]
-        add rcx, r14
-        mov r14, [r15-424]
+        add rcx, [r15+40]
         xor r14, rcx
         ror r14, 16
         mov [r15-424], r14
@@ -214,19 +202,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor r8, r12
         ror r8, 63
         add rdx, r9
-        mov r14, [r15+48]
-        add rdx, r14
+        add rdx, [r15+48]
         mov r14, [r15-416]
         xor r14, rdx
         ror r14, 32
-        mov [r15-416], r14
         add r13, r14
         xor r9, r13
         ror r9, 24
         add rdx, r9
-        mov r14, [r15+56]
-        add rdx, r14
-        mov r14, [r15-416]
+        add rdx, [r15+56]
         xor r14, rdx
         ror r14, 16
         mov [r15-416], r14
@@ -234,19 +218,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor r9, r13
         ror r9, 63
         add rax, rdi
-        mov r14, [r15+64]
-        add rax, r14
+        add rax, [r15+64]
         mov r14, [r15-416]
         xor r14, rax
         ror r14, 32
-        mov [r15-416], r14
         add r12, r14
         xor rdi, r12
         ror rdi, 24
         add rax, rdi
-        mov r14, [r15+72]
-        add rax, r14
-        mov r14, [r15-416]
+        add rax, [r15+72]
         xor r14, rax
         ror r14, 16
         mov [r15-416], r14
@@ -254,19 +234,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor rdi, r12
         ror rdi, 63
         add rbx, r8
-        mov r14, [r15+80]
-        add rbx, r14
+        add rbx, [r15+80]
         mov r14, [r15-440]
         xor r14, rbx
         ror r14, 32
-        mov [r15-440], r14
         add r13, r14
         xor r8, r13
         ror r8, 24
         add rbx, r8
-        mov r14, [r15+88]
-        add rbx, r14
-        mov r14, [r15-440]
+        add rbx, [r15+88]
         xor r14, rbx
         ror r14, 16
         mov [r15-440], r14
@@ -274,19 +250,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor r8, r13
         ror r8, 63
         add rcx, r9
-        mov r14, [r15+96]
-        add rcx, r14
+        add rcx, [r15+96]
         mov r14, [r15-432]
         xor r14, rcx
         ror r14, 32
-        mov [r15-432], r14
         add r10, r14
         xor r9, r10
         ror r9, 24
         add rcx, r9
-        mov r14, [r15+104]
-        add rcx, r14
-        mov r14, [r15-432]
+        add rcx, [r15+104]
         xor r14, rcx
         ror r14, 16
         mov [r15-432], r14
@@ -294,19 +266,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor r9, r10
         ror r9, 63
         add rdx, rsi
-        mov r14, [r15+112]
-        add rdx, r14
+        add rdx, [r15+112]
         mov r14, [r15-424]
         xor r14, rdx
         ror r14, 32
-        mov [r15-424], r14
         add r11, r14
         xor rsi, r11
         ror rsi, 24
         add rdx, rsi
-        mov r14, [r15+120]
-        add rdx, r14
-        mov r14, [r15-424]
+        add rdx, [r15+120]
         xor r14, rdx
         ror r14, 16
         mov [r15-424], r14
@@ -314,19 +282,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor rsi, r11
         ror rsi, 63
         add rax, rsi
-        mov r14, [r15+112]
-        add rax, r14
+        add rax, [r15+112]
         mov r14, [r15-440]
         xor r14, rax
         ror r14, 32
-        mov [r15-440], r14
         add r10, r14
         xor rsi, r10
         ror rsi, 24
         add rax, rsi
-        mov r14, [r15+80]
-        add rax, r14
-        mov r14, [r15-440]
+        add rax, [r15+80]
         xor r14, rax
         ror r14, 16
         mov [r15-440], r14
@@ -334,19 +298,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor rsi, r10
         ror rsi, 63
         add rbx, rdi
-        mov r14, [r15+32]
-        add rbx, r14
+        add rbx, [r15+32]
         mov r14, [r15-432]
         xor r14, rbx
         ror r14, 32
-        mov [r15-432], r14
         add r11, r14
         xor rdi, r11
         ror rdi, 24
         add rbx, rdi
-        mov r14, [r15+64]
-        add rbx, r14
-        mov r14, [r15-432]
+        add rbx, [r15+64]
         xor r14, rbx
         ror r14, 16
         mov [r15-432], r14
@@ -354,19 +314,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor rdi, r11
         ror rdi, 63
         add rcx, r8
-        mov r14, [r15+72]
-        add rcx, r14
+        add rcx, [r15+72]
         mov r14, [r15-424]
         xor r14, rcx
         ror r14, 32
-        mov [r15-424], r14
         add r12, r14
         xor r8, r12
         ror r8, 24
         add rcx, r8
-        mov r14, [r15+120]
-        add rcx, r14
-        mov r14, [r15-424]
+        add rcx, [r15+120]
         xor r14, rcx
         ror r14, 16
         mov [r15-424], r14
@@ -374,19 +330,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor r8, r12
         ror r8, 63
         add rdx, r9
-        mov r14, [r15+104]
-        add rdx, r14
+        add rdx, [r15+104]
         mov r14, [r15-416]
         xor r14, rdx
         ror r14, 32
-        mov [r15-416], r14
         add r13, r14
         xor r9, r13
         ror r9, 24
         add rdx, r9
-        mov r14, [r15+48]
-        add rdx, r14
-        mov r14, [r15-416]
+        add rdx, [r15+48]
         xor r14, rdx
         ror r14, 16
         mov [r15-416], r14
@@ -394,19 +346,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor r9, r13
         ror r9, 63
         add rax, rdi
-        mov r14, [r15+8]
-        add rax, r14
+        add rax, [r15+8]
         mov r14, [r15-416]
         xor r14, rax
         ror r14, 32
-        mov [r15-416], r14
         add r12, r14
         xor rdi, r12
         ror rdi, 24
         add rax, rdi
-        mov r14, [r15+96]
-        add rax, r14
-        mov r14, [r15-416]
+        add rax, [r15+96]
         xor r14, rax
         ror r14, 16
         mov [r15-416], r14
@@ -414,19 +362,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor rdi, r12
         ror rdi, 63
         add rbx, r8
-        mov r14, [r15+0]
-        add rbx, r14
+        add rbx, [r15+0]
         mov r14, [r15-440]
         xor r14, rbx
         ror r14, 32
-        mov [r15-440], r14
         add r13, r14
         xor r8, r13
         ror r8, 24
         add rbx, r8
-        mov r14, [r15+16]
-        add rbx, r14
-        mov r14, [r15-440]
+        add rbx, [r15+16]
         xor r14, rbx
         ror r14, 16
         mov [r15-440], r14
@@ -434,19 +378,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor r8, r13
         ror r8, 63
         add rcx, r9
-        mov r14, [r15+88]
-        add rcx, r14
+        add rcx, [r15+88]
         mov r14, [r15-432]
         xor r14, rcx
         ror r14, 32
-        mov [r15-432], r14
         add r10, r14
         xor r9, r10
         ror r9, 24
         add rcx, r9
-        mov r14, [r15+56]
-        add rcx, r14
-        mov r14, [r15-432]
+        add rcx, [r15+56]
         xor r14, rcx
         ror r14, 16
         mov [r15-432], r14
@@ -454,19 +394,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor r9, r10
         ror r9, 63
         add rdx, rsi
-        mov r14, [r15+40]
-        add rdx, r14
+        add rdx, [r15+40]
         mov r14, [r15-424]
         xor r14, rdx
         ror r14, 32
-        mov [r15-424], r14
         add r11, r14
         xor rsi, r11
         ror rsi, 24
         add rdx, rsi
-        mov r14, [r15+24]
-        add rdx, r14
-        mov r14, [r15-424]
+        add rdx, [r15+24]
         xor r14, rdx
         ror r14, 16
         mov [r15-424], r14
@@ -474,19 +410,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor rsi, r11
         ror rsi, 63
         add rax, rsi
-        mov r14, [r15+88]
-        add rax, r14
+        add rax, [r15+88]
         mov r14, [r15-440]
         xor r14, rax
         ror r14, 32
-        mov [r15-440], r14
         add r10, r14
         xor rsi, r10
         ror rsi, 24
         add rax, rsi
-        mov r14, [r15+64]
-        add rax, r14
-        mov r14, [r15-440]
+        add rax, [r15+64]
         xor r14, rax
         ror r14, 16
         mov [r15-440], r14
@@ -494,19 +426,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor rsi, r10
         ror rsi, 63
         add rbx, rdi
-        mov r14, [r15+96]
-        add rbx, r14
+        add rbx, [r15+96]
         mov r14, [r15-432]
         xor r14, rbx
         ror r14, 32
-        mov [r15-432], r14
         add r11, r14
         xor rdi, r11
         ror rdi, 24
         add rbx, rdi
-        mov r14, [r15+0]
-        add rbx, r14
-        mov r14, [r15-432]
+        add rbx, [r15+0]
         xor r14, rbx
         ror r14, 16
         mov [r15-432], r14
@@ -514,19 +442,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor rdi, r11
         ror rdi, 63
         add rcx, r8
-        mov r14, [r15+40]
-        add rcx, r14
+        add rcx, [r15+40]
         mov r14, [r15-424]
         xor r14, rcx
         ror r14, 32
-        mov [r15-424], r14
         add r12, r14
         xor r8, r12
         ror r8, 24
         add rcx, r8
-        mov r14, [r15+16]
-        add rcx, r14
-        mov r14, [r15-424]
+        add rcx, [r15+16]
         xor r14, rcx
         ror r14, 16
         mov [r15-424], r14
@@ -534,19 +458,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor r8, r12
         ror r8, 63
         add rdx, r9
-        mov r14, [r15+120]
-        add rdx, r14
+        add rdx, [r15+120]
         mov r14, [r15-416]
         xor r14, rdx
         ror r14, 32
-        mov [r15-416], r14
         add r13, r14
         xor r9, r13
         ror r9, 24
         add rdx, r9
-        mov r14, [r15+104]
-        add rdx, r14
-        mov r14, [r15-416]
+        add rdx, [r15+104]
         xor r14, rdx
         ror r14, 16
         mov [r15-416], r14
@@ -554,19 +474,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor r9, r13
         ror r9, 63
         add rax, rdi
-        mov r14, [r15+80]
-        add rax, r14
+        add rax, [r15+80]
         mov r14, [r15-416]
         xor r14, rax
         ror r14, 32
-        mov [r15-416], r14
         add r12, r14
         xor rdi, r12
         ror rdi, 24
         add rax, rdi
-        mov r14, [r15+112]
-        add rax, r14
-        mov r14, [r15-416]
+        add rax, [r15+112]
         xor r14, rax
         ror r14, 16
         mov [r15-416], r14
@@ -574,19 +490,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor rdi, r12
         ror rdi, 63
         add rbx, r8
-        mov r14, [r15+24]
-        add rbx, r14
+        add rbx, [r15+24]
         mov r14, [r15-440]
         xor r14, rbx
         ror r14, 32
-        mov [r15-440], r14
         add r13, r14
         xor r8, r13
         ror r8, 24
         add rbx, r8
-        mov r14, [r15+48]
-        add rbx, r14
-        mov r14, [r15-440]
+        add rbx, [r15+48]
         xor r14, rbx
         ror r14, 16
         mov [r15-440], r14
@@ -594,19 +506,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor r8, r13
         ror r8, 63
         add rcx, r9
-        mov r14, [r15+56]
-        add rcx, r14
+        add rcx, [r15+56]
         mov r14, [r15-432]
         xor r14, rcx
         ror r14, 32
-        mov [r15-432], r14
         add r10, r14
         xor r9, r10
         ror r9, 24
         add rcx, r9
-        mov r14, [r15+8]
-        add rcx, r14
-        mov r14, [r15-432]
+        add rcx, [r15+8]
         xor r14, rcx
         ror r14, 16
         mov [r15-432], r14
@@ -614,19 +522,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor r9, r10
         ror r9, 63
         add rdx, rsi
-        mov r14, [r15+72]
-        add rdx, r14
+        add rdx, [r15+72]
         mov r14, [r15-424]
         xor r14, rdx
         ror r14, 32
-        mov [r15-424], r14
         add r11, r14
         xor rsi, r11
         ror rsi, 24
         add rdx, rsi
-        mov r14, [r15+32]
-        add rdx, r14
-        mov r14, [r15-424]
+        add rdx, [r15+32]
         xor r14, rdx
         ror r14, 16
         mov [r15-424], r14
@@ -634,19 +538,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor rsi, r11
         ror rsi, 63
         add rax, rsi
-        mov r14, [r15+56]
-        add rax, r14
+        add rax, [r15+56]
         mov r14, [r15-440]
         xor r14, rax
         ror r14, 32
-        mov [r15-440], r14
         add r10, r14
         xor rsi, r10
         ror rsi, 24
         add rax, rsi
-        mov r14, [r15+72]
-        add rax, r14
-        mov r14, [r15-440]
+        add rax, [r15+72]
         xor r14, rax
         ror r14, 16
         mov [r15-440], r14
@@ -654,19 +554,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor rsi, r10
         ror rsi, 63
         add rbx, rdi
-        mov r14, [r15+24]
-        add rbx, r14
+        add rbx, [r15+24]
         mov r14, [r15-432]
         xor r14, rbx
         ror r14, 32
-        mov [r15-432], r14
         add r11, r14
         xor rdi, r11
         ror rdi, 24
         add rbx, rdi
-        mov r14, [r15+8]
-        add rbx, r14
-        mov r14, [r15-432]
+        add rbx, [r15+8]
         xor r14, rbx
         ror r14, 16
         mov [r15-432], r14
@@ -674,19 +570,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor rdi, r11
         ror rdi, 63
         add rcx, r8
-        mov r14, [r15+104]
-        add rcx, r14
+        add rcx, [r15+104]
         mov r14, [r15-424]
         xor r14, rcx
         ror r14, 32
-        mov [r15-424], r14
         add r12, r14
         xor r8, r12
         ror r8, 24
         add rcx, r8
-        mov r14, [r15+96]
-        add rcx, r14
-        mov r14, [r15-424]
+        add rcx, [r15+96]
         xor r14, rcx
         ror r14, 16
         mov [r15-424], r14
@@ -694,19 +586,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor r8, r12
         ror r8, 63
         add rdx, r9
-        mov r14, [r15+88]
-        add rdx, r14
+        add rdx, [r15+88]
         mov r14, [r15-416]
         xor r14, rdx
         ror r14, 32
-        mov [r15-416], r14
         add r13, r14
         xor r9, r13
         ror r9, 24
         add rdx, r9
-        mov r14, [r15+112]
-        add rdx, r14
-        mov r14, [r15-416]
+        add rdx, [r15+112]
         xor r14, rdx
         ror r14, 16
         mov [r15-416], r14
@@ -714,19 +602,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor r9, r13
         ror r9, 63
         add rax, rdi
-        mov r14, [r15+16]
-        add rax, r14
+        add rax, [r15+16]
         mov r14, [r15-416]
         xor r14, rax
         ror r14, 32
-        mov [r15-416], r14
         add r12, r14
         xor rdi, r12
         ror rdi, 24
         add rax, rdi
-        mov r14, [r15+48]
-        add rax, r14
-        mov r14, [r15-416]
+        add rax, [r15+48]
         xor r14, rax
         ror r14, 16
         mov [r15-416], r14
@@ -734,19 +618,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor rdi, r12
         ror rdi, 63
         add rbx, r8
-        mov r14, [r15+40]
-        add rbx, r14
+        add rbx, [r15+40]
         mov r14, [r15-440]
         xor r14, rbx
         ror r14, 32
-        mov [r15-440], r14
         add r13, r14
         xor r8, r13
         ror r8, 24
         add rbx, r8
-        mov r14, [r15+80]
-        add rbx, r14
-        mov r14, [r15-440]
+        add rbx, [r15+80]
         xor r14, rbx
         ror r14, 16
         mov [r15-440], r14
@@ -754,19 +634,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor r8, r13
         ror r8, 63
         add rcx, r9
-        mov r14, [r15+32]
-        add rcx, r14
+        add rcx, [r15+32]
         mov r14, [r15-432]
         xor r14, rcx
         ror r14, 32
-        mov [r15-432], r14
         add r10, r14
         xor r9, r10
         ror r9, 24
         add rcx, r9
-        mov r14, [r15+0]
-        add rcx, r14
-        mov r14, [r15-432]
+        add rcx, [r15+0]
         xor r14, rcx
         ror r14, 16
         mov [r15-432], r14
@@ -774,19 +650,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor r9, r10
         ror r9, 63
         add rdx, rsi
-        mov r14, [r15+120]
-        add rdx, r14
+        add rdx, [r15+120]
         mov r14, [r15-424]
         xor r14, rdx
         ror r14, 32
-        mov [r15-424], r14
         add r11, r14
         xor rsi, r11
         ror rsi, 24
         add rdx, rsi
-        mov r14, [r15+64]
-        add rdx, r14
-        mov r14, [r15-424]
+        add rdx, [r15+64]
         xor r14, rdx
         ror r14, 16
         mov [r15-424], r14
@@ -794,19 +666,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor rsi, r11
         ror rsi, 63
         add rax, rsi
-        mov r14, [r15+72]
-        add rax, r14
+        add rax, [r15+72]
         mov r14, [r15-440]
         xor r14, rax
         ror r14, 32
-        mov [r15-440], r14
         add r10, r14
         xor rsi, r10
         ror rsi, 24
         add rax, rsi
-        mov r14, [r15+0]
-        add rax, r14
-        mov r14, [r15-440]
+        add rax, [r15+0]
         xor r14, rax
         ror r14, 16
         mov [r15-440], r14
@@ -814,19 +682,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor rsi, r10
         ror rsi, 63
         add rbx, rdi
-        mov r14, [r15+40]
-        add rbx, r14
+        add rbx, [r15+40]
         mov r14, [r15-432]
         xor r14, rbx
         ror r14, 32
-        mov [r15-432], r14
         add r11, r14
         xor rdi, r11
         ror rdi, 24
         add rbx, rdi
-        mov r14, [r15+56]
-        add rbx, r14
-        mov r14, [r15-432]
+        add rbx, [r15+56]
         xor r14, rbx
         ror r14, 16
         mov [r15-432], r14
@@ -834,19 +698,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor rdi, r11
         ror rdi, 63
         add rcx, r8
-        mov r14, [r15+16]
-        add rcx, r14
+        add rcx, [r15+16]
         mov r14, [r15-424]
         xor r14, rcx
         ror r14, 32
-        mov [r15-424], r14
         add r12, r14
         xor r8, r12
         ror r8, 24
         add rcx, r8
-        mov r14, [r15+32]
-        add rcx, r14
-        mov r14, [r15-424]
+        add rcx, [r15+32]
         xor r14, rcx
         ror r14, 16
         mov [r15-424], r14
@@ -854,19 +714,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor r8, r12
         ror r8, 63
         add rdx, r9
-        mov r14, [r15+80]
-        add rdx, r14
+        add rdx, [r15+80]
         mov r14, [r15-416]
         xor r14, rdx
         ror r14, 32
-        mov [r15-416], r14
         add r13, r14
         xor r9, r13
         ror r9, 24
         add rdx, r9
-        mov r14, [r15+120]
-        add rdx, r14
-        mov r14, [r15-416]
+        add rdx, [r15+120]
         xor r14, rdx
         ror r14, 16
         mov [r15-416], r14
@@ -874,19 +730,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor r9, r13
         ror r9, 63
         add rax, rdi
-        mov r14, [r15+112]
-        add rax, r14
+        add rax, [r15+112]
         mov r14, [r15-416]
         xor r14, rax
         ror r14, 32
-        mov [r15-416], r14
         add r12, r14
         xor rdi, r12
         ror rdi, 24
         add rax, rdi
-        mov r14, [r15+8]
-        add rax, r14
-        mov r14, [r15-416]
+        add rax, [r15+8]
         xor r14, rax
         ror r14, 16
         mov [r15-416], r14
@@ -894,19 +746,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor rdi, r12
         ror rdi, 63
         add rbx, r8
-        mov r14, [r15+88]
-        add rbx, r14
+        add rbx, [r15+88]
         mov r14, [r15-440]
         xor r14, rbx
         ror r14, 32
-        mov [r15-440], r14
         add r13, r14
         xor r8, r13
         ror r8, 24
         add rbx, r8
-        mov r14, [r15+96]
-        add rbx, r14
-        mov r14, [r15-440]
+        add rbx, [r15+96]
         xor r14, rbx
         ror r14, 16
         mov [r15-440], r14
@@ -914,19 +762,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor r8, r13
         ror r8, 63
         add rcx, r9
-        mov r14, [r15+48]
-        add rcx, r14
+        add rcx, [r15+48]
         mov r14, [r15-432]
         xor r14, rcx
         ror r14, 32
-        mov [r15-432], r14
         add r10, r14
         xor r9, r10
         ror r9, 24
         add rcx, r9
-        mov r14, [r15+64]
-        add rcx, r14
-        mov r14, [r15-432]
+        add rcx, [r15+64]
         xor r14, rcx
         ror r14, 16
         mov [r15-432], r14
@@ -934,19 +778,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor r9, r10
         ror r9, 63
         add rdx, rsi
-        mov r14, [r15+24]
-        add rdx, r14
+        add rdx, [r15+24]
         mov r14, [r15-424]
         xor r14, rdx
         ror r14, 32
-        mov [r15-424], r14
         add r11, r14
         xor rsi, r11
         ror rsi, 24
         add rdx, rsi
-        mov r14, [r15+104]
-        add rdx, r14
-        mov r14, [r15-424]
+        add rdx, [r15+104]
         xor r14, rdx
         ror r14, 16
         mov [r15-424], r14
@@ -954,19 +794,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor rsi, r11
         ror rsi, 63
         add rax, rsi
-        mov r14, [r15+16]
-        add rax, r14
+        add rax, [r15+16]
         mov r14, [r15-440]
         xor r14, rax
         ror r14, 32
-        mov [r15-440], r14
         add r10, r14
         xor rsi, r10
         ror rsi, 24
         add rax, rsi
-        mov r14, [r15+96]
-        add rax, r14
-        mov r14, [r15-440]
+        add rax, [r15+96]
         xor r14, rax
         ror r14, 16
         mov [r15-440], r14
@@ -974,19 +810,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor rsi, r10
         ror rsi, 63
         add rbx, rdi
-        mov r14, [r15+48]
-        add rbx, r14
+        add rbx, [r15+48]
         mov r14, [r15-432]
         xor r14, rbx
         ror r14, 32
-        mov [r15-432], r14
         add r11, r14
         xor rdi, r11
         ror rdi, 24
         add rbx, rdi
-        mov r14, [r15+80]
-        add rbx, r14
-        mov r14, [r15-432]
+        add rbx, [r15+80]
         xor r14, rbx
         ror r14, 16
         mov [r15-432], r14
@@ -994,19 +826,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor rdi, r11
         ror rdi, 63
         add rcx, r8
-        mov r14, [r15+0]
-        add rcx, r14
+        add rcx, [r15+0]
         mov r14, [r15-424]
         xor r14, rcx
         ror r14, 32
-        mov [r15-424], r14
         add r12, r14
         xor r8, r12
         ror r8, 24
         add rcx, r8
-        mov r14, [r15+88]
-        add rcx, r14
-        mov r14, [r15-424]
+        add rcx, [r15+88]
         xor r14, rcx
         ror r14, 16
         mov [r15-424], r14
@@ -1014,19 +842,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor r8, r12
         ror r8, 63
         add rdx, r9
-        mov r14, [r15+64]
-        add rdx, r14
+        add rdx, [r15+64]
         mov r14, [r15-416]
         xor r14, rdx
         ror r14, 32
-        mov [r15-416], r14
         add r13, r14
         xor r9, r13
         ror r9, 24
         add rdx, r9
-        mov r14, [r15+24]
-        add rdx, r14
-        mov r14, [r15-416]
+        add rdx, [r15+24]
         xor r14, rdx
         ror r14, 16
         mov [r15-416], r14
@@ -1034,19 +858,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor r9, r13
         ror r9, 63
         add rax, rdi
-        mov r14, [r15+32]
-        add rax, r14
+        add rax, [r15+32]
         mov r14, [r15-416]
         xor r14, rax
         ror r14, 32
-        mov [r15-416], r14
         add r12, r14
         xor rdi, r12
         ror rdi, 24
         add rax, rdi
-        mov r14, [r15+104]
-        add rax, r14
-        mov r14, [r15-416]
+        add rax, [r15+104]
         xor r14, rax
         ror r14, 16
         mov [r15-416], r14
@@ -1054,19 +874,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor rdi, r12
         ror rdi, 63
         add rbx, r8
-        mov r14, [r15+56]
-        add rbx, r14
+        add rbx, [r15+56]
         mov r14, [r15-440]
         xor r14, rbx
         ror r14, 32
-        mov [r15-440], r14
         add r13, r14
         xor r8, r13
         ror r8, 24
         add rbx, r8
-        mov r14, [r15+40]
-        add rbx, r14
-        mov r14, [r15-440]
+        add rbx, [r15+40]
         xor r14, rbx
         ror r14, 16
         mov [r15-440], r14
@@ -1074,19 +890,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor r8, r13
         ror r8, 63
         add rcx, r9
-        mov r14, [r15+120]
-        add rcx, r14
+        add rcx, [r15+120]
         mov r14, [r15-432]
         xor r14, rcx
         ror r14, 32
-        mov [r15-432], r14
         add r10, r14
         xor r9, r10
         ror r9, 24
         add rcx, r9
-        mov r14, [r15+112]
-        add rcx, r14
-        mov r14, [r15-432]
+        add rcx, [r15+112]
         xor r14, rcx
         ror r14, 16
         mov [r15-432], r14
@@ -1094,19 +906,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor r9, r10
         ror r9, 63
         add rdx, rsi
-        mov r14, [r15+8]
-        add rdx, r14
+        add rdx, [r15+8]
         mov r14, [r15-424]
         xor r14, rdx
         ror r14, 32
-        mov [r15-424], r14
         add r11, r14
         xor rsi, r11
         ror rsi, 24
         add rdx, rsi
-        mov r14, [r15+72]
-        add rdx, r14
-        mov r14, [r15-424]
+        add rdx, [r15+72]
         xor r14, rdx
         ror r14, 16
         mov [r15-424], r14
@@ -1114,19 +922,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor rsi, r11
         ror rsi, 63
         add rax, rsi
-        mov r14, [r15+96]
-        add rax, r14
+        add rax, [r15+96]
         mov r14, [r15-440]
         xor r14, rax
         ror r14, 32
-        mov [r15-440], r14
         add r10, r14
         xor rsi, r10
         ror rsi, 24
         add rax, rsi
-        mov r14, [r15+40]
-        add rax, r14
-        mov r14, [r15-440]
+        add rax, [r15+40]
         xor r14, rax
         ror r14, 16
         mov [r15-440], r14
@@ -1134,19 +938,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor rsi, r10
         ror rsi, 63
         add rbx, rdi
-        mov r14, [r15+8]
-        add rbx, r14
+        add rbx, [r15+8]
         mov r14, [r15-432]
         xor r14, rbx
         ror r14, 32
-        mov [r15-432], r14
         add r11, r14
         xor rdi, r11
         ror rdi, 24
         add rbx, rdi
-        mov r14, [r15+120]
-        add rbx, r14
-        mov r14, [r15-432]
+        add rbx, [r15+120]
         xor r14, rbx
         ror r14, 16
         mov [r15-432], r14
@@ -1154,19 +954,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor rdi, r11
         ror rdi, 63
         add rcx, r8
-        mov r14, [r15+112]
-        add rcx, r14
+        add rcx, [r15+112]
         mov r14, [r15-424]
         xor r14, rcx
         ror r14, 32
-        mov [r15-424], r14
         add r12, r14
         xor r8, r12
         ror r8, 24
         add rcx, r8
-        mov r14, [r15+104]
-        add rcx, r14
-        mov r14, [r15-424]
+        add rcx, [r15+104]
         xor r14, rcx
         ror r14, 16
         mov [r15-424], r14
@@ -1174,19 +970,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor r8, r12
         ror r8, 63
         add rdx, r9
-        mov r14, [r15+32]
-        add rdx, r14
+        add rdx, [r15+32]
         mov r14, [r15-416]
         xor r14, rdx
         ror r14, 32
-        mov [r15-416], r14
         add r13, r14
         xor r9, r13
         ror r9, 24
         add rdx, r9
-        mov r14, [r15+80]
-        add rdx, r14
-        mov r14, [r15-416]
+        add rdx, [r15+80]
         xor r14, rdx
         ror r14, 16
         mov [r15-416], r14
@@ -1194,19 +986,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor r9, r13
         ror r9, 63
         add rax, rdi
-        mov r14, [r15+0]
-        add rax, r14
+        add rax, [r15+0]
         mov r14, [r15-416]
         xor r14, rax
         ror r14, 32
-        mov [r15-416], r14
         add r12, r14
         xor rdi, r12
         ror rdi, 24
         add rax, rdi
-        mov r14, [r15+56]
-        add rax, r14
-        mov r14, [r15-416]
+        add rax, [r15+56]
         xor r14, rax
         ror r14, 16
         mov [r15-416], r14
@@ -1214,19 +1002,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor rdi, r12
         ror rdi, 63
         add rbx, r8
-        mov r14, [r15+48]
-        add rbx, r14
+        add rbx, [r15+48]
         mov r14, [r15-440]
         xor r14, rbx
         ror r14, 32
-        mov [r15-440], r14
         add r13, r14
         xor r8, r13
         ror r8, 24
         add rbx, r8
-        mov r14, [r15+24]
-        add rbx, r14
-        mov r14, [r15-440]
+        add rbx, [r15+24]
         xor r14, rbx
         ror r14, 16
         mov [r15-440], r14
@@ -1234,19 +1018,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor r8, r13
         ror r8, 63
         add rcx, r9
-        mov r14, [r15+72]
-        add rcx, r14
+        add rcx, [r15+72]
         mov r14, [r15-432]
         xor r14, rcx
         ror r14, 32
-        mov [r15-432], r14
         add r10, r14
         xor r9, r10
         ror r9, 24
         add rcx, r9
-        mov r14, [r15+16]
-        add rcx, r14
-        mov r14, [r15-432]
+        add rcx, [r15+16]
         xor r14, rcx
         ror r14, 16
         mov [r15-432], r14
@@ -1254,19 +1034,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor r9, r10
         ror r9, 63
         add rdx, rsi
-        mov r14, [r15+64]
-        add rdx, r14
+        add rdx, [r15+64]
         mov r14, [r15-424]
         xor r14, rdx
         ror r14, 32
-        mov [r15-424], r14
         add r11, r14
         xor rsi, r11
         ror rsi, 24
         add rdx, rsi
-        mov r14, [r15+88]
-        add rdx, r14
-        mov r14, [r15-424]
+        add rdx, [r15+88]
         xor r14, rdx
         ror r14, 16
         mov [r15-424], r14
@@ -1274,19 +1050,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor rsi, r11
         ror rsi, 63
         add rax, rsi
-        mov r14, [r15+104]
-        add rax, r14
+        add rax, [r15+104]
         mov r14, [r15-440]
         xor r14, rax
         ror r14, 32
-        mov [r15-440], r14
         add r10, r14
         xor rsi, r10
         ror rsi, 24
         add rax, rsi
-        mov r14, [r15+88]
-        add rax, r14
-        mov r14, [r15-440]
+        add rax, [r15+88]
         xor r14, rax
         ror r14, 16
         mov [r15-440], r14
@@ -1294,19 +1066,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor rsi, r10
         ror rsi, 63
         add rbx, rdi
-        mov r14, [r15+56]
-        add rbx, r14
+        add rbx, [r15+56]
         mov r14, [r15-432]
         xor r14, rbx
         ror r14, 32
-        mov [r15-432], r14
         add r11, r14
         xor rdi, r11
         ror rdi, 24
         add rbx, rdi
-        mov r14, [r15+112]
-        add rbx, r14
-        mov r14, [r15-432]
+        add rbx, [r15+112]
         xor r14, rbx
         ror r14, 16
         mov [r15-432], r14
@@ -1314,19 +1082,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor rdi, r11
         ror rdi, 63
         add rcx, r8
-        mov r14, [r15+96]
-        add rcx, r14
+        add rcx, [r15+96]
         mov r14, [r15-424]
         xor r14, rcx
         ror r14, 32
-        mov [r15-424], r14
         add r12, r14
         xor r8, r12
         ror r8, 24
         add rcx, r8
-        mov r14, [r15+8]
-        add rcx, r14
-        mov r14, [r15-424]
+        add rcx, [r15+8]
         xor r14, rcx
         ror r14, 16
         mov [r15-424], r14
@@ -1334,19 +1098,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor r8, r12
         ror r8, 63
         add rdx, r9
-        mov r14, [r15+24]
-        add rdx, r14
+        add rdx, [r15+24]
         mov r14, [r15-416]
         xor r14, rdx
         ror r14, 32
-        mov [r15-416], r14
         add r13, r14
         xor r9, r13
         ror r9, 24
         add rdx, r9
-        mov r14, [r15+72]
-        add rdx, r14
-        mov r14, [r15-416]
+        add rdx, [r15+72]
         xor r14, rdx
         ror r14, 16
         mov [r15-416], r14
@@ -1354,19 +1114,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor r9, r13
         ror r9, 63
         add rax, rdi
-        mov r14, [r15+40]
-        add rax, r14
+        add rax, [r15+40]
         mov r14, [r15-416]
         xor r14, rax
         ror r14, 32
-        mov [r15-416], r14
         add r12, r14
         xor rdi, r12
         ror rdi, 24
         add rax, rdi
-        mov r14, [r15+0]
-        add rax, r14
-        mov r14, [r15-416]
+        add rax, [r15+0]
         xor r14, rax
         ror r14, 16
         mov [r15-416], r14
@@ -1374,19 +1130,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor rdi, r12
         ror rdi, 63
         add rbx, r8
-        mov r14, [r15+120]
-        add rbx, r14
+        add rbx, [r15+120]
         mov r14, [r15-440]
         xor r14, rbx
         ror r14, 32
-        mov [r15-440], r14
         add r13, r14
         xor r8, r13
         ror r8, 24
         add rbx, r8
-        mov r14, [r15+32]
-        add rbx, r14
-        mov r14, [r15-440]
+        add rbx, [r15+32]
         xor r14, rbx
         ror r14, 16
         mov [r15-440], r14
@@ -1394,19 +1146,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor r8, r13
         ror r8, 63
         add rcx, r9
-        mov r14, [r15+64]
-        add rcx, r14
+        add rcx, [r15+64]
         mov r14, [r15-432]
         xor r14, rcx
         ror r14, 32
-        mov [r15-432], r14
         add r10, r14
         xor r9, r10
         ror r9, 24
         add rcx, r9
-        mov r14, [r15+48]
-        add rcx, r14
-        mov r14, [r15-432]
+        add rcx, [r15+48]
         xor r14, rcx
         ror r14, 16
         mov [r15-432], r14
@@ -1414,19 +1162,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor r9, r10
         ror r9, 63
         add rdx, rsi
-        mov r14, [r15+16]
-        add rdx, r14
+        add rdx, [r15+16]
         mov r14, [r15-424]
         xor r14, rdx
         ror r14, 32
-        mov [r15-424], r14
         add r11, r14
         xor rsi, r11
         ror rsi, 24
         add rdx, rsi
-        mov r14, [r15+80]
-        add rdx, r14
-        mov r14, [r15-424]
+        add rdx, [r15+80]
         xor r14, rdx
         ror r14, 16
         mov [r15-424], r14
@@ -1434,19 +1178,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor rsi, r11
         ror rsi, 63
         add rax, rsi
-        mov r14, [r15+48]
-        add rax, r14
+        add rax, [r15+48]
         mov r14, [r15-440]
         xor r14, rax
         ror r14, 32
-        mov [r15-440], r14
         add r10, r14
         xor rsi, r10
         ror rsi, 24
         add rax, rsi
-        mov r14, [r15+120]
-        add rax, r14
-        mov r14, [r15-440]
+        add rax, [r15+120]
         xor r14, rax
         ror r14, 16
         mov [r15-440], r14
@@ -1454,19 +1194,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor rsi, r10
         ror rsi, 63
         add rbx, rdi
-        mov r14, [r15+112]
-        add rbx, r14
+        add rbx, [r15+112]
         mov r14, [r15-432]
         xor r14, rbx
         ror r14, 32
-        mov [r15-432], r14
         add r11, r14
         xor rdi, r11
         ror rdi, 24
         add rbx, rdi
-        mov r14, [r15+72]
-        add rbx, r14
-        mov r14, [r15-432]
+        add rbx, [r15+72]
         xor r14, rbx
         ror r14, 16
         mov [r15-432], r14
@@ -1474,19 +1210,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor rdi, r11
         ror rdi, 63
         add rcx, r8
-        mov r14, [r15+88]
-        add rcx, r14
+        add rcx, [r15+88]
         mov r14, [r15-424]
         xor r14, rcx
         ror r14, 32
-        mov [r15-424], r14
         add r12, r14
         xor r8, r12
         ror r8, 24
         add rcx, r8
-        mov r14, [r15+24]
-        add rcx, r14
-        mov r14, [r15-424]
+        add rcx, [r15+24]
         xor r14, rcx
         ror r14, 16
         mov [r15-424], r14
@@ -1494,19 +1226,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor r8, r12
         ror r8, 63
         add rdx, r9
-        mov r14, [r15+0]
-        add rdx, r14
+        add rdx, [r15+0]
         mov r14, [r15-416]
         xor r14, rdx
         ror r14, 32
-        mov [r15-416], r14
         add r13, r14
         xor r9, r13
         ror r9, 24
         add rdx, r9
-        mov r14, [r15+64]
-        add rdx, r14
-        mov r14, [r15-416]
+        add rdx, [r15+64]
         xor r14, rdx
         ror r14, 16
         mov [r15-416], r14
@@ -1514,19 +1242,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor r9, r13
         ror r9, 63
         add rax, rdi
-        mov r14, [r15+96]
-        add rax, r14
+        add rax, [r15+96]
         mov r14, [r15-416]
         xor r14, rax
         ror r14, 32
-        mov [r15-416], r14
         add r12, r14
         xor rdi, r12
         ror rdi, 24
         add rax, rdi
-        mov r14, [r15+16]
-        add rax, r14
-        mov r14, [r15-416]
+        add rax, [r15+16]
         xor r14, rax
         ror r14, 16
         mov [r15-416], r14
@@ -1534,19 +1258,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor rdi, r12
         ror rdi, 63
         add rbx, r8
-        mov r14, [r15+104]
-        add rbx, r14
+        add rbx, [r15+104]
         mov r14, [r15-440]
         xor r14, rbx
         ror r14, 32
-        mov [r15-440], r14
         add r13, r14
         xor r8, r13
         ror r8, 24
         add rbx, r8
-        mov r14, [r15+56]
-        add rbx, r14
-        mov r14, [r15-440]
+        add rbx, [r15+56]
         xor r14, rbx
         ror r14, 16
         mov [r15-440], r14
@@ -1554,19 +1274,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor r8, r13
         ror r8, 63
         add rcx, r9
-        mov r14, [r15+8]
-        add rcx, r14
+        add rcx, [r15+8]
         mov r14, [r15-432]
         xor r14, rcx
         ror r14, 32
-        mov [r15-432], r14
         add r10, r14
         xor r9, r10
         ror r9, 24
         add rcx, r9
-        mov r14, [r15+32]
-        add rcx, r14
-        mov r14, [r15-432]
+        add rcx, [r15+32]
         xor r14, rcx
         ror r14, 16
         mov [r15-432], r14
@@ -1574,19 +1290,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor r9, r10
         ror r9, 63
         add rdx, rsi
-        mov r14, [r15+80]
-        add rdx, r14
+        add rdx, [r15+80]
         mov r14, [r15-424]
         xor r14, rdx
         ror r14, 32
-        mov [r15-424], r14
         add r11, r14
         xor rsi, r11
         ror rsi, 24
         add rdx, rsi
-        mov r14, [r15+40]
-        add rdx, r14
-        mov r14, [r15-424]
+        add rdx, [r15+40]
         xor r14, rdx
         ror r14, 16
         mov [r15-424], r14
@@ -1594,19 +1306,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor rsi, r11
         ror rsi, 63
         add rax, rsi
-        mov r14, [r15+80]
-        add rax, r14
+        add rax, [r15+80]
         mov r14, [r15-440]
         xor r14, rax
         ror r14, 32
-        mov [r15-440], r14
         add r10, r14
         xor rsi, r10
         ror rsi, 24
         add rax, rsi
-        mov r14, [r15+16]
-        add rax, r14
-        mov r14, [r15-440]
+        add rax, [r15+16]
         xor r14, rax
         ror r14, 16
         mov [r15-440], r14
@@ -1614,19 +1322,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor rsi, r10
         ror rsi, 63
         add rbx, rdi
-        mov r14, [r15+64]
-        add rbx, r14
+        add rbx, [r15+64]
         mov r14, [r15-432]
         xor r14, rbx
         ror r14, 32
-        mov [r15-432], r14
         add r11, r14
         xor rdi, r11
         ror rdi, 24
         add rbx, rdi
-        mov r14, [r15+32]
-        add rbx, r14
-        mov r14, [r15-432]
+        add rbx, [r15+32]
         xor r14, rbx
         ror r14, 16
         mov [r15-432], r14
@@ -1634,19 +1338,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor rdi, r11
         ror rdi, 63
         add rcx, r8
-        mov r14, [r15+56]
-        add rcx, r14
+        add rcx, [r15+56]
         mov r14, [r15-424]
         xor r14, rcx
         ror r14, 32
-        mov [r15-424], r14
         add r12, r14
         xor r8, r12
         ror r8, 24
         add rcx, r8
-        mov r14, [r15+48]
-        add rcx, r14
-        mov r14, [r15-424]
+        add rcx, [r15+48]
         xor r14, rcx
         ror r14, 16
         mov [r15-424], r14
@@ -1654,19 +1354,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor r8, r12
         ror r8, 63
         add rdx, r9
-        mov r14, [r15+8]
-        add rdx, r14
+        add rdx, [r15+8]
         mov r14, [r15-416]
         xor r14, rdx
         ror r14, 32
-        mov [r15-416], r14
         add r13, r14
         xor r9, r13
         ror r9, 24
         add rdx, r9
-        mov r14, [r15+40]
-        add rdx, r14
-        mov r14, [r15-416]
+        add rdx, [r15+40]
         xor r14, rdx
         ror r14, 16
         mov [r15-416], r14
@@ -1674,19 +1370,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor r9, r13
         ror r9, 63
         add rax, rdi
-        mov r14, [r15+120]
-        add rax, r14
+        add rax, [r15+120]
         mov r14, [r15-416]
         xor r14, rax
         ror r14, 32
-        mov [r15-416], r14
         add r12, r14
         xor rdi, r12
         ror rdi, 24
         add rax, rdi
-        mov r14, [r15+88]
-        add rax, r14
-        mov r14, [r15-416]
+        add rax, [r15+88]
         xor r14, rax
         ror r14, 16
         mov [r15-416], r14
@@ -1694,19 +1386,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor rdi, r12
         ror rdi, 63
         add rbx, r8
-        mov r14, [r15+72]
-        add rbx, r14
+        add rbx, [r15+72]
         mov r14, [r15-440]
         xor r14, rbx
         ror r14, 32
-        mov [r15-440], r14
         add r13, r14
         xor r8, r13
         ror r8, 24
         add rbx, r8
-        mov r14, [r15+112]
-        add rbx, r14
-        mov r14, [r15-440]
+        add rbx, [r15+112]
         xor r14, rbx
         ror r14, 16
         mov [r15-440], r14
@@ -1714,19 +1402,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor r8, r13
         ror r8, 63
         add rcx, r9
-        mov r14, [r15+24]
-        add rcx, r14
+        add rcx, [r15+24]
         mov r14, [r15-432]
         xor r14, rcx
         ror r14, 32
-        mov [r15-432], r14
         add r10, r14
         xor r9, r10
         ror r9, 24
         add rcx, r9
-        mov r14, [r15+96]
-        add rcx, r14
-        mov r14, [r15-432]
+        add rcx, [r15+96]
         xor r14, rcx
         ror r14, 16
         mov [r15-432], r14
@@ -1734,19 +1418,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor r9, r10
         ror r9, 63
         add rdx, rsi
-        mov r14, [r15+104]
-        add rdx, r14
+        add rdx, [r15+104]
         mov r14, [r15-424]
         xor r14, rdx
         ror r14, 32
-        mov [r15-424], r14
         add r11, r14
         xor rsi, r11
         ror rsi, 24
         add rdx, rsi
-        mov r14, [r15+0]
-        add rdx, r14
-        mov r14, [r15-424]
+        add rdx, [r15+0]
         xor r14, rdx
         ror r14, 16
         mov [r15-424], r14
@@ -1754,19 +1434,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor rsi, r11
         ror rsi, 63
         add rax, rsi
-        mov r14, [r15+0]
-        add rax, r14
+        add rax, [r15+0]
         mov r14, [r15-440]
         xor r14, rax
         ror r14, 32
-        mov [r15-440], r14
         add r10, r14
         xor rsi, r10
         ror rsi, 24
         add rax, rsi
-        mov r14, [r15+8]
-        add rax, r14
-        mov r14, [r15-440]
+        add rax, [r15+8]
         xor r14, rax
         ror r14, 16
         mov [r15-440], r14
@@ -1774,19 +1450,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor rsi, r10
         ror rsi, 63
         add rbx, rdi
-        mov r14, [r15+16]
-        add rbx, r14
+        add rbx, [r15+16]
         mov r14, [r15-432]
         xor r14, rbx
         ror r14, 32
-        mov [r15-432], r14
         add r11, r14
         xor rdi, r11
         ror rdi, 24
         add rbx, rdi
-        mov r14, [r15+24]
-        add rbx, r14
-        mov r14, [r15-432]
+        add rbx, [r15+24]
         xor r14, rbx
         ror r14, 16
         mov [r15-432], r14
@@ -1794,19 +1466,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor rdi, r11
         ror rdi, 63
         add rcx, r8
-        mov r14, [r15+32]
-        add rcx, r14
+        add rcx, [r15+32]
         mov r14, [r15-424]
         xor r14, rcx
         ror r14, 32
-        mov [r15-424], r14
         add r12, r14
         xor r8, r12
         ror r8, 24
         add rcx, r8
-        mov r14, [r15+40]
-        add rcx, r14
-        mov r14, [r15-424]
+        add rcx, [r15+40]
         xor r14, rcx
         ror r14, 16
         mov [r15-424], r14
@@ -1814,19 +1482,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor r8, r12
         ror r8, 63
         add rdx, r9
-        mov r14, [r15+48]
-        add rdx, r14
+        add rdx, [r15+48]
         mov r14, [r15-416]
         xor r14, rdx
         ror r14, 32
-        mov [r15-416], r14
         add r13, r14
         xor r9, r13
         ror r9, 24
         add rdx, r9
-        mov r14, [r15+56]
-        add rdx, r14
-        mov r14, [r15-416]
+        add rdx, [r15+56]
         xor r14, rdx
         ror r14, 16
         mov [r15-416], r14
@@ -1834,19 +1498,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor r9, r13
         ror r9, 63
         add rax, rdi
-        mov r14, [r15+64]
-        add rax, r14
+        add rax, [r15+64]
         mov r14, [r15-416]
         xor r14, rax
         ror r14, 32
-        mov [r15-416], r14
         add r12, r14
         xor rdi, r12
         ror rdi, 24
         add rax, rdi
-        mov r14, [r15+72]
-        add rax, r14
-        mov r14, [r15-416]
+        add rax, [r15+72]
         xor r14, rax
         ror r14, 16
         mov [r15-416], r14
@@ -1854,19 +1514,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor rdi, r12
         ror rdi, 63
         add rbx, r8
-        mov r14, [r15+80]
-        add rbx, r14
+        add rbx, [r15+80]
         mov r14, [r15-440]
         xor r14, rbx
         ror r14, 32
-        mov [r15-440], r14
         add r13, r14
         xor r8, r13
         ror r8, 24
         add rbx, r8
-        mov r14, [r15+88]
-        add rbx, r14
-        mov r14, [r15-440]
+        add rbx, [r15+88]
         xor r14, rbx
         ror r14, 16
         mov [r15-440], r14
@@ -1874,19 +1530,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor r8, r13
         ror r8, 63
         add rcx, r9
-        mov r14, [r15+96]
-        add rcx, r14
+        add rcx, [r15+96]
         mov r14, [r15-432]
         xor r14, rcx
         ror r14, 32
-        mov [r15-432], r14
         add r10, r14
         xor r9, r10
         ror r9, 24
         add rcx, r9
-        mov r14, [r15+104]
-        add rcx, r14
-        mov r14, [r15-432]
+        add rcx, [r15+104]
         xor r14, rcx
         ror r14, 16
         mov [r15-432], r14
@@ -1894,19 +1546,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor r9, r10
         ror r9, 63
         add rdx, rsi
-        mov r14, [r15+112]
-        add rdx, r14
+        add rdx, [r15+112]
         mov r14, [r15-424]
         xor r14, rdx
         ror r14, 32
-        mov [r15-424], r14
         add r11, r14
         xor rsi, r11
         ror rsi, 24
         add rdx, rsi
-        mov r14, [r15+120]
-        add rdx, r14
-        mov r14, [r15-424]
+        add rdx, [r15+120]
         xor r14, rdx
         ror r14, 16
         mov [r15-424], r14
@@ -1914,19 +1562,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor rsi, r11
         ror rsi, 63
         add rax, rsi
-        mov r14, [r15+112]
-        add rax, r14
+        add rax, [r15+112]
         mov r14, [r15-440]
         xor r14, rax
         ror r14, 32
-        mov [r15-440], r14
         add r10, r14
         xor rsi, r10
         ror rsi, 24
         add rax, rsi
-        mov r14, [r15+80]
-        add rax, r14
-        mov r14, [r15-440]
+        add rax, [r15+80]
         xor r14, rax
         ror r14, 16
         mov [r15-440], r14
@@ -1934,19 +1578,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor rsi, r10
         ror rsi, 63
         add rbx, rdi
-        mov r14, [r15+32]
-        add rbx, r14
+        add rbx, [r15+32]
         mov r14, [r15-432]
         xor r14, rbx
         ror r14, 32
-        mov [r15-432], r14
         add r11, r14
         xor rdi, r11
         ror rdi, 24
         add rbx, rdi
-        mov r14, [r15+64]
-        add rbx, r14
-        mov r14, [r15-432]
+        add rbx, [r15+64]
         xor r14, rbx
         ror r14, 16
         mov [r15-432], r14
@@ -1954,19 +1594,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor rdi, r11
         ror rdi, 63
         add rcx, r8
-        mov r14, [r15+72]
-        add rcx, r14
+        add rcx, [r15+72]
         mov r14, [r15-424]
         xor r14, rcx
         ror r14, 32
-        mov [r15-424], r14
         add r12, r14
         xor r8, r12
         ror r8, 24
         add rcx, r8
-        mov r14, [r15+120]
-        add rcx, r14
-        mov r14, [r15-424]
+        add rcx, [r15+120]
         xor r14, rcx
         ror r14, 16
         mov [r15-424], r14
@@ -1974,19 +1610,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor r8, r12
         ror r8, 63
         add rdx, r9
-        mov r14, [r15+104]
-        add rdx, r14
+        add rdx, [r15+104]
         mov r14, [r15-416]
         xor r14, rdx
         ror r14, 32
-        mov [r15-416], r14
         add r13, r14
         xor r9, r13
         ror r9, 24
         add rdx, r9
-        mov r14, [r15+48]
-        add rdx, r14
-        mov r14, [r15-416]
+        add rdx, [r15+48]
         xor r14, rdx
         ror r14, 16
         mov [r15-416], r14
@@ -1994,19 +1626,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor r9, r13
         ror r9, 63
         add rax, rdi
-        mov r14, [r15+8]
-        add rax, r14
+        add rax, [r15+8]
         mov r14, [r15-416]
         xor r14, rax
         ror r14, 32
-        mov [r15-416], r14
         add r12, r14
         xor rdi, r12
         ror rdi, 24
         add rax, rdi
-        mov r14, [r15+96]
-        add rax, r14
-        mov r14, [r15-416]
+        add rax, [r15+96]
         xor r14, rax
         ror r14, 16
         mov [r15-416], r14
@@ -2014,19 +1642,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor rdi, r12
         ror rdi, 63
         add rbx, r8
-        mov r14, [r15+0]
-        add rbx, r14
+        add rbx, [r15+0]
         mov r14, [r15-440]
         xor r14, rbx
         ror r14, 32
-        mov [r15-440], r14
         add r13, r14
         xor r8, r13
         ror r8, 24
         add rbx, r8
-        mov r14, [r15+16]
-        add rbx, r14
-        mov r14, [r15-440]
+        add rbx, [r15+16]
         xor r14, rbx
         ror r14, 16
         mov [r15-440], r14
@@ -2034,19 +1658,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor r8, r13
         ror r8, 63
         add rcx, r9
-        mov r14, [r15+88]
-        add rcx, r14
+        add rcx, [r15+88]
         mov r14, [r15-432]
         xor r14, rcx
         ror r14, 32
-        mov [r15-432], r14
         add r10, r14
         xor r9, r10
         ror r9, 24
         add rcx, r9
-        mov r14, [r15+56]
-        add rcx, r14
-        mov r14, [r15-432]
+        add rcx, [r15+56]
         xor r14, rcx
         ror r14, 16
         mov [r15-432], r14
@@ -2054,19 +1674,15 @@ fn b2_block(u64 final, u64 tbytes) {
         xor r9, r10
         ror r9, 63
         add rdx, rsi
-        mov r14, [r15+40]
-        add rdx, r14
+        add rdx, [r15+40]
         mov r14, [r15-424]
         xor r14, rdx
         ror r14, 32
-        mov [r15-424], r14
         add r11, r14
         xor rsi, r11
         ror rsi, 24
         add rdx, rsi
-        mov r14, [r15+24]
-        add rdx, r14
-        mov r14, [r15-424]
+        add rdx, [r15+24]
         xor r14, rdx
         ror r14, 16
         mov [r15-424], r14
