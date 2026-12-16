@@ -9,7 +9,7 @@ sc.true
 
 sect.ewil_ck
     u32 table[256];
-    u32 tab2[1792];
+    u32 tab2[3840];
     u64 table_ready = 0;
     u32 crc = 0;
     u64 total = 0;
@@ -38,7 +38,7 @@ fn crc_table_init() {
         ewil_ck:table[n] = c;
         n = n + 1;
     }
-    while (kk < 8) {
+    while (kk < 16) {
             base = (kk - 1) * 256;
             m = 0;
             while (m < 256) {
@@ -66,462 +66,466 @@ fn crc_update(u8* data, u64 len) {
         mov r11, [ptab2]
         mov r12, [ptab]
         mov ebx, [crc]
-        mov ecx, [r10+0]
+        mov rax, [r10+0]
+        mov ecx, eax
         bswap ecx
         xor ecx, ebx
+        mov esi, [r10+8]
+        bswap esi
+        mov edi, [r10+12]
+        bswap edi
+        mov r9, rax
+        shr r9, 32
+        bswap r9d
         xor ebx, ebx
-        mov rax, [r10+0]
         mov edx, ecx
         shr edx, 24
         shl edx, 2
-        add edx, 6144
+        add edx, 14336
         mov edx, [r11+rdx]
         xor ebx, edx
         mov edx, ecx
         shr edx, 16
         and edx, 255
         shl edx, 2
-        add edx, 5120
+        add edx, 13312
         mov edx, [r11+rdx]
         xor ebx, edx
         mov edx, ecx
         shr edx, 8
         and edx, 255
         shl edx, 2
-        add edx, 4096
+        add edx, 12288
         mov edx, [r11+rdx]
         xor ebx, edx
         mov edx, ecx
         and edx, 255
         shl edx, 2
-        add edx, 3072
+        add edx, 11264
         mov edx, [r11+rdx]
         xor ebx, edx
-        mov rdx, rax
-        shr rdx, 32
+        mov edx, r9d
+        shr edx, 24
+        shl edx, 2
+        add edx, 10240
+        mov edx, [r11+rdx]
+        xor ebx, edx
+        mov edx, r9d
+        shr edx, 16
         and edx, 255
         shl edx, 2
-        add edx, 2048
+        add edx, 9216
         mov edx, [r11+rdx]
         xor ebx, edx
-        mov rdx, rax
-        shr rdx, 40
+        mov edx, r9d
+        shr edx, 8
         and edx, 255
         shl edx, 2
-        add edx, 1024
+        add edx, 8192
         mov edx, [r11+rdx]
         xor ebx, edx
-        mov rdx, rax
-        shr rdx, 48
+        mov edx, r9d
         and edx, 255
         shl edx, 2
+        add edx, 7168
         mov edx, [r11+rdx]
         xor ebx, edx
-        mov rdx, rax
-        shr rdx, 56
-        shl edx, 2
-        mov edx, [r12+rdx]
-        xor ebx, edx
-        add r10, 8
-        mov ecx, [r10+0]
-        bswap ecx
-        xor ecx, ebx
-        xor ebx, ebx
-        mov rax, [r10+0]
-        mov edx, ecx
+        mov edx, esi
         shr edx, 24
         shl edx, 2
         add edx, 6144
         mov edx, [r11+rdx]
         xor ebx, edx
-        mov edx, ecx
+        mov edx, esi
         shr edx, 16
         and edx, 255
         shl edx, 2
         add edx, 5120
         mov edx, [r11+rdx]
         xor ebx, edx
-        mov edx, ecx
+        mov edx, esi
         shr edx, 8
         and edx, 255
         shl edx, 2
         add edx, 4096
         mov edx, [r11+rdx]
         xor ebx, edx
-        mov edx, ecx
+        mov edx, esi
         and edx, 255
         shl edx, 2
         add edx, 3072
         mov edx, [r11+rdx]
         xor ebx, edx
-        mov rdx, rax
-        shr rdx, 32
-        and edx, 255
+        mov edx, edi
+        shr edx, 24
         shl edx, 2
         add edx, 2048
         mov edx, [r11+rdx]
         xor ebx, edx
-        mov rdx, rax
-        shr rdx, 40
+        mov edx, edi
+        shr edx, 16
         and edx, 255
         shl edx, 2
         add edx, 1024
         mov edx, [r11+rdx]
         xor ebx, edx
-        mov rdx, rax
-        shr rdx, 48
+        mov edx, edi
+        shr edx, 8
         and edx, 255
         shl edx, 2
         mov edx, [r11+rdx]
         xor ebx, edx
-        mov rdx, rax
-        shr rdx, 56
+        mov edx, edi
+        and edx, 255
         shl edx, 2
         mov edx, [r12+rdx]
         xor ebx, edx
-        add r10, 8
-        mov ecx, [r10+0]
+        add r10, 16
+        mov rax, [r10+0]
+        mov ecx, eax
         bswap ecx
         xor ecx, ebx
+        mov esi, [r10+8]
+        bswap esi
+        mov edi, [r10+12]
+        bswap edi
+        mov r9, rax
+        shr r9, 32
+        bswap r9d
         xor ebx, ebx
-        mov rax, [r10+0]
         mov edx, ecx
         shr edx, 24
         shl edx, 2
-        add edx, 6144
+        add edx, 14336
         mov edx, [r11+rdx]
         xor ebx, edx
         mov edx, ecx
         shr edx, 16
         and edx, 255
         shl edx, 2
-        add edx, 5120
+        add edx, 13312
         mov edx, [r11+rdx]
         xor ebx, edx
         mov edx, ecx
         shr edx, 8
         and edx, 255
         shl edx, 2
-        add edx, 4096
+        add edx, 12288
         mov edx, [r11+rdx]
         xor ebx, edx
         mov edx, ecx
         and edx, 255
         shl edx, 2
-        add edx, 3072
+        add edx, 11264
         mov edx, [r11+rdx]
         xor ebx, edx
-        mov rdx, rax
-        shr rdx, 32
+        mov edx, r9d
+        shr edx, 24
+        shl edx, 2
+        add edx, 10240
+        mov edx, [r11+rdx]
+        xor ebx, edx
+        mov edx, r9d
+        shr edx, 16
         and edx, 255
         shl edx, 2
-        add edx, 2048
+        add edx, 9216
         mov edx, [r11+rdx]
         xor ebx, edx
-        mov rdx, rax
-        shr rdx, 40
+        mov edx, r9d
+        shr edx, 8
         and edx, 255
         shl edx, 2
-        add edx, 1024
+        add edx, 8192
         mov edx, [r11+rdx]
         xor ebx, edx
-        mov rdx, rax
-        shr rdx, 48
+        mov edx, r9d
         and edx, 255
         shl edx, 2
+        add edx, 7168
         mov edx, [r11+rdx]
         xor ebx, edx
-        mov rdx, rax
-        shr rdx, 56
-        shl edx, 2
-        mov edx, [r12+rdx]
-        xor ebx, edx
-        add r10, 8
-        mov ecx, [r10+0]
-        bswap ecx
-        xor ecx, ebx
-        xor ebx, ebx
-        mov rax, [r10+0]
-        mov edx, ecx
+        mov edx, esi
         shr edx, 24
         shl edx, 2
         add edx, 6144
         mov edx, [r11+rdx]
         xor ebx, edx
-        mov edx, ecx
+        mov edx, esi
         shr edx, 16
         and edx, 255
         shl edx, 2
         add edx, 5120
         mov edx, [r11+rdx]
         xor ebx, edx
-        mov edx, ecx
+        mov edx, esi
         shr edx, 8
         and edx, 255
         shl edx, 2
         add edx, 4096
         mov edx, [r11+rdx]
         xor ebx, edx
-        mov edx, ecx
+        mov edx, esi
         and edx, 255
         shl edx, 2
         add edx, 3072
         mov edx, [r11+rdx]
         xor ebx, edx
-        mov rdx, rax
-        shr rdx, 32
-        and edx, 255
+        mov edx, edi
+        shr edx, 24
         shl edx, 2
         add edx, 2048
         mov edx, [r11+rdx]
         xor ebx, edx
-        mov rdx, rax
-        shr rdx, 40
+        mov edx, edi
+        shr edx, 16
         and edx, 255
         shl edx, 2
         add edx, 1024
         mov edx, [r11+rdx]
         xor ebx, edx
-        mov rdx, rax
-        shr rdx, 48
+        mov edx, edi
+        shr edx, 8
         and edx, 255
         shl edx, 2
         mov edx, [r11+rdx]
         xor ebx, edx
-        mov rdx, rax
-        shr rdx, 56
+        mov edx, edi
+        and edx, 255
         shl edx, 2
         mov edx, [r12+rdx]
         xor ebx, edx
-        add r10, 8
-        mov ecx, [r10+0]
+        add r10, 16
+        mov rax, [r10+0]
+        mov ecx, eax
         bswap ecx
         xor ecx, ebx
+        mov esi, [r10+8]
+        bswap esi
+        mov edi, [r10+12]
+        bswap edi
+        mov r9, rax
+        shr r9, 32
+        bswap r9d
         xor ebx, ebx
-        mov rax, [r10+0]
         mov edx, ecx
         shr edx, 24
         shl edx, 2
-        add edx, 6144
+        add edx, 14336
         mov edx, [r11+rdx]
         xor ebx, edx
         mov edx, ecx
         shr edx, 16
         and edx, 255
         shl edx, 2
-        add edx, 5120
+        add edx, 13312
         mov edx, [r11+rdx]
         xor ebx, edx
         mov edx, ecx
         shr edx, 8
         and edx, 255
         shl edx, 2
-        add edx, 4096
+        add edx, 12288
         mov edx, [r11+rdx]
         xor ebx, edx
         mov edx, ecx
         and edx, 255
         shl edx, 2
-        add edx, 3072
+        add edx, 11264
         mov edx, [r11+rdx]
         xor ebx, edx
-        mov rdx, rax
-        shr rdx, 32
+        mov edx, r9d
+        shr edx, 24
+        shl edx, 2
+        add edx, 10240
+        mov edx, [r11+rdx]
+        xor ebx, edx
+        mov edx, r9d
+        shr edx, 16
         and edx, 255
         shl edx, 2
-        add edx, 2048
+        add edx, 9216
         mov edx, [r11+rdx]
         xor ebx, edx
-        mov rdx, rax
-        shr rdx, 40
+        mov edx, r9d
+        shr edx, 8
         and edx, 255
         shl edx, 2
-        add edx, 1024
+        add edx, 8192
         mov edx, [r11+rdx]
         xor ebx, edx
-        mov rdx, rax
-        shr rdx, 48
+        mov edx, r9d
         and edx, 255
         shl edx, 2
+        add edx, 7168
         mov edx, [r11+rdx]
         xor ebx, edx
-        mov rdx, rax
-        shr rdx, 56
-        shl edx, 2
-        mov edx, [r12+rdx]
-        xor ebx, edx
-        add r10, 8
-        mov ecx, [r10+0]
-        bswap ecx
-        xor ecx, ebx
-        xor ebx, ebx
-        mov rax, [r10+0]
-        mov edx, ecx
+        mov edx, esi
         shr edx, 24
         shl edx, 2
         add edx, 6144
         mov edx, [r11+rdx]
         xor ebx, edx
-        mov edx, ecx
+        mov edx, esi
         shr edx, 16
         and edx, 255
         shl edx, 2
         add edx, 5120
         mov edx, [r11+rdx]
         xor ebx, edx
-        mov edx, ecx
+        mov edx, esi
         shr edx, 8
         and edx, 255
         shl edx, 2
         add edx, 4096
         mov edx, [r11+rdx]
         xor ebx, edx
-        mov edx, ecx
+        mov edx, esi
         and edx, 255
         shl edx, 2
         add edx, 3072
         mov edx, [r11+rdx]
         xor ebx, edx
-        mov rdx, rax
-        shr rdx, 32
-        and edx, 255
+        mov edx, edi
+        shr edx, 24
         shl edx, 2
         add edx, 2048
         mov edx, [r11+rdx]
         xor ebx, edx
-        mov rdx, rax
-        shr rdx, 40
+        mov edx, edi
+        shr edx, 16
         and edx, 255
         shl edx, 2
         add edx, 1024
         mov edx, [r11+rdx]
         xor ebx, edx
-        mov rdx, rax
-        shr rdx, 48
+        mov edx, edi
+        shr edx, 8
         and edx, 255
         shl edx, 2
         mov edx, [r11+rdx]
         xor ebx, edx
-        mov rdx, rax
-        shr rdx, 56
+        mov edx, edi
+        and edx, 255
         shl edx, 2
         mov edx, [r12+rdx]
         xor ebx, edx
-        add r10, 8
-        mov ecx, [r10+0]
+        add r10, 16
+        mov rax, [r10+0]
+        mov ecx, eax
         bswap ecx
         xor ecx, ebx
+        mov esi, [r10+8]
+        bswap esi
+        mov edi, [r10+12]
+        bswap edi
+        mov r9, rax
+        shr r9, 32
+        bswap r9d
         xor ebx, ebx
-        mov rax, [r10+0]
         mov edx, ecx
         shr edx, 24
         shl edx, 2
-        add edx, 6144
+        add edx, 14336
         mov edx, [r11+rdx]
         xor ebx, edx
         mov edx, ecx
         shr edx, 16
         and edx, 255
         shl edx, 2
-        add edx, 5120
+        add edx, 13312
         mov edx, [r11+rdx]
         xor ebx, edx
         mov edx, ecx
         shr edx, 8
         and edx, 255
         shl edx, 2
-        add edx, 4096
+        add edx, 12288
         mov edx, [r11+rdx]
         xor ebx, edx
         mov edx, ecx
         and edx, 255
         shl edx, 2
-        add edx, 3072
+        add edx, 11264
         mov edx, [r11+rdx]
         xor ebx, edx
-        mov rdx, rax
-        shr rdx, 32
+        mov edx, r9d
+        shr edx, 24
+        shl edx, 2
+        add edx, 10240
+        mov edx, [r11+rdx]
+        xor ebx, edx
+        mov edx, r9d
+        shr edx, 16
         and edx, 255
         shl edx, 2
-        add edx, 2048
+        add edx, 9216
         mov edx, [r11+rdx]
         xor ebx, edx
-        mov rdx, rax
-        shr rdx, 40
+        mov edx, r9d
+        shr edx, 8
         and edx, 255
         shl edx, 2
-        add edx, 1024
+        add edx, 8192
         mov edx, [r11+rdx]
         xor ebx, edx
-        mov rdx, rax
-        shr rdx, 48
+        mov edx, r9d
         and edx, 255
         shl edx, 2
+        add edx, 7168
         mov edx, [r11+rdx]
         xor ebx, edx
-        mov rdx, rax
-        shr rdx, 56
-        shl edx, 2
-        mov edx, [r12+rdx]
-        xor ebx, edx
-        add r10, 8
-        mov ecx, [r10+0]
-        bswap ecx
-        xor ecx, ebx
-        xor ebx, ebx
-        mov rax, [r10+0]
-        mov edx, ecx
+        mov edx, esi
         shr edx, 24
         shl edx, 2
         add edx, 6144
         mov edx, [r11+rdx]
         xor ebx, edx
-        mov edx, ecx
+        mov edx, esi
         shr edx, 16
         and edx, 255
         shl edx, 2
         add edx, 5120
         mov edx, [r11+rdx]
         xor ebx, edx
-        mov edx, ecx
+        mov edx, esi
         shr edx, 8
         and edx, 255
         shl edx, 2
         add edx, 4096
         mov edx, [r11+rdx]
         xor ebx, edx
-        mov edx, ecx
+        mov edx, esi
         and edx, 255
         shl edx, 2
         add edx, 3072
         mov edx, [r11+rdx]
         xor ebx, edx
-        mov rdx, rax
-        shr rdx, 32
-        and edx, 255
+        mov edx, edi
+        shr edx, 24
         shl edx, 2
         add edx, 2048
         mov edx, [r11+rdx]
         xor ebx, edx
-        mov rdx, rax
-        shr rdx, 40
+        mov edx, edi
+        shr edx, 16
         and edx, 255
         shl edx, 2
         add edx, 1024
         mov edx, [r11+rdx]
         xor ebx, edx
-        mov rdx, rax
-        shr rdx, 48
+        mov edx, edi
+        shr edx, 8
         and edx, 255
         shl edx, 2
         mov edx, [r11+rdx]
         xor ebx, edx
-        mov rdx, rax
-        shr rdx, 56
+        mov edx, edi
+        and edx, 255
         shl edx, 2
         mov edx, [r12+rdx]
         xor ebx, edx
-        add r10, 8
+        add r10, 16
         mov [crc], ebx
     }
         i = i + 64;
