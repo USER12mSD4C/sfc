@@ -37,6 +37,9 @@ sect.grepct
     u64 patlow_p = 0;
     u64 lowb_p = 0;
     u64 lowb_cap = 0;
+    u8 nlvec[16];
+    u8 fcvec[16];
+    u8 ctztab[32];
 EOS
 
 fn grep_low_init() {
@@ -638,6 +641,180 @@ fn grep_process_line(u8* bp, u64 ls, u64 le, u8* label, u8* pat, u64 plen, u64 i
     return(0);
 }
 
+fn grep_count_fixed(u64 fd, u8* pat, u64 plen) -> u64 {
+    u64 capb = 65536;
+    u64* buf = malloc(capb);
+    u8* bp = (u8*)buf;
+    u64 total = 0;
+    u64 pos = 0;
+    u64 eof = 0;
+    i64 nr = 0;
+    u64 count = 0;
+    u64 counted = 0;
+    u64 limit = 0;
+    u64 i = 0;
+    u64 ev = 0;
+    u64 evf = 0;
+    u64 t = 0;
+    u64 bit = 0;
+    u64 blk = 0;
+    u64 pp = 0;
+    u64 kk = 0;
+    u64 ok = 0;
+    u8* pbuf2 = null;
+    u8* pnl2 = null;
+    u8* pfc2 = null;
+    u8* pev = null;
+    u32 evm[8];
+    if (buf == null) { return(0); }
+    while (i < 16) { grepct:nlvec[i] = 10; grepct:fcvec[i] = pat[0]; i = i + 1; }
+    pnl2 = grepct:nlvec*adr;
+    grepct:ctztab[0] = 0;
+    grepct:ctztab[1] = 1;
+    grepct:ctztab[2] = 28;
+    grepct:ctztab[3] = 2;
+    grepct:ctztab[4] = 29;
+    grepct:ctztab[5] = 14;
+    grepct:ctztab[6] = 24;
+    grepct:ctztab[7] = 3;
+    grepct:ctztab[8] = 30;
+    grepct:ctztab[9] = 22;
+    grepct:ctztab[10] = 20;
+    grepct:ctztab[11] = 15;
+    grepct:ctztab[12] = 25;
+    grepct:ctztab[13] = 17;
+    grepct:ctztab[14] = 4;
+    grepct:ctztab[15] = 8;
+    grepct:ctztab[16] = 31;
+    grepct:ctztab[17] = 27;
+    grepct:ctztab[18] = 13;
+    grepct:ctztab[19] = 23;
+    grepct:ctztab[20] = 21;
+    grepct:ctztab[21] = 19;
+    grepct:ctztab[22] = 16;
+    grepct:ctztab[23] = 7;
+    grepct:ctztab[24] = 26;
+    grepct:ctztab[25] = 12;
+    grepct:ctztab[26] = 18;
+    grepct:ctztab[27] = 6;
+    grepct:ctztab[28] = 11;
+    grepct:ctztab[29] = 5;
+    grepct:ctztab[30] = 10;
+    grepct:ctztab[31] = 9;
+    pfc2 = grepct:fcvec*adr;
+    pev = evm*adr;
+    while (1) {
+        while (total < capb && eof == 0) {
+            nr = sys_read(fd, bp + total, capb - total);
+            if (nr < 0) {
+                u64 err = 0 - nr;
+                if (err == EINTR) { continue; }
+                eof = 1;
+            } else if (nr == 0) {
+                eof = 1;
+            } else {
+                total = total + (u64)nr;
+            }
+        }
+        limit = total;
+        if (eof == 0) {
+            if (total >= plen - 1) { limit = total - (plen - 1); } else { limit = 0; }
+        }
+        while (pos + 64 <= limit) {
+            pbuf2 = bp + pos;
+        ::nasm::{
+            mov r10, [pbuf2]
+            mov rax, [pnl2]
+            movdqu xmm14, [rax+0]
+            mov rax, [pfc2]
+            movdqu xmm15, [rax+0]
+            mov rax, [pev]
+            movdqu xmm0, [r10+0]
+            movdqu xmm1, xmm0
+            pcmpeqb xmm0, xmm14
+            pmovmskb edx, xmm0
+            mov [rax+0], edx
+            pcmpeqb xmm1, xmm15
+            pmovmskb edx, xmm1
+            mov [rax+4], edx
+            movdqu xmm0, [r10+16]
+            movdqu xmm1, xmm0
+            pcmpeqb xmm0, xmm14
+            pmovmskb edx, xmm0
+            mov [rax+8], edx
+            pcmpeqb xmm1, xmm15
+            pmovmskb edx, xmm1
+            mov [rax+12], edx
+            movdqu xmm0, [r10+32]
+            movdqu xmm1, xmm0
+            pcmpeqb xmm0, xmm14
+            pmovmskb edx, xmm0
+            mov [rax+16], edx
+            pcmpeqb xmm1, xmm15
+            pmovmskb edx, xmm1
+            mov [rax+20], edx
+            movdqu xmm0, [r10+48]
+            movdqu xmm1, xmm0
+            pcmpeqb xmm0, xmm14
+            pmovmskb edx, xmm0
+            mov [rax+24], edx
+            pcmpeqb xmm1, xmm15
+            pmovmskb edx, xmm1
+            mov [rax+28], edx
+        }
+            blk = 0;
+            while (blk < 4) {
+                ev = evm[blk * 2];
+                evf = evm[blk * 2 + 1];
+                ev = ev | evf;
+                while (ev != 0) {
+                    t = ev & (0 - ev);
+                    bit = (u64)grepct:ctztab[((t * 0x077cb531) & 4294967295) >> 27];
+                    pp = pos + blk * 16 + bit;
+                    if ((evm[blk * 2] >> bit) & 1) {
+                        counted = 0;
+                    } else if (counted == 0 && pp + plen <= total) {
+                        ok = 1;
+                        kk = 1;
+                        while (kk < plen) {
+                            if (bp[pp + kk] != pat[kk]) { ok = 0; break; }
+                            kk = kk + 1;
+                        }
+                        if (ok == 1) { count = count + 1; counted = 1; }
+                    }
+                    ev = ev & (ev - 1);
+                }
+                blk = blk + 1;
+            }
+            pos = pos + 64;
+        }
+        if (eof == 0) {
+            if (pos > 0) {
+                memcpy(bp, bp + pos, total - pos);
+                total = total - pos;
+                pos = 0;
+            }
+            continue;
+        }
+        while (pos < total) {
+            if (bp[pos] == 10) {
+                counted = 0;
+            } else if (bp[pos] == pat[0] && counted == 0 && pos + plen <= total) {
+                ok = 1;
+                kk = 1;
+                while (kk < plen) {
+                    if (bp[pos + kk] != pat[kk]) { ok = 0; break; }
+                    kk = kk + 1;
+                }
+                if (ok == 1) { count = count + 1; counted = 1; }
+            }
+            pos = pos + 1;
+        }
+        break;
+    }
+    return(count);
+}
+
 fn grep_fd(u64 fd, u8* label, u8* pat, u64 plen, u64 icase, u64 invert, u64 show_num, u64 show_name, u64 only_name, u64 quiet, u64 count_only, u64 binary_text) -> u64 {
     u64 capb = 65536;
     u64* buf = malloc(capb);
@@ -664,6 +841,8 @@ fn grep_fd(u64 fd, u8* label, u8* pat, u64 plen, u64 icase, u64 invert, u64 show
     u64 pp2 = 0;
     u64 kk = 0;
     u64 ok2 = 0;
+    u64 pi2 = 0;
+    u64 has_nl = 0;
     i64 fh = -1;
     i64 nr = 0;
     u64* nbuf = null;
@@ -671,6 +850,22 @@ fn grep_fd(u64 fd, u8* label, u8* pat, u64 plen, u64 icase, u64 invert, u64 show
     grepct:lineno_g = 0;
     grepct:bin_pending = 0;
     if (buf == null) { return(0); }
+    if (grepct:mode_fixed == 1 && icase == 0 && count_only == 1 && invert == 0 && quiet == 0 && only_name == 0 && plen >= 1 && plen <= 64) {
+        pi2 = 0;
+        has_nl = 0;
+        while (pi2 < plen) {
+            if (pat[pi2] == 10) { has_nl = 1; }
+            pi2 = pi2 + 1;
+        }
+        if (has_nl == 0) {
+            grepct:matches_g = grep_count_fixed(fd, pat, plen);
+            if (show_name == 1) { out_str(label); out_char(58); }
+            out_num(grepct:matches_g);
+            out_char(10);
+            if (grepct:matches_g > 0) { return(1); }
+            return(0);
+        }
+    }
     while (eof == 0) {
         while (total < capb && eof == 0) {
             nr = sys_read(fd, bp + total, capb - total);
