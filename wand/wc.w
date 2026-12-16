@@ -283,7 +283,7 @@ fn wc_fd(u64 fd, u64 need_l, u64 need_w, u64 need_b, u64 utf8_mode, u64* lines*o
             u64 nwords = nn / 8;
             if (need_l == 1 && need_w == 0) {
                 wi = 0;
-                while (wi + 8 <= nwords) {
+                while (wi + 32 <= nwords) {
                     pbuf2 = bp + wi * 8;
     ::nasm::{
         mov r10, [pbuf2]
@@ -310,9 +310,69 @@ fn wc_fd(u64 fd, u64 need_l, u64 need_w, u64 need_b, u64 utf8_mode, u64* lines*o
         pmovmskb eax, xmm0
         popcnt eax, eax
         add rbx, rax
+        movdqu xmm0, [r10+64]
+        pcmpeqb xmm0, xmm15
+        pmovmskb eax, xmm0
+        popcnt eax, eax
+        add rbx, rax
+        movdqu xmm0, [r10+80]
+        pcmpeqb xmm0, xmm15
+        pmovmskb eax, xmm0
+        popcnt eax, eax
+        add rbx, rax
+        movdqu xmm0, [r10+96]
+        pcmpeqb xmm0, xmm15
+        pmovmskb eax, xmm0
+        popcnt eax, eax
+        add rbx, rax
+        movdqu xmm0, [r10+112]
+        pcmpeqb xmm0, xmm15
+        pmovmskb eax, xmm0
+        popcnt eax, eax
+        add rbx, rax
+        movdqu xmm0, [r10+128]
+        pcmpeqb xmm0, xmm15
+        pmovmskb eax, xmm0
+        popcnt eax, eax
+        add rbx, rax
+        movdqu xmm0, [r10+144]
+        pcmpeqb xmm0, xmm15
+        pmovmskb eax, xmm0
+        popcnt eax, eax
+        add rbx, rax
+        movdqu xmm0, [r10+160]
+        pcmpeqb xmm0, xmm15
+        pmovmskb eax, xmm0
+        popcnt eax, eax
+        add rbx, rax
+        movdqu xmm0, [r10+176]
+        pcmpeqb xmm0, xmm15
+        pmovmskb eax, xmm0
+        popcnt eax, eax
+        add rbx, rax
+        movdqu xmm0, [r10+192]
+        pcmpeqb xmm0, xmm15
+        pmovmskb eax, xmm0
+        popcnt eax, eax
+        add rbx, rax
+        movdqu xmm0, [r10+208]
+        pcmpeqb xmm0, xmm15
+        pmovmskb eax, xmm0
+        popcnt eax, eax
+        add rbx, rax
+        movdqu xmm0, [r10+224]
+        pcmpeqb xmm0, xmm15
+        pmovmskb eax, xmm0
+        popcnt eax, eax
+        add rbx, rax
+        movdqu xmm0, [r10+240]
+        pcmpeqb xmm0, xmm15
+        pmovmskb eax, xmm0
+        popcnt eax, eax
+        add rbx, rax
         mov [l], rbx
     }
-                    wi = wi + 8;
+                    wi = wi + 32;
                 }
                 while (wi < nwords) {
                 wv = buf[wi];
