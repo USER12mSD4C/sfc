@@ -108,6 +108,11 @@ Current sfc coverage: shell (`sfsh`), coreutils replacements (`ls`, `cp`,
   DIR, so builds ran in the wrong directory and `./configure` was
   "not found"). upac now uses a glob loop instead; find should
   still honor -mindepth for POSIX compatibility.
+- `find`: `-exec ... {} +` and `-exec ... {} \;` do not run the
+  command; the utility prints the matching paths instead (verified
+  in the rootfs build). This broke recursive chown in comrun7's
+  installer; it uses a read loop with chown/chgrp instead. Fix
+  `-exec` for POSIX compatibility.
 
 ## Observed during upac -b guest probe (2026-12-17)
 
